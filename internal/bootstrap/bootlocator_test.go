@@ -163,36 +163,46 @@ func TestCanonicalEnclaveID(t *testing.T) {
 	}
 }
 
-// The running manager confirms its header with the enclave's credential,
-// read from manager.env, sent only as a bearer to the control plane.
-func TestConfirmSendsTheEnclaveCredential(t *testing.T) {
+// The running manager confirms the locator its boot used (kept on tmpfs, not
+// re-read from the disk) with the enclave's credential, read from
+// manager.env, sent only as a bearer to the control plane.
+func TestConfirmSendsTheBootLocatorWithTheEnclaveCredential(t *testing.T) {
 	withProfile(t, "production")
 	l := testIssued()
 	blob, _ := json.Marshal(&vaultLocator{Type: "privasys-vault", Keyslots: []string{}, Handle: l.Handle, Endpoints: l.Endpoints,
 		Mrenclave: l.Mrenclave, AttestationServer: "https://as.privasys.org/verify", Threshold: 2,
 		MgmtURL: "https://api.developer.privasys.org", EnclaveID: testEnclaveID})
-	withHeader(t, blob)
+	old := bootLocatorStash
+	t.Cleanup(func() { bootLocatorStash = old })
+	bootLocatorStash = filepath.Join(t.TempDir(), "boot-locator.json")
+	if err := os.WriteFile(bootLocatorStash, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The disk now says something else: it must not be what is confirmed.
+	withHeader(t, locatorBlob(t, func(v *vaultLocator) { v.Mrenclave = "ffff" }))
 	envPath := filepath.Join(t.TempDir(), "manager.env")
 	if err := os.WriteFile(envPath, []byte("ENCLAVE_ID="+testEnclaveID+"\nENCLAVE_TOKEN=cred-123\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var gotAuth string
-	f := &fakeControlPlane{t: t, nonce: "n-5", answer: func(issuedLocator) (int, any) {
+	var gotLocator issuedLocator
+	f := &fakeControlPlane{t: t, nonce: "n-5", answer: func(p issuedLocator) (int, any) {
+		gotLocator = p
 		return http.StatusOK, map[string]any{"token": "bearer", "locator": testIssued().normalized()}
 	}}
 	withFakeControlPlane(t, f)
 	f.onToken = func(r *http.Request) { gotAuth = r.Header.Get("Authorization") }
-	if err := ConfirmDataKeyLocator(context.Background(), Config{ManagerEnvPath: envPath}, "/dev/test"); err != nil {
+	if err := ConfirmBootLocator(context.Background(), Config{ManagerEnvPath: envPath}); err != nil {
 		t.Fatal(err)
 	}
-	if gotAuth != "Bearer cred-123" {
-		t.Fatalf("Authorization = %q", gotAuth)
+	if gotAuth != "Bearer cred-123" || !gotLocator.same(testIssued()) {
+		t.Fatalf("Authorization = %q, locator %+v", gotAuth, gotLocator)
 	}
 	// Without a credential there is nothing to confirm with.
 	if err := os.WriteFile(envPath, []byte("ENCLAVE_ID="+testEnclaveID+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ConfirmDataKeyLocator(context.Background(), Config{ManagerEnvPath: envPath}, "/dev/test"); err == nil {
+	if err := ConfirmBootLocator(context.Background(), Config{ManagerEnvPath: envPath}); err == nil {
 		t.Fatal("confirmed without a credential")
 	}
 }

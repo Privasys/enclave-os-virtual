@@ -95,7 +95,15 @@ func ResolveDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device str
 			}
 			return "", ErrNotVaultManaged
 		}
-		return reconstructDEK(ctx, log, cfg, locator)
+		dek, err := reconstructDEK(ctx, log, cfg, locator)
+		if err == nil {
+			// The locator this boot opened /data with: what the running
+			// manager confirms, never a fresh read of the disk.
+			if serr := stashBootLocator(locator); serr != nil {
+				fmt.Fprintf(os.Stderr, "manager-bootstrap: boot locator not kept: %v\n", serr)
+			}
+		}
+		return dek, err
 	}
 
 	token := BootstrapToken()
@@ -218,6 +226,10 @@ func firstBootDEK(ctx context.Context, log *zap.Logger, cfg Config, token string
 	}
 	if err := writeFileAtomic(LuksTokenPath, locator, 0o600); err != nil {
 		return "", fmt.Errorf("dek: write locator: %w", err)
+	}
+	// The same locator, kept for the running manager to confirm.
+	if err := writeFileAtomic(bootLocatorStash, locator, 0o600); err != nil {
+		fmt.Fprintf(os.Stderr, "manager-bootstrap: boot locator not kept: %v\n", err)
 	}
 	if err := writeOrigin(origin); err != nil {
 		return "", err

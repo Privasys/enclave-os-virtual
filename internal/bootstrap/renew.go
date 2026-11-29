@@ -77,7 +77,7 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 	if b.Handle == loc.Handle {
 		// Already renewed. The header may have moved without the control
 		// plane recording it (a lost answer): confirm it before reporting.
-		if err := ConfirmDataKeyLocator(ctx, cfg, device); err != nil {
+		if err := ConfirmDataKeyLocator(ctx, cfg, loc); err != nil {
 			return "", "", fmt.Errorf("renew: %w", err)
 		}
 		return loc.Handle, loc.Handle, nil
@@ -137,7 +137,7 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 	}
 	// The control plane holds the new location as pending: confirm it now, so
 	// the record follows the header before the next renewal is minted.
-	if err := ConfirmDataKeyLocator(ctx, cfg, device); err != nil {
+	if err := ConfirmDataKeyLocator(ctx, cfg, &newLoc); err != nil {
 		return "", "", fmt.Errorf("renew: the header names %s but the control plane has not confirmed it (retry the renewal): %w", b.Handle, err)
 	}
 	if err := writeOrigin(origin); err != nil {

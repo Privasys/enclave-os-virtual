@@ -139,14 +139,12 @@ func main() {
 		if err := bootstrap.ReportMeasurements(ctx, cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "manager-bootstrap: measurements not reported: %v\n", err)
 		}
-		// With /data open, confirm the header's key locator with the
+		// With /data open, confirm the key locator this boot used with the
 		// enclave's credential: the control plane records it (a first one,
 		// or a renewal's pending one). Best-effort, like the report: the boot
 		// was already checked before /data opened.
-		if device, err := bootstrap.FindDataDevice(); err == nil {
-			if err := bootstrap.ConfirmDataKeyLocator(ctx, cfg, device); err != nil {
-				fmt.Fprintf(os.Stderr, "manager-bootstrap: data key locator not confirmed: %v\n", err)
-			}
+		if err := bootstrap.ConfirmBootLocator(ctx, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "manager-bootstrap: data key locator not confirmed: %v\n", err)
 		}
 		return
 	}

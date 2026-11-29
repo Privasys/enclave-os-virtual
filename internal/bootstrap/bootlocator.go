@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -252,13 +253,13 @@ func postJSONAuth(ctx context.Context, client *http.Client, url, credential stri
 	return nil
 }
 
-// ConfirmDataKeyLocator presents the header's locator once more, with the
-// enclave's own credential from the opened /data, so the control plane
-// records it: a renewal's or a rotation's pending locator becomes current, and
-// an enclave's first locator is recorded. Run after every header change and at
-// every boot once /data is open, so the record follows the header before the
-// control plane mints the next move.
-func ConfirmDataKeyLocator(ctx context.Context, cfg Config, device string) error {
+// ConfirmDataKeyLocator presents a locator the enclave itself uses (the one
+// its boot opened /data with, or the one it just wrote) with the enclave's
+// own credential from the opened /data, so the control plane records it: a
+// renewal's or a rotation's pending locator becomes current, and an
+// enclave's first locator is recorded. Never a fresh read of the disk, which
+// the host could have rewritten while /data is open.
+func ConfirmDataKeyLocator(ctx context.Context, cfg Config, loc *vaultLocator) error {
 	cfg = applyDefaults(cfg)
 	env, err := readEnvFile(cfg.ManagerEnvPath)
 	if err != nil {
@@ -268,29 +269,39 @@ func ConfirmDataKeyLocator(ctx context.Context, cfg Config, device string) error
 	if credential == "" {
 		return errors.New("confirm the locator: no enclave credential in manager.env")
 	}
-	loc, err := exportLocator(ctx, device)
-	if err != nil {
-		return fmt.Errorf("confirm the locator: %w", err)
-	}
 	if _, err := fetchBootToken(ctx, cfg, loc, credential); err != nil {
 		return fmt.Errorf("confirm the locator: %w", err)
 	}
 	return nil
 }
 
-// dataDeviceCandidates are where the /data volume appears: the GCE
-// device-name=data disk first, then the partition label.
-var dataDeviceCandidates = []string{
-	"/dev/disk/by-id/google-data",
-	"/dev/disk/by-partlabel/data",
+// bootLocatorStash is where the boot keeps the locator it opened /data with:
+// tmpfs inside the TD, which the host cannot write.
+var bootLocatorStash = "/run/enclave/boot-locator.json"
+
+// stashBootLocator keeps the locator the boot used, for ConfirmBootLocator.
+func stashBootLocator(loc *vaultLocator) error {
+	raw, err := json.Marshal(loc)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(bootLocatorStash), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(bootLocatorStash, raw, 0o600)
 }
 
-// FindDataDevice returns the /data volume's device.
-func FindDataDevice() (string, error) {
-	for _, c := range dataDeviceCandidates {
-		if _, err := os.Stat(c); err == nil {
-			return c, nil
-		}
+// ConfirmBootLocator confirms the locator this boot opened /data with (run
+// once /data is open, at every boot). No stash (a BYOK volume) is not an
+// error worth more than a log line.
+func ConfirmBootLocator(ctx context.Context, cfg Config) error {
+	raw, err := os.ReadFile(bootLocatorStash)
+	if err != nil {
+		return fmt.Errorf("confirm the locator: no boot locator kept: %w", err)
 	}
-	return "", fmt.Errorf("no /data device found (looked for %v)", dataDeviceCandidates)
+	loc, err := parseLocator(raw)
+	if err != nil {
+		return fmt.Errorf("confirm the locator: %w", err)
+	}
+	return ConfirmDataKeyLocator(ctx, cfg, loc)
 }

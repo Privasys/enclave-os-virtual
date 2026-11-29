@@ -151,7 +151,7 @@ func RotateDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device stri
 		fmt.Fprintf(os.Stderr, "rotate: already on %s; nothing to do\n", b.Mrenclave)
 		// A re-run after a lost answer, or after a failed confirmation: the
 		// header may name a location the control plane has not confirmed.
-		if err := ConfirmDataKeyLocator(ctx, cfg, device); err != nil {
+		if err := ConfirmDataKeyLocator(ctx, cfg, loc); err != nil {
 			return fmt.Errorf("rotate: %w", err)
 		}
 		return nil
@@ -220,7 +220,7 @@ func RotateDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device stri
 	// The control plane holds the new location as pending: confirm it now, so
 	// the record follows the header before the next move is minted. A failure
 	// is reported at the end, once the old keyslot is dealt with.
-	confirmErr := ConfirmDataKeyLocator(ctx, cfg, device)
+	confirmErr := ConfirmDataKeyLocator(ctx, cfg, &newLoc)
 
 	// 5. Retire the old keyslot. A failure here is not fatal: the volume boots
 	//    on the new key, and the stale slot only holds material that is being
