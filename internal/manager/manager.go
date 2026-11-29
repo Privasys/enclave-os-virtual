@@ -586,6 +586,10 @@ func (s *Server) handler() http.Handler {
 
 	// Liveness probe — always unauthenticated (used by infra health checks).
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	// What this runtime understands in a load request or an owner's signed
+	// policy beyond the fields every runtime reads (features.go). Public,
+	// like /healthz: it names capabilities, nothing about the host.
+	mux.HandleFunc("GET /api/v1/features", s.handleFeatures)
 
 	// Monitoring endpoints (require monitoring or manager role).
 	mux.HandleFunc("GET /readyz", s.requireAuth(s.handleReadyz))

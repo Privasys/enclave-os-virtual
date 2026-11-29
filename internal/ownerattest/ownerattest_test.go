@@ -31,6 +31,7 @@ func TestCheck(t *testing.T) {
 		"https://as.example.com/verify#x",
 		"https:///verify",
 		"https://as.example.com:99999/verify",
+		"https://as.example.com:0/verify",
 		"https://as.example.com/" + strings.Repeat("a", maxURL),
 	} {
 		if err := Check(bad); err == nil {
@@ -49,6 +50,7 @@ func TestPublicAddr(t *testing.T) {
 		"127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254",
 		"100.64.0.1", "0.0.0.0", "255.255.255.255", "224.0.0.1", "198.18.0.1",
 		"::1", "fe80::1", "fd00::1", "::", "64:ff9b::a9fe:a9fe", "ff02::1",
+		"::a9fe:a9fe", "::7f00:1", "fec0::1", "2002:7f00:1::1", "2001::1",
 	} {
 		if publicAddr(netip.MustParseAddr(s)) {
 			t.Errorf("%s should not be public", s)

@@ -96,12 +96,18 @@ type ingressVerifier struct {
 
 	mu       sync.RWMutex
 	policies map[string]*ingressPolicy // lowercase host → allowed callers
-	// verdicts maps a connection id to its verdict. Full of live verdicts, a
-	// new connection's evidence is refused: evicting a live verdict would
-	// fail a caller that did nothing wrong, while refusing fails only the
-	// newcomer, closed. Expired verdicts are swept once the table is large,
-	// at most once per verdictSweepInterval.
-	verdicts *ttlmap.Map[string, *peerVerdict]
+	// verdicts holds, per host, each connection id's verdict. A host's table
+	// is made with its policy and dropped with it, and remade when the
+	// verifier changes, so one app's callers never take another app's room
+	// and a verdict never outlives the verifier that gave it. Full of live
+	// verdicts, a new connection's evidence is refused: evicting a live
+	// verdict would fail a caller that did nothing wrong, while refusing
+	// fails only the newcomer, closed. Expired verdicts are swept once the
+	// table is large, at most once per verdictSweepInterval.
+	verdicts map[string]*ttlmap.Map[string, *peerVerdict]
+	// ownerSlots bounds the verifications in flight to owners' attestation
+	// servers on this manager, across hosts.
+	ownerSlots chan struct{}
 	// clock is the host clock the sweep reads (tests replace it).
 	clock func() time.Time
 }
@@ -111,17 +117,49 @@ const (
 	// expired ones; verdictSweepInterval bounds how often that happens.
 	verdictSweepAbove    = 4096
 	verdictSweepInterval = time.Second
-	// verdictMax caps the table.
-	verdictMax = 8192
+	// verdictMax caps a host's table when the platform's verifier checks its
+	// callers; ownerVerdictMax when the owner's own server does, whose
+	// verdicts cost the owner nothing to fake.
+	verdictMax      = 8192
+	ownerVerdictMax = 1024
+	// ownerHostSlots and ownerSlotsMax bound the verifications in flight to
+	// owners' attestation servers, per host and per manager: a server that
+	// stalls holds its own host's slots, not the manager's.
+	ownerHostSlots = 8
+	ownerSlotsMax  = 32
 )
 
 // errVerdictTableFull refuses new caller evidence while the table is full.
 var errVerdictTableFull = fmt.Errorf("too many attested connections on this host; retry later")
 
-// recordVerdictLocked stores a connection's verdict: its own is always
-// replaced, a new one is refused while the table is full. Callers hold v.mu.
+// errPolicyChanged refuses a verdict whose policy was replaced or removed
+// while it was being verified.
+var errPolicyChanged = fmt.Errorf("the app's allowed callers changed during verification; attest again")
+
+// newVerdictTable is a host's verdict table, holding at most max verdicts.
+func (v *ingressVerifier) newVerdictTable(max int) *ttlmap.Map[string, *peerVerdict] {
+	sweepAbove := verdictSweepAbove
+	if sweepAbove > max/2 {
+		sweepAbove = max / 2
+	}
+	return ttlmap.New[string](ttlmap.Options[*peerVerdict]{
+		Max:        max,
+		SweepAbove: sweepAbove,
+		SweepEvery: verdictSweepInterval,
+		Expired:    func(pv *peerVerdict, now time.Time) bool { return now.Sub(pv.mono) > verdictTTL },
+		Now:        func() (time.Time, bool) { return v.clock(), true },
+	})
+}
+
+// recordVerdictLocked stores a connection's verdict in its host's table: its
+// own is always replaced, a new one is refused while the table is full.
+// Callers hold v.mu.
 func (v *ingressVerifier) recordVerdictLocked(conn string, pv *peerVerdict) error {
-	if !v.verdicts.Put(conn, pv) {
+	t := v.verdicts[strings.ToLower(pv.host)]
+	if t == nil {
+		return errPolicyChanged
+	}
+	if !t.Put(conn, pv) {
 		return errVerdictTableFull
 	}
 	return nil
@@ -147,6 +185,9 @@ type ingressPolicy struct {
 	// verifier instead.
 	attServer    string
 	attServerErr error
+	// slots bounds this host's verifications in flight to the owner's
+	// server (nil on the platform's verifier).
+	slots chan struct{}
 }
 
 // admitsAnyCaller reports whether the set holds the wildcard entry.
@@ -166,15 +207,10 @@ func newIngressVerifier(log *zap.Logger, attServer func() (string, string), allo
 		ownerClient:      ownerattest.Client(),
 		allowDebugImages: allowDebugImages,
 		policies:         make(map[string]*ingressPolicy),
+		verdicts:         make(map[string]*ttlmap.Map[string, *peerVerdict]),
+		ownerSlots:       make(chan struct{}, ownerSlotsMax),
 		clock:            time.Now,
 	}
-	v.verdicts = ttlmap.New[string](ttlmap.Options[*peerVerdict]{
-		Max:        verdictMax,
-		SweepAbove: verdictSweepAbove,
-		SweepEvery: verdictSweepInterval,
-		Expired:    func(pv *peerVerdict, now time.Time) bool { return now.Sub(pv.mono) > verdictTTL },
-		Now:        func() (time.Time, bool) { return v.clock(), true },
-	})
 	return v
 }
 
@@ -188,11 +224,12 @@ func (v *ingressVerifier) setPolicy(host string, policy *ratls.DependencySet, pl
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if policy == nil || len(policy.Entries) == 0 {
-		delete(v.policies, h)
+		v.removePolicyLocked(h)
 		return
 	}
 	p := &ingressPolicy{set: policy, platforms: platforms, attServer: attServer}
 	if attServer != "" {
+		p.slots = make(chan struct{}, ownerHostSlots)
 		if err := ownerattest.Check(attServer); err != nil {
 			p.attServerErr = err
 			v.log.Warn("the owner's attestation server cannot be used; the host's callers are refused (fail closed)",
@@ -209,12 +246,28 @@ func (v *ingressVerifier) setPolicy(host string, policy *ratls.DependencySet, pl
 		v.log.Warn("allowed-caller wildcard ignored: no platform allow-list (fail closed)",
 			zap.String("host", h))
 		if len(kept) == 0 {
-			delete(v.policies, h)
+			v.removePolicyLocked(h)
 			return
 		}
 		p.set = &ratls.DependencySet{Entries: kept}
 	}
+	// The verdicts stay when only the callers change, as before; a new
+	// verifier starts the host's table afresh, so no verdict outlives the
+	// server that gave it.
+	if prev, ok := v.policies[h]; !ok || prev.attServer != p.attServer || v.verdicts[h] == nil {
+		max := verdictMax
+		if p.attServer != "" {
+			max = ownerVerdictMax
+		}
+		v.verdicts[h] = v.newVerdictTable(max)
+	}
 	v.policies[h] = p
+}
+
+// removePolicyLocked drops a host's policy and its verdicts. Callers hold v.mu.
+func (v *ingressVerifier) removePolicyLocked(h string) {
+	delete(v.policies, h)
+	delete(v.verdicts, h)
 }
 
 // policyFor returns the allowed-caller policy for a host, if it is a mutual-auth host.
@@ -256,8 +309,11 @@ func (v *ingressVerifier) enforce(r *http.Request) error {
 	}
 	fp := sha256.Sum256(certDER)
 
+	var verdict *peerVerdict
 	v.mu.RLock()
-	verdict, _ := v.verdicts.Get(conn)
+	if t := v.verdicts[strings.ToLower(host)]; t != nil {
+		verdict, _ = t.Get(conn)
+	}
 	v.mu.RUnlock()
 	if verdict == nil || verdict.certFP != fp || !verdict.current() {
 		// A caller that presents a certificate must have proven it on this
@@ -357,9 +413,9 @@ func (v *ingressVerifier) verifyPeerEvidence(req *peerEvidenceRequest) error {
 		AllowDebugImages:   v.allowDebugImages,
 		AllowedPlatformIDs: policy.platforms,
 	}
-	info, err := ratls.VerifyEvidence(cert, ev, base)
+	info, err := v.verifyEvidence(host, policy, cert, ev, base)
 	if err != nil {
-		return fmt.Errorf("caller evidence verification failed: %w", err)
+		return err
 	}
 
 	// Step 2: match the (now trusted) evidence and OIDs against an
@@ -408,7 +464,13 @@ func (v *ingressVerifier) verifyPeerEvidence(req *peerEvidenceRequest) error {
 	if info.Quote != nil && len(info.Quote.Raw) >= ratls.TDXQuoteMRTDEnd {
 		pv.measurement = hex.EncodeToString(info.Quote.Raw[ratls.TDXQuoteMRTDOff:ratls.TDXQuoteMRTDEnd])
 	}
-	err = v.recordVerdictLocked(req.Conn, pv)
+	if v.policies[strings.ToLower(host)] != policy {
+		// Replaced or removed while the evidence was being verified: the
+		// verdict answers a policy that no longer holds.
+		err = errPolicyChanged
+	} else {
+		err = v.recordVerdictLocked(req.Conn, pv)
+	}
 	v.mu.Unlock()
 	if err != nil {
 		return err
@@ -418,6 +480,49 @@ func (v *ingressVerifier) verifyPeerEvidence(req *peerEvidenceRequest) error {
 		zap.String("conn", req.Conn),
 		zap.String("caller_app_id", hex.EncodeToString(callerAppID)))
 	return nil
+}
+
+// errOwnerServerBusy refuses a caller while its host's verifications to the
+// owner's attestation server, or the manager's, are all in flight.
+var errOwnerServerBusy = fmt.Errorf("the app's attestation server is busy; retry later")
+
+// errOwnerServerRefused is what a caller is told when the owner's server did
+// not verify it: the detail (a dial error, a certificate name, the server's
+// answer) is the server's business, logged here, not handed to whoever
+// presented the evidence.
+var errOwnerServerRefused = fmt.Errorf("caller evidence was not verified by the app's attestation server")
+
+// verifyEvidence runs ratls.VerifyEvidence for a host. On the platform's
+// verifier it is a plain call. On the owner's server it first takes one of
+// the host's slots and one of the manager's, without waiting, so a server
+// that stalls holds up only its own host's callers.
+func (v *ingressVerifier) verifyEvidence(host string, p *ingressPolicy, cert *x509.Certificate, ev *ratls.Evidence, base *ratls.VerificationPolicy) (ratls.CertInfo, error) {
+	if p.attServer == "" {
+		info, err := ratls.VerifyEvidence(cert, ev, base)
+		if err != nil {
+			return info, fmt.Errorf("caller evidence verification failed: %w", err)
+		}
+		return info, nil
+	}
+	select {
+	case p.slots <- struct{}{}:
+		defer func() { <-p.slots }()
+	default:
+		return ratls.CertInfo{}, errOwnerServerBusy
+	}
+	select {
+	case v.ownerSlots <- struct{}{}:
+		defer func() { <-v.ownerSlots }()
+	default:
+		return ratls.CertInfo{}, errOwnerServerBusy
+	}
+	info, err := ratls.VerifyEvidence(cert, ev, base)
+	if err != nil {
+		v.log.Info("the owner's attestation server did not verify a caller",
+			zap.String("host", host), zap.Error(err))
+		return info, errOwnerServerRefused
+	}
+	return info, nil
 }
 
 // quoteVerification is where a host's callers' quotes are verified: the

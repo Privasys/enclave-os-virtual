@@ -190,24 +190,25 @@ func TestVerdictSweepIsRateLimited(t *testing.T) {
 	v, c := clockedVerifier()
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.verdicts["h"] = v.newVerdictTable(verdictMax)
 	for i := 0; i <= verdictSweepAbove; i++ {
-		_ = v.recordVerdictLocked(fmt.Sprintf("old-%d", i), &peerVerdict{mono: c.t})
+		_ = v.recordVerdictLocked(fmt.Sprintf("old-%d", i), &peerVerdict{host: "h", mono: c.t})
 	}
 	c.add(2 * verdictTTL)
-	_ = v.recordVerdictLocked("a", &peerVerdict{mono: c.t})
-	if n := v.verdicts.Len(); n != 1 {
+	_ = v.recordVerdictLocked("a", &peerVerdict{host: "h", mono: c.t})
+	if n := v.verdicts["h"].Len(); n != 1 {
 		t.Fatalf("after the first sweep the table holds %d, want 1", n)
 	}
 	for i := 0; i <= verdictSweepAbove; i++ {
-		_ = v.recordVerdictLocked(fmt.Sprintf("old2-%d", i), &peerVerdict{mono: c.t.Add(-2 * verdictTTL)})
+		_ = v.recordVerdictLocked(fmt.Sprintf("old2-%d", i), &peerVerdict{host: "h", mono: c.t.Add(-2 * verdictTTL)})
 	}
-	_ = v.recordVerdictLocked("b", &peerVerdict{mono: c.t})
-	if n := v.verdicts.Len(); n != verdictSweepAbove+3 {
+	_ = v.recordVerdictLocked("b", &peerVerdict{host: "h", mono: c.t})
+	if n := v.verdicts["h"].Len(); n != verdictSweepAbove+3 {
 		t.Fatalf("a second sweep ran inside the interval: table holds %d", n)
 	}
 	c.add(2 * verdictSweepInterval)
-	_ = v.recordVerdictLocked("c", &peerVerdict{mono: c.t})
-	if n := v.verdicts.Len(); n != 3 {
+	_ = v.recordVerdictLocked("c", &peerVerdict{host: "h", mono: c.t})
+	if n := v.verdicts["h"].Len(); n != 3 {
 		t.Fatalf("after the interval the table holds %d, want 3", n)
 	}
 }
@@ -220,33 +221,34 @@ func TestVerdictTableRefusesWhenFull(t *testing.T) {
 	v, c := clockedVerifier()
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.verdicts["h"] = v.newVerdictTable(verdictMax)
 	for i := 0; i < verdictMax; i++ {
-		if err := v.recordVerdictLocked(fmt.Sprintf("live-%d", i), &peerVerdict{mono: c.t}); err != nil {
+		if err := v.recordVerdictLocked(fmt.Sprintf("live-%d", i), &peerVerdict{host: "h", mono: c.t}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := v.recordVerdictLocked("new", &peerVerdict{mono: c.t}); err != errVerdictTableFull {
+	if err := v.recordVerdictLocked("new", &peerVerdict{host: "h", mono: c.t}); err != errVerdictTableFull {
 		t.Fatalf("a new verdict in a full table: %v", err)
 	}
-	if _, ok := v.verdicts.Get("new"); ok || v.verdicts.Len() != verdictMax {
+	if _, ok := v.verdicts["h"].Get("new"); ok || v.verdicts["h"].Len() != verdictMax {
 		t.Fatal("a live verdict was evicted, or the new one recorded")
 	}
-	if err := v.recordVerdictLocked("live-7", &peerVerdict{mono: c.t}); err != nil {
+	if err := v.recordVerdictLocked("live-7", &peerVerdict{host: "h", mono: c.t}); err != nil {
 		t.Fatalf("a known connection's re-attestation was refused: %v", err)
 	}
 
 	for i := 0; i < verdictMax; i++ {
-		_ = v.recordVerdictLocked(fmt.Sprintf("live-%d", i), &peerVerdict{mono: c.t.Add(-2 * verdictTTL)})
+		_ = v.recordVerdictLocked(fmt.Sprintf("live-%d", i), &peerVerdict{host: "h", mono: c.t.Add(-2 * verdictTTL)})
 	}
-	if err := v.recordVerdictLocked("new", &peerVerdict{mono: c.t}); err != errVerdictTableFull {
+	if err := v.recordVerdictLocked("new", &peerVerdict{host: "h", mono: c.t}); err != errVerdictTableFull {
 		t.Fatalf("a full table swept inside the interval: %v", err)
 	}
 	c.add(2 * verdictSweepInterval)
-	if err := v.recordVerdictLocked("new", &peerVerdict{mono: c.t}); err != nil {
+	if err := v.recordVerdictLocked("new", &peerVerdict{host: "h", mono: c.t}); err != nil {
 		t.Fatalf("a full table of expired verdicts was not swept: %v", err)
 	}
-	if v.verdicts.Len() != 1 {
-		t.Fatalf("after the sweep the table holds %d, want 1", v.verdicts.Len())
+	if v.verdicts["h"].Len() != 1 {
+		t.Fatalf("after the sweep the table holds %d, want 1", v.verdicts["h"].Len())
 	}
 }
 
@@ -282,5 +284,77 @@ func TestOwnerAttestationServerIsPerHost(t *testing.T) {
 	p, _ = v.policyFor("bad.example")
 	if _, err = v.quoteVerification(p); err == nil {
 		t.Fatal("an unusable owner's server fell back instead of refusing")
+	}
+}
+
+// Each host has its own verdict table: an app whose callers fill theirs
+// (with the owner's own server, cheaply) leaves every other app's room. A
+// new verifier, or removing the policy, drops the host's verdicts; a change
+// of callers alone keeps them.
+func TestVerdictTablesArePerHost(t *testing.T) {
+	v, c := clockedVerifier()
+	set := &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: "deadbeef"}}}
+	v.setPolicy("owned.example", set, nil, "https://as.owner.example/verify")
+	v.setPolicy("Plain.Example", set, nil, "")
+
+	v.mu.Lock()
+	for i := 0; i < ownerVerdictMax; i++ {
+		if err := v.recordVerdictLocked(fmt.Sprintf("c-%d", i), &peerVerdict{host: "owned.example", mono: c.t}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := v.recordVerdictLocked("one-more", &peerVerdict{host: "owned.example", mono: c.t}); err != errVerdictTableFull {
+		t.Fatalf("the owner-verified host's table is not capped at %d: %v", ownerVerdictMax, err)
+	}
+	if err := v.recordVerdictLocked("other", &peerVerdict{host: "plain.example", mono: c.t}); err != nil {
+		t.Fatalf("another host's caller was refused: %v", err)
+	}
+	if err := v.recordVerdictLocked("x", &peerVerdict{host: "unknown.example", mono: c.t}); err != errPolicyChanged {
+		t.Fatalf("a verdict for a host without a policy: %v", err)
+	}
+	v.mu.Unlock()
+
+	// Callers change, same verifier: the verdicts stay.
+	v.setPolicy("owned.example", &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: "cafebabe"}}}, nil, "https://as.owner.example/verify")
+	if n := v.verdicts["owned.example"].Len(); n != ownerVerdictMax {
+		t.Fatalf("a callers-only change dropped verdicts: %d left", n)
+	}
+	// Another verifier: the table starts afresh.
+	v.setPolicy("owned.example", set, nil, "https://as.other.example/verify")
+	if n := v.verdicts["owned.example"].Len(); n != 0 {
+		t.Fatalf("verdicts survived a change of verifier: %d", n)
+	}
+	// Removed: no policy, no table.
+	v.setPolicy("plain.example", nil, nil, "")
+	if _, ok := v.verdicts["plain.example"]; ok {
+		t.Fatal("verdicts survived the policy's removal")
+	}
+}
+
+// A host's verifications to its owner's server are bounded, and so are the
+// manager's across hosts: past either bound a caller is told to retry,
+// without the request being sent.
+func TestOwnerServerVerificationsAreBounded(t *testing.T) {
+	v := newTestVerifier()
+	set := &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: "deadbeef"}}}
+	v.setPolicy("a.example", set, nil, "https://as.owner.example/verify")
+	v.setPolicy("b.example", set, nil, "https://as.owner.example/verify")
+	a, _ := v.policyFor("a.example")
+	b, _ := v.policyFor("b.example")
+
+	for i := 0; i < ownerHostSlots; i++ {
+		a.slots <- struct{}{}
+	}
+	if _, err := v.verifyEvidence("a.example", a, nil, nil, nil); err != errOwnerServerBusy {
+		t.Fatalf("a host with every slot in flight: %v", err)
+	}
+	for i := 0; i < ownerSlotsMax; i++ {
+		v.ownerSlots <- struct{}{}
+	}
+	if _, err := v.verifyEvidence("b.example", b, nil, nil, nil); err != errOwnerServerBusy {
+		t.Fatalf("the manager with every slot in flight: %v", err)
+	}
+	if len(b.slots) != 0 {
+		t.Fatal("a refused verification kept its host slot")
 	}
 }

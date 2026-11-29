@@ -56,7 +56,7 @@ func Check(raw string) error {
 		return errors.New("the attestation server must be a public host name")
 	}
 	if p := u.Port(); p != "" {
-		if _, err := netip.ParseAddrPort("0.0.0.0:" + p); err != nil {
+		if ap, err := netip.ParseAddrPort("0.0.0.0:" + p); err != nil || ap.Port() == 0 {
 			return errors.New("the attestation server URL has an invalid port")
 		}
 	}
@@ -94,11 +94,12 @@ func newClient(allowed func(netip.Addr) bool) *http.Client {
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			return dialer.DialContext(ctx, network, address)
 		},
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       90 * time.Second,
-		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:    5 * time.Second,
+		ResponseHeaderTimeout:  10 * time.Second,
+		MaxResponseHeaderBytes: 64 << 10,
+		MaxIdleConns:           16,
+		IdleConnTimeout:        90 * time.Second,
+		ForceAttemptHTTP2:      true,
 	}
 	return &http.Client{
 		Timeout:   10 * time.Second,
@@ -123,12 +124,22 @@ var nonPublic = []netip.Prefix{
 	netip.MustParsePrefix("64:ff9b:1::/48"),
 	netip.MustParsePrefix("100::/64"),
 	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2001::/32"),    // Teredo
+	netip.MustParsePrefix("2002::/16"),    // 6to4
+	netip.MustParsePrefix("2001:10::/28"), // ORCHID
 }
+
+// globalV6 is the IPv6 global unicast space; an IPv6 address outside it
+// (IPv4-compatible, site-local, and the rest) is not public.
+var globalV6 = netip.MustParsePrefix("2000::/3")
 
 // publicAddr reports whether a is a globally routable unicast address.
 func publicAddr(a netip.Addr) bool {
 	if !a.IsValid() || !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() ||
 		a.IsLinkLocalUnicast() || a.IsUnspecified() || a.IsMulticast() {
+		return false
+	}
+	if a.Is6() && !globalV6.Contains(a) {
 		return false
 	}
 	for _, p := range nonPublic {
