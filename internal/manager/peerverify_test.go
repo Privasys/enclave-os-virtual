@@ -358,3 +358,38 @@ func TestOwnerServerVerificationsAreBounded(t *testing.T) {
 		t.Fatal("a refused verification kept its host slot")
 	}
 }
+
+// The same policy applied again (a reload, a re-delivery) is kept as it is,
+// so the verifications in flight still record and the slots stay bounded.
+func TestSetPolicyKeepsAnUnchangedPolicy(t *testing.T) {
+	v := newTestVerifier()
+	set := func() *ratls.DependencySet {
+		return &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: "deadbeef"}}}
+	}
+	v.setPolicy("a.example", set(), []string{"p1"}, "https://as.owner.example/verify")
+	before, _ := v.policyFor("a.example")
+	v.setPolicy("a.example", set(), []string{"p1"}, "https://as.owner.example/verify")
+	if after, _ := v.policyFor("a.example"); after != before {
+		t.Fatal("an unchanged policy was replaced")
+	}
+	v.setPolicy("a.example", set(), []string{"p2"}, "https://as.owner.example/verify")
+	if after, _ := v.policyFor("a.example"); after == before {
+		t.Fatal("a changed policy was kept")
+	}
+}
+
+// A verdict counts only while an entry still admits the caller's app id.
+func TestAdmitsAppID(t *testing.T) {
+	p := &ingressPolicy{set: &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: "DEADBEEF"}}}}
+	if !p.admitsAppID("deadbeef") || p.admitsAppID("cafebabe") || p.admitsAppID("") {
+		t.Error("pinned entry")
+	}
+	p = &ingressPolicy{set: &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: anyCallerAppID}}}}
+	if !p.admitsAppID("cafebabe") || p.admitsAppID("") {
+		t.Error("wildcard entry")
+	}
+	p = &ingressPolicy{set: &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: ""}}}}
+	if !p.admitsAppID("") || !p.admitsAppID("cafebabe") {
+		t.Error("entry for any app id")
+	}
+}

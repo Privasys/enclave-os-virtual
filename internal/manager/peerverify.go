@@ -11,6 +11,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -190,6 +192,32 @@ type ingressPolicy struct {
 	slots chan struct{}
 }
 
+// sameAs reports whether q decides exactly what p does.
+func (p *ingressPolicy) sameAs(q *ingressPolicy) bool {
+	return p.attServer == q.attServer && slices.Equal(p.platforms, q.platforms) && reflect.DeepEqual(p.set, q.set)
+}
+
+// admitsAppID reports whether an entry of the set still admits a caller
+// verified with this app id (lowercase hex; "" when its certificate named
+// none): an entry for that app id, an entry for any app id, or the wildcard
+// for a caller that names one. Measurements are not re-checked here; they
+// were when the caller attested.
+func (p *ingressPolicy) admitsAppID(appID string) bool {
+	for i := range p.set.Entries {
+		switch e := p.set.Entries[i].AppID; {
+		case e == "":
+			return true
+		case e == anyCallerAppID:
+			if appID != "" {
+				return true
+			}
+		case appID != "" && strings.EqualFold(e, appID):
+			return true
+		}
+	}
+	return false
+}
+
 // admitsAnyCaller reports whether the set holds the wildcard entry.
 func (p *ingressPolicy) admitsAnyCaller() bool {
 	for i := range p.set.Entries {
@@ -251,6 +279,11 @@ func (v *ingressVerifier) setPolicy(host string, policy *ratls.DependencySet, pl
 		}
 		p.set = &ratls.DependencySet{Entries: kept}
 	}
+	// The same policy applied again (a reload, a re-delivery) changes
+	// nothing: the verifications in flight and the slots stay with it.
+	if prev, ok := v.policies[h]; ok && prev.sameAs(p) {
+		return
+	}
 	// The verdicts stay when only the callers change, as before; a new
 	// verifier starts the host's table afresh, so no verdict outlives the
 	// server that gave it.
@@ -285,7 +318,7 @@ func (v *ingressVerifier) policyFor(host string) (*ingressPolicy, bool) {
 // headers and returns nil.
 func (v *ingressVerifier) enforce(r *http.Request) error {
 	host := hostOnly(r.Host)
-	_, mutual := v.policyFor(host)
+	policy, mutual := v.policyFor(host)
 	if !mutual {
 		stripPeerHeaders(r)
 		return nil
@@ -322,6 +355,11 @@ func (v *ingressVerifier) enforce(r *http.Request) error {
 	}
 	if !strings.EqualFold(verdict.host, host) {
 		return fmt.Errorf("caller evidence was verified for host %q, not %q", verdict.host, host)
+	}
+	if !policy.admitsAppID(verdict.appID) {
+		// The owner removed this caller after it attested: its connection
+		// loses the verdict now, not when the verdict expires.
+		return fmt.Errorf("the caller is no longer an allowed caller of this app")
 	}
 
 	r.Header.Set(hdrPeerVerified, "true")
