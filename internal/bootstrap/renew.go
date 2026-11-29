@@ -146,7 +146,7 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 // sourceConfig addresses the constellation the header names, with a fresh
 // boot bearer, for reading the key's policy at renewal or rotation time.
 func sourceConfig(ctx context.Context, cfg Config, loc *vaultLocator, b *RotateBundle) (vaultkey.Config, error) {
-	bearer, err := FetchBootAttestationToken(ctx, cfg, loc.MgmtURL, loc.EnclaveID)
+	bearer, err := FetchBootAttestationToken(ctx, cfg, loc)
 	if err != nil {
 		return vaultkey.Config{}, fmt.Errorf("boot bearer: %w", err)
 	}

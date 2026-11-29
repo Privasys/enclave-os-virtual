@@ -1,0 +1,237 @@
+package bootstrap
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/Privasys/enclave-os-virtual/internal/tdx"
+)
+
+// The boot locator check (F2 (b)). The LUKS header names where the /data key
+// lives, in plaintext, so a host could rewrite it and boot the enclave on a
+// key the host controls. Before trusting it, the enclave asks the control
+// plane (at the pinned URL, over WebPKI TLS) for a nonce, quotes over the
+// nonce and the header's locator, and the control plane answers only for the
+// locator it issued to this enclave, which the enclave then compares with its
+// header. Must match management-service boot_locator.go.
+
+const (
+	// bootBindingLabelV2: report data is sha512(label || enclave_id ||
+	// nonce || sha256(canonical locator)).
+	bootBindingLabelV2 = "privasys-enclave-boot-v2"
+	// locatorCanonicalDomain prefixes the canonical locator text.
+	locatorCanonicalDomain = "privasys-locator-v1"
+)
+
+// getQuote obtains the boot quote, and bootMgmtURL the pinned control plane.
+// Tests replace them.
+var (
+	getQuote    = tdx.GetQuote
+	bootMgmtURL = pinnedMgmtURL
+)
+
+// issuedLocator is the part of a header locator the control plane issues and
+// checks: which vaults hold the key and how they are verified.
+type issuedLocator struct {
+	Handle            string   `json:"handle"`
+	Endpoints         []string `json:"endpoints"`
+	Mrenclave         string   `json:"mrenclave"`
+	AttestationServer string   `json:"attestation_server"`
+	Threshold         int      `json:"threshold"`
+}
+
+func issuedOf(loc *vaultLocator) issuedLocator {
+	return issuedLocator{Handle: loc.Handle, Endpoints: loc.Endpoints, Mrenclave: loc.Mrenclave,
+		AttestationServer: loc.AttestationServer, Threshold: loc.Threshold}
+}
+
+// normalized is the locator as both sides compare it: endpoints lowercase,
+// sorted and unique; mrenclave lowercase; a threshold of 0 or less is 2.
+func (l issuedLocator) normalized() issuedLocator {
+	seen := map[string]bool{}
+	eps := make([]string, 0, len(l.Endpoints))
+	for _, e := range l.Endpoints {
+		e = strings.ToLower(strings.TrimSpace(e))
+		if e != "" && !seen[e] {
+			seen[e] = true
+			eps = append(eps, e)
+		}
+	}
+	sort.Strings(eps)
+	t := l.Threshold
+	if t <= 0 {
+		t = 2
+	}
+	return issuedLocator{
+		Handle:            strings.TrimSpace(l.Handle),
+		Endpoints:         eps,
+		Mrenclave:         strings.ToLower(strings.TrimSpace(l.Mrenclave)),
+		AttestationServer: strings.TrimSpace(l.AttestationServer),
+		Threshold:         t,
+	}
+}
+
+func (l issuedLocator) same(o issuedLocator) bool {
+	a, b := l.normalized(), o.normalized()
+	if a.Handle != b.Handle || a.Mrenclave != b.Mrenclave || a.AttestationServer != b.AttestationServer ||
+		a.Threshold != b.Threshold || len(a.Endpoints) != len(b.Endpoints) {
+		return false
+	}
+	for i := range a.Endpoints {
+		if a.Endpoints[i] != b.Endpoints[i] {
+			return false
+		}
+	}
+	return true
+}
+
+var enclaveIDForm = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// canonicalEnclaveID is the enclave id as the control plane writes it:
+// lowercase, dashed.
+func canonicalEnclaveID(id string) (string, error) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if !enclaveIDForm.MatchString(id) {
+		return "", fmt.Errorf("enclave id %q is not a UUID", id)
+	}
+	return id, nil
+}
+
+// canonical is the text hashed into the boot quote.
+func (l issuedLocator) canonical(enclaveID string) (string, error) {
+	n := l.normalized()
+	lines := []string{locatorCanonicalDomain, enclaveID, n.Handle, strconv.Itoa(len(n.Endpoints))}
+	lines = append(lines, n.Endpoints...)
+	lines = append(lines, n.Mrenclave, n.AttestationServer, strconv.Itoa(n.Threshold))
+	for _, s := range lines {
+		if strings.ContainsAny(s, "\r\n") {
+			return "", errors.New("a locator value contains a line break")
+		}
+	}
+	if n.Handle == "" || len(n.Endpoints) == 0 || n.Mrenclave == "" {
+		return "", errors.New("a locator names a handle, at least one endpoint and a mrenclave")
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+// bootBindingV2 is the report data of a v2 boot quote.
+func bootBindingV2(enclaveID, nonce string, locatorDigest [32]byte) [64]byte {
+	h := sha512.New()
+	h.Write([]byte(bootBindingLabelV2))
+	h.Write([]byte(enclaveID))
+	h.Write([]byte(nonce))
+	h.Write(locatorDigest[:])
+	var out [64]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// errLocatorRefused: the control plane did not issue the header's locator to
+// this enclave, or answered for another one. The boot stops; retrying does
+// not help.
+var errLocatorRefused = errors.New("boot-token: the disk's key locator is not the one this enclave was issued")
+
+// FetchBootAttestationToken gets the attestation-server bearer for the /data
+// unlock, authenticated by a fresh TDX quote over a control-plane nonce and
+// the header's locator (the per-enclave credential is still locked inside
+// /data at this point). It fails unless the control plane confirms the
+// header's locator as the one it issued.
+func FetchBootAttestationToken(ctx context.Context, cfg Config, loc *vaultLocator) (string, error) {
+	cfg = applyDefaults(cfg)
+	mgmtURL, err := bootMgmtURL(loc.MgmtURL)
+	if err != nil {
+		return "", fmt.Errorf("boot-token: %w", err)
+	}
+	id, err := canonicalEnclaveID(loc.EnclaveID)
+	if err != nil {
+		return "", fmt.Errorf("boot-token: %w", err)
+	}
+	presented := issuedOf(loc)
+	canon, err := presented.canonical(id)
+	if err != nil {
+		return "", fmt.Errorf("boot-token: %w", err)
+	}
+	base := strings.TrimRight(mgmtURL, "/") + "/api/v1/enclave/"
+	client := &http.Client{Timeout: cfg.HTTPTimeout}
+
+	var challenge struct {
+		Nonce string `json:"nonce"`
+	}
+	if err := postJSON(ctx, client, base+"boot-challenge", map[string]any{"enclave_id": id}, &challenge); err != nil {
+		return "", fmt.Errorf("boot-challenge: %w", err)
+	}
+	if challenge.Nonce == "" || len(challenge.Nonce) > 128 {
+		return "", errors.New("boot-challenge: bad response")
+	}
+	binding := bootBindingV2(id, challenge.Nonce, sha256.Sum256([]byte(canon)))
+	quote, err := getQuote(binding)
+	if err != nil {
+		return "", fmt.Errorf("boot-token: tdx quote: %w", err)
+	}
+	var out struct {
+		Token   string         `json:"token"`
+		Locator *issuedLocator `json:"locator"`
+	}
+	err = postJSON(ctx, client, base+"boot-attestation-token", map[string]any{
+		"v": 2, "enclave_id": id, "nonce": challenge.Nonce,
+		"tdx_quote": base64.StdEncoding.EncodeToString(quote), "locator": presented.normalized(),
+	}, &out)
+	if errors.Is(err, errHTTPForbidden) && strings.Contains(err.Error(), "locator") {
+		return "", fmt.Errorf("%w: %v", errLocatorRefused, err)
+	}
+	if err != nil {
+		return "", fmt.Errorf("boot-token: %w", err)
+	}
+	if out.Token == "" || out.Locator == nil {
+		return "", errors.New("boot-token: bad response")
+	}
+	// The control plane answers with the locator it holds: it must be the
+	// header's, field by field.
+	if !out.Locator.same(presented) {
+		return "", fmt.Errorf("%w: the control plane holds handle %q on %v", errLocatorRefused, out.Locator.Handle, out.Locator.Endpoints)
+	}
+	return out.Token, nil
+}
+
+// errHTTPForbidden marks a 403 answer.
+var errHTTPForbidden = errors.New("HTTP 403")
+
+// postJSON POSTs body as JSON and decodes a 200 answer into out.
+func postJSON(ctx context.Context, client *http.Client, url string, body any, out any) error {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(string(raw)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("%w: %s", errHTTPForbidden, truncateStr(strings.TrimSpace(string(data)), 200))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateStr(strings.TrimSpace(string(data)), 200))
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return errors.New("bad response")
+	}
+	return nil
+}

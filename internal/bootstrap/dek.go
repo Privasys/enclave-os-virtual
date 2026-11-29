@@ -122,7 +122,12 @@ func reconstructDEK(ctx context.Context, log *zap.Logger, cfg Config, loc *vault
 			case <-time.After(10 * time.Second):
 			}
 		}
-		bearer, err := FetchBootAttestationToken(ctx, cfg, loc.MgmtURL, loc.EnclaveID)
+		bearer, err := FetchBootAttestationToken(ctx, cfg, loc)
+		if errors.Is(err, errLocatorRefused) {
+			// The control plane did not issue this header's locator: a
+			// rewritten header, which no retry fixes. The boot stops.
+			return "", err
+		}
 		if err != nil {
 			lastErr = err
 			fmt.Fprintf(os.Stderr, "manager-bootstrap: boot bearer: %v (retrying)\n", err)

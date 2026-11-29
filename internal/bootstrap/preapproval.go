@@ -45,10 +45,6 @@ import (
 // (preapproval.go redeemBindingLabel).
 const redeemBindingLabel = "privasys-enclave-redeem-v1"
 
-// bootBindingLabel must match the management service
-// (preapproval.go bootBindingLabel).
-const bootBindingLabel = "privasys-enclave-boot-v1"
-
 // RedeemStashPath is where the LUKS boot path parks the redeemed payload
 // (tmpfs — gone on reboot) for the post-mount persist run.
 const RedeemStashPath = "/run/enclave/redeem-payload.json"
@@ -196,48 +192,6 @@ func Redeem(ctx context.Context, cfg Config, token string) (*RedeemedEnclave, er
 		return &payload, nil
 	}
 	return nil, fmt.Errorf("redeem: giving up after retries: %w", lastErr)
-}
-
-// FetchBootAttestationToken gets the attestation-server bearer for the /data
-// unlock, authenticated by a fresh TDX quote bound to the enclave id (the
-// per-enclave credential is still locked inside /data at this point).
-func FetchBootAttestationToken(ctx context.Context, cfg Config, mgmtURL, enclaveID string) (string, error) {
-	cfg = applyDefaults(cfg)
-	mgmtURL, err := pinnedMgmtURL(mgmtURL)
-	if err != nil {
-		return "", fmt.Errorf("boot-token: %w", err)
-	}
-	binding := sha512.Sum512([]byte(bootBindingLabel + enclaveID))
-	quote, err := tdx.GetQuote(binding)
-	if err != nil {
-		return "", fmt.Errorf("boot-token: tdx quote: %w", err)
-	}
-	body, _ := json.Marshal(map[string]string{
-		"enclave_id": enclaveID,
-		"tdx_quote":  base64.StdEncoding.EncodeToString(quote),
-	})
-	url := strings.TrimRight(mgmtURL, "/") + "/api/v1/enclave/boot-attestation-token"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(string(body)))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: cfg.HTTPTimeout}).Do(req)
-	if err != nil {
-		return "", fmt.Errorf("boot-token request: %w", err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("boot-token: HTTP %d: %s", resp.StatusCode, truncateStr(strings.TrimSpace(string(raw)), 200))
-	}
-	var out struct {
-		Token string `json:"token"`
-	}
-	if err := json.Unmarshal(raw, &out); err != nil || out.Token == "" {
-		return "", errors.New("boot-token: bad response")
-	}
-	return out.Token, nil
 }
 
 // StashRedeemed parks the payload on tmpfs for the post-mount persist run.
