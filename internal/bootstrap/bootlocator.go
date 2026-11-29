@@ -288,7 +288,7 @@ func stashBootLocator(loc *vaultLocator) error {
 	if err := os.MkdirAll(filepath.Dir(bootLocatorStash), 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(bootLocatorStash, raw, 0o600)
+	return writeFileAtomic(bootLocatorStash, raw, 0o600)
 }
 
 // ConfirmBootLocator confirms the locator this boot opened /data with (run
