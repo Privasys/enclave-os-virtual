@@ -261,6 +261,11 @@ attestation servers hash (OID `1.3.6.1.4.1.65230.2.7`).
 Bearer tokens are sent as `Authorization: Bearer <token>` when the
 platform verifies quotes against authenticated attestation servers.
 
+The first server is the host's default for verifying the quotes of apps'
+attested callers (ingress mutual RA-TLS). An app whose owner named their own
+attestation server in its allowed callers (`attestation_server`) keeps it:
+its callers' quotes go to that server, with no token.
+
 **Request body**
 
 ```json
