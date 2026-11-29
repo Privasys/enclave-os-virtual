@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -148,6 +149,13 @@ var errLocatorRefused = errors.New("boot-token: the disk's key locator is not th
 // /data at this point). It fails unless the control plane confirms the
 // header's locator as the one it issued.
 func FetchBootAttestationToken(ctx context.Context, cfg Config, loc *vaultLocator) (string, error) {
+	return fetchBootToken(ctx, cfg, loc, "")
+}
+
+// fetchBootToken is FetchBootAttestationToken; with the enclave's credential
+// (credential, from the opened /data) it also confirms the locator, which may
+// move the control plane's record from pending to current.
+func fetchBootToken(ctx context.Context, cfg Config, loc *vaultLocator, credential string) (string, error) {
 	cfg = applyDefaults(cfg)
 	mgmtURL, err := bootMgmtURL(loc.MgmtURL)
 	if err != nil {
@@ -183,7 +191,7 @@ func FetchBootAttestationToken(ctx context.Context, cfg Config, loc *vaultLocato
 		Token   string         `json:"token"`
 		Locator *issuedLocator `json:"locator"`
 	}
-	err = postJSON(ctx, client, base+"boot-attestation-token", map[string]any{
+	err = postJSONAuth(ctx, client, base+"boot-attestation-token", credential, map[string]any{
 		"v": 2, "enclave_id": id, "nonce": challenge.Nonce,
 		"tdx_quote": base64.StdEncoding.EncodeToString(quote), "locator": presented.normalized(),
 	}, &out)
@@ -209,6 +217,11 @@ var errHTTPForbidden = errors.New("HTTP 403")
 
 // postJSON POSTs body as JSON and decodes a 200 answer into out.
 func postJSON(ctx context.Context, client *http.Client, url string, body any, out any) error {
+	return postJSONAuth(ctx, client, url, "", body, out)
+}
+
+// postJSONAuth is postJSON with a bearer credential when one is given.
+func postJSONAuth(ctx context.Context, client *http.Client, url, credential string, body any, out any) error {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -218,6 +231,9 @@ func postJSON(ctx context.Context, client *http.Client, url string, body any, ou
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if credential != "" {
+		req.Header.Set("Authorization", "Bearer "+credential)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -234,4 +250,47 @@ func postJSON(ctx context.Context, client *http.Client, url string, body any, ou
 		return errors.New("bad response")
 	}
 	return nil
+}
+
+// ConfirmDataKeyLocator presents the header's locator once more, with the
+// enclave's own credential from the opened /data, so the control plane
+// records it: a renewal's or a rotation's pending locator becomes current, and
+// an enclave's first locator is recorded. Run after every header change and at
+// every boot once /data is open, so the record follows the header before the
+// control plane mints the next move.
+func ConfirmDataKeyLocator(ctx context.Context, cfg Config, device string) error {
+	cfg = applyDefaults(cfg)
+	env, err := readEnvFile(cfg.ManagerEnvPath)
+	if err != nil {
+		return fmt.Errorf("confirm the locator: %w", err)
+	}
+	credential := env["ENCLAVE_TOKEN"]
+	if credential == "" {
+		return errors.New("confirm the locator: no enclave credential in manager.env")
+	}
+	loc, err := exportLocator(ctx, device)
+	if err != nil {
+		return fmt.Errorf("confirm the locator: %w", err)
+	}
+	if _, err := fetchBootToken(ctx, cfg, loc, credential); err != nil {
+		return fmt.Errorf("confirm the locator: %w", err)
+	}
+	return nil
+}
+
+// dataDeviceCandidates are where the /data volume appears: the GCE
+// device-name=data disk first, then the partition label.
+var dataDeviceCandidates = []string{
+	"/dev/disk/by-id/google-data",
+	"/dev/disk/by-partlabel/data",
+}
+
+// FindDataDevice returns the /data volume's device.
+func FindDataDevice() (string, error) {
+	for _, c := range dataDeviceCandidates {
+		if _, err := os.Stat(c); err == nil {
+			return c, nil
+		}
+	}
+	return "", fmt.Errorf("no /data device found (looked for %v)", dataDeviceCandidates)
 }
