@@ -90,6 +90,11 @@ type Container struct {
 	// what makes it trustworthy. Manager-owned and NOT measured, like the
 	// caller set.
 	IngressAllowedPlatforms []string `yaml:"ingress_allowed_platforms,omitempty"`
+	// IngressAttestationServer is the owner's own attestation server: when
+	// set, the callers' quotes are verified there instead of by the
+	// platform's verifier (see package ownerattest). Manager-owned and NOT
+	// measured, like the caller set.
+	IngressAttestationServer string `yaml:"ingress_attestation_server,omitempty"`
 
 	// Dependencies is the container's set of DIRECT attested cross-enclave
 	// dependencies (the egress counterpart of IngressAllowedCallers, same

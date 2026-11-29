@@ -71,7 +71,7 @@ func TestEnforceMutualHostWithoutCertPassesAnonymously(t *testing.T) {
 	v := newTestVerifier()
 	v.setPolicy("app.example", &ratls.DependencySet{
 		Entries: []ratls.DependencyEntry{{AppID: "deadbeef"}},
-	}, nil)
+	}, nil, "")
 
 	r, _ := http.NewRequest("GET", "http://app.example/", nil)
 	r.Host = "app.example"
@@ -97,7 +97,7 @@ func TestEnforceMutualHostWithBadCertRejects(t *testing.T) {
 	v := newTestVerifier()
 	v.setPolicy("app.example", &ratls.DependencySet{
 		Entries: []ratls.DependencyEntry{{AppID: "deadbeef"}},
-	}, nil)
+	}, nil, "")
 
 	r, _ := http.NewRequest("GET", "http://app.example/", nil)
 	r.Host = "app.example"
@@ -116,15 +116,15 @@ func TestSetPolicyStoreAndRemove(t *testing.T) {
 	if _, ok := v.policyFor("app.example"); ok {
 		t.Fatal("no policy expected initially")
 	}
-	v.setPolicy("App.Example", &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: "x"}}}, nil)
+	v.setPolicy("App.Example", &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: "x"}}}, nil, "")
 	if _, ok := v.policyFor("app.example"); !ok {
 		t.Fatal("policy should be found case-insensitively")
 	}
-	v.setPolicy("app.example", nil, nil)
+	v.setPolicy("app.example", nil, nil, "")
 	if _, ok := v.policyFor("app.example"); ok {
 		t.Fatal("nil policy should remove the entry")
 	}
-	v.setPolicy("app.example", &ratls.DependencySet{}, nil) // empty entries
+	v.setPolicy("app.example", &ratls.DependencySet{}, nil, "") // empty entries
 	if _, ok := v.policyFor("app.example"); ok {
 		t.Fatal("empty-entry policy should be treated as no policy")
 	}
@@ -137,18 +137,18 @@ func TestSetPolicyWildcardNeedsPlatforms(t *testing.T) {
 	wild := ratls.DependencyEntry{AppID: anyCallerAppID}
 	pinned := ratls.DependencyEntry{AppID: "x"}
 
-	v.setPolicy("a.example", &ratls.DependencySet{Entries: []ratls.DependencyEntry{wild, pinned}}, nil)
+	v.setPolicy("a.example", &ratls.DependencySet{Entries: []ratls.DependencyEntry{wild, pinned}}, nil, "")
 	p, ok := v.policyFor("a.example")
 	if !ok || p.admitsAnyCaller() || len(p.set.Entries) != 1 || p.set.Entries[0].AppID != "x" {
 		t.Fatalf("wildcard without platforms must be dropped, pinned entry kept: %+v", p)
 	}
 
-	v.setPolicy("b.example", &ratls.DependencySet{Entries: []ratls.DependencyEntry{wild}}, nil)
+	v.setPolicy("b.example", &ratls.DependencySet{Entries: []ratls.DependencyEntry{wild}}, nil, "")
 	if _, ok := v.policyFor("b.example"); ok {
 		t.Fatal("a lone wildcard without platforms must leave no policy")
 	}
 
-	v.setPolicy("c.example", &ratls.DependencySet{Entries: []ratls.DependencyEntry{wild}}, []string{"d4602590b11c770aa7b9ee404649e802"})
+	v.setPolicy("c.example", &ratls.DependencySet{Entries: []ratls.DependencyEntry{wild}}, []string{"d4602590b11c770aa7b9ee404649e802"}, "")
 	p, ok = v.policyFor("c.example")
 	if !ok || !p.admitsAnyCaller() || len(p.platforms) != 1 {
 		t.Fatalf("wildcard with platforms must be installed: %+v", p)
@@ -247,5 +247,40 @@ func TestVerdictTableRefusesWhenFull(t *testing.T) {
 	}
 	if v.verdicts.Len() != 1 {
 		t.Fatalf("after the sweep the table holds %d, want 1", v.verdicts.Len())
+	}
+}
+
+// An owner who names their own attestation server has their callers' quotes
+// verified there, with no platform credential and the restricted client;
+// every other host keeps the platform's verifier and its token; and a URL
+// the owner may not name refuses the callers instead of falling back to the
+// platform's verifier.
+func TestOwnerAttestationServerIsPerHost(t *testing.T) {
+	v := newIngressVerifier(zap.NewNop(), func() (string, string) { return "https://as.platform.example/verify", "platform-token" }, false)
+	set := &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: "deadbeef"}}}
+	v.setPolicy("owned.example", set, nil, "https://as.owner.example/verify")
+	v.setPolicy("plain.example", set, nil, "")
+	v.setPolicy("bad.example", set, nil, "http://169.254.169.254/verify")
+
+	p, _ := v.policyFor("owned.example")
+	q, err := v.quoteVerification(p)
+	if err != nil {
+		t.Fatalf("owner's server: %v", err)
+	}
+	if q.Endpoint != "https://as.owner.example/verify" || q.Token != "" || q.HTTPClient != v.ownerClient || q.HTTPClient == nil {
+		t.Errorf("owner's server: endpoint %q, token %q, restricted client %v", q.Endpoint, q.Token, q.HTTPClient == v.ownerClient)
+	}
+
+	p, _ = v.policyFor("plain.example")
+	if q, err = v.quoteVerification(p); err != nil {
+		t.Fatalf("platform's verifier: %v", err)
+	}
+	if q.Endpoint != "https://as.platform.example/verify" || q.Token != "platform-token" || q.HTTPClient != nil {
+		t.Errorf("platform's verifier: endpoint %q, token %q", q.Endpoint, q.Token)
+	}
+
+	p, _ = v.policyFor("bad.example")
+	if _, err = v.quoteVerification(p); err == nil {
+		t.Fatal("an unusable owner's server fell back instead of refusing")
 	}
 }

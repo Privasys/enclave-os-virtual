@@ -17,6 +17,8 @@ import (
 
 	ratls "enclave-os-mini/clients/go/ratls"
 
+	"github.com/Privasys/enclave-os-virtual/internal/launcher"
+	"github.com/Privasys/enclave-os-virtual/internal/ownerattest"
 	"github.com/Privasys/enclave-os-virtual/internal/tdx"
 	"github.com/Privasys/enclave-os-virtual/internal/trustedtime"
 	"github.com/Privasys/enclave-os-virtual/internal/ttlmap"
@@ -84,6 +86,9 @@ type ingressVerifier struct {
 	// verify a caller's TDX quote signature (the Intel DCAP check). Without it,
 	// verification fails closed.
 	attServer func() (url, token string)
+	// ownerClient sends a caller's quote to an owner's own attestation
+	// server (see package ownerattest).
+	ownerClient *http.Client
 
 	// allowDebugImages permits callers running a non-production ("dev") image
 	// profile. Enabled on dev platforms; false on production.
@@ -130,11 +135,18 @@ func (v *ingressVerifier) recordVerdictLocked(conn string, pv *peerVerdict) erro
 // (refuse, or bill it) stays the app's decision.
 const anyCallerAppID = "*"
 
-// ingressPolicy is one host's allowed-caller set plus the platform
-// allow-list every caller's quote is checked against.
+// ingressPolicy is one host's allowed-caller set, the platform allow-list
+// every caller's quote is checked against, and the owner's own attestation
+// server when they named one.
 type ingressPolicy struct {
 	set       *ratls.DependencySet
 	platforms []string
+	// attServer is the owner's attestation server, "" for the platform's.
+	// attServerErr is why the URL the owner named cannot be used: the
+	// host's callers are then refused, never sent to the platform's
+	// verifier instead.
+	attServer    string
+	attServerErr error
 }
 
 // admitsAnyCaller reports whether the set holds the wildcard entry.
@@ -151,6 +163,7 @@ func newIngressVerifier(log *zap.Logger, attServer func() (string, string), allo
 	v := &ingressVerifier{
 		log:              log.Named("ingress-verify"),
 		attServer:        attServer,
+		ownerClient:      ownerattest.Client(),
 		allowDebugImages: allowDebugImages,
 		policies:         make(map[string]*ingressPolicy),
 		clock:            time.Now,
@@ -169,7 +182,8 @@ func newIngressVerifier(log *zap.Logger, attServer func() (string, string), allo
 // a host. Called by the launcher via the manager's RegisterIngressPolicy.
 // A wildcard entry without a platform allow-list is dropped here, loudly:
 // the host keeps mutual auth for its pinned entries and admits nobody else.
-func (v *ingressVerifier) setPolicy(host string, policy *ratls.DependencySet, platforms []string) {
+// attServer is the owner's own attestation server, "" for the platform's.
+func (v *ingressVerifier) setPolicy(host string, policy *ratls.DependencySet, platforms []string, attServer string) {
 	h := strings.ToLower(host)
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -177,7 +191,14 @@ func (v *ingressVerifier) setPolicy(host string, policy *ratls.DependencySet, pl
 		delete(v.policies, h)
 		return
 	}
-	p := &ingressPolicy{set: policy, platforms: platforms}
+	p := &ingressPolicy{set: policy, platforms: platforms, attServer: attServer}
+	if attServer != "" {
+		if err := ownerattest.Check(attServer); err != nil {
+			p.attServerErr = err
+			v.log.Warn("the owner's attestation server cannot be used; the host's callers are refused (fail closed)",
+				zap.String("host", h), zap.Error(err))
+		}
+	}
 	if p.admitsAnyCaller() && len(platforms) == 0 {
 		kept := make([]ratls.DependencyEntry, 0, len(policy.Entries))
 		for _, e := range policy.Entries {
@@ -319,9 +340,9 @@ func (v *ingressVerifier) verifyPeerEvidence(req *peerEvidenceRequest) error {
 		}
 	}
 
-	attURL, attToken := v.attServer()
-	if attURL == "" {
-		return fmt.Errorf("no attestation server configured; cannot verify caller quote signature")
+	quoteCheck, err := v.quoteVerification(policy)
+	if err != nil {
+		return err
 	}
 	// Step 1: quote signature (Intel DCAP, via the attestation server) and the
 	// binding of report_data to the caller's leaf key, the client context and
@@ -331,11 +352,8 @@ func (v *ingressVerifier) verifyPeerEvidence(req *peerEvidenceRequest) error {
 	// self-asserted app id worth anything on the wildcard path, and an owner
 	// who lists platforms lists the ones their pinned callers run on.
 	base := &ratls.VerificationPolicy{
-		TEE: ratls.TeeTypeTDX,
-		QuoteVerification: &ratls.QuoteVerificationConfig{
-			Endpoint: attURL,
-			Token:    attToken,
-		},
+		TEE:                ratls.TeeTypeTDX,
+		QuoteVerification:  quoteCheck,
 		AllowDebugImages:   v.allowDebugImages,
 		AllowedPlatformIDs: policy.platforms,
 	}
@@ -400,6 +418,26 @@ func (v *ingressVerifier) verifyPeerEvidence(req *peerEvidenceRequest) error {
 		zap.String("conn", req.Conn),
 		zap.String("caller_app_id", hex.EncodeToString(callerAppID)))
 	return nil
+}
+
+// quoteVerification is where a host's callers' quotes are verified: the
+// owner's own attestation server when they named one, called with no
+// credential and the ownerattest client, else the platform's verifier with
+// its token. An owner's server that cannot be used refuses the callers; it
+// never falls back to the platform's verifier, which the owner chose not to
+// trust.
+func (v *ingressVerifier) quoteVerification(p *ingressPolicy) (*ratls.QuoteVerificationConfig, error) {
+	if p.attServer != "" {
+		if p.attServerErr != nil {
+			return nil, fmt.Errorf("the app's attestation server cannot be used: %w", p.attServerErr)
+		}
+		return &ratls.QuoteVerificationConfig{Endpoint: p.attServer, HTTPClient: v.ownerClient}, nil
+	}
+	url, token := v.attServer()
+	if url == "" {
+		return nil, fmt.Errorf("no attestation server configured; cannot verify caller quote signature")
+	}
+	return &ratls.QuoteVerificationConfig{Endpoint: url, Token: token}, nil
 }
 
 // handlePeerEvidence is POST /api/v1/peer-evidence: Caddy forwards a caller's
@@ -467,8 +505,8 @@ func appIDMatches(entryAppID string, callerAppID []byte) bool {
 // RegisterIngressPolicy installs the per-host allowed-caller policy for an
 // ingress mutual-RA-TLS app, with the owner's platform allow-list. Passing a
 // nil policy disables verification for the host.
-func (s *Server) RegisterIngressPolicy(hostname string, policy *ratls.DependencySet, platforms []string) {
-	s.ingress.setPolicy(hostname, policy, platforms)
+func (s *Server) RegisterIngressPolicy(hostname string, policy launcher.IngressPolicy) {
+	s.ingress.setPolicy(hostname, policy.Callers, policy.Platforms, policy.AttestationServer)
 }
 
 // -- container identity and evidence (v2) ------------------------------------

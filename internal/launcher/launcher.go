@@ -227,6 +227,12 @@ type LoadRequest struct {
 	// runtime, so without the platform check any TEE anywhere could name an
 	// app, and a paying user, of its choosing.
 	IngressAllowedPlatforms []string `json:"ingress_allowed_platforms,omitempty"`
+	// IngressAttestationServer is the owner's own attestation server for the
+	// callers above: when set, their quotes are verified there, with no
+	// platform credential, instead of by the platform's verifier. A URL the
+	// owner may not name fails the callers closed; it never falls back to
+	// the platform's verifier.
+	IngressAttestationServer string `json:"ingress_attestation_server,omitempty"`
 
 	// Dependencies is the container's DIRECT attested dependency set,
 	// stamped into the serving leaf at OID 65230.6.1 (see
@@ -434,18 +440,19 @@ func (r *LoadRequest) Validate() error {
 // separately via OID 3.4.
 func (r *LoadRequest) toContainerSpec() manifest.Container {
 	spec := manifest.Container{
-		Name:                    r.Name,
-		Image:                   r.Image,
-		Port:                    r.Port,
-		Volumes:                 r.Volumes,
-		Command:                 r.Command,
-		Internal:                r.Internal,
-		HealthCheck:             rewriteHealthCheckHost(r.HealthCheck, r.Port),
-		Storage:                 r.Storage,
-		Devices:                 r.Devices,
-		IngressAllowedCallers:   r.IngressAllowedCallers,
-		IngressAllowedPlatforms: r.IngressAllowedPlatforms,
-		Dependencies:            r.Dependencies,
+		Name:                     r.Name,
+		Image:                    r.Image,
+		Port:                     r.Port,
+		Volumes:                  r.Volumes,
+		Command:                  r.Command,
+		Internal:                 r.Internal,
+		HealthCheck:              rewriteHealthCheckHost(r.HealthCheck, r.Port),
+		Storage:                  r.Storage,
+		Devices:                  r.Devices,
+		IngressAllowedCallers:    r.IngressAllowedCallers,
+		IngressAllowedPlatforms:  r.IngressAllowedPlatforms,
+		IngressAttestationServer: r.IngressAttestationServer,
+		Dependencies:             r.Dependencies,
 	}
 	if r.Resources != nil {
 		spec.ResourceVCPUs = r.Resources.VCPUs
@@ -1236,10 +1243,8 @@ type AppHostRouter interface {
 	// caller certificate (handed over by Caddy as X-Privasys-Peer-Cert-Der +
 	// X-Privasys-Peer-Channel-Binder) against this policy and annotates the
 	// request with verified X-Privasys-Peer-* identity headers, or rejects it.
-	// platforms is the owner's platform allow-list, enforced on every
-	// caller's quote (see ContainerLoadRequest.IngressAllowedPlatforms).
-	// Passing a nil policy disables ingress verification for the host.
-	RegisterIngressPolicy(hostname string, policy *ratls.DependencySet, platforms []string)
+	// A policy with no Callers disables ingress verification for the host.
+	RegisterIngressPolicy(hostname string, policy IngressPolicy)
 	// SetSessionRelayIdentityKeySeed installs the vault-resolved
 	// session-relay identity key (enc_pub) for an app's Host from its
 	// 32-byte seed, so that app's enc_pub is stable across same-measurement
@@ -2182,7 +2187,7 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 			if mutualAuth {
 				// Register the per-host allowed-caller policy so the manager can
 				// verify the attested caller identity on every request to this app.
-				l.appHostRouter.RegisterIngressPolicy(spec.Hostname, spec.IngressAllowedCallers, spec.IngressAllowedPlatforms)
+				l.appHostRouter.RegisterIngressPolicy(spec.Hostname, ingressPolicyOf(spec))
 			}
 		}
 	}
@@ -3473,10 +3478,34 @@ func (l *Launcher) AppIDOf(containerName string) string {
 	return hex.EncodeToString(raw)
 }
 
-// SetIngressAllowedCallers replaces a loaded container's allowed callers and
-// installs the policy on its host, so an owner's signed policy takes effect
-// without a redeploy. A nil set disables ingress verification for the host.
-func (l *Launcher) SetIngressAllowedCallers(containerName string, set *ratls.DependencySet, platforms []string) error {
+// IngressPolicy is what an app's owner decides about its attested callers:
+// whom it admits, from which machines, and who verifies their quotes.
+type IngressPolicy struct {
+	// Callers are the allowed-caller entries; none disables ingress
+	// verification for the host.
+	Callers *ratls.DependencySet
+	// Platforms is the owner's platform allow-list, enforced on every
+	// caller's quote (see LoadRequest.IngressAllowedPlatforms).
+	Platforms []string
+	// AttestationServer is the owner's own attestation server, or "" for
+	// the platform's verifier (see LoadRequest.IngressAttestationServer).
+	AttestationServer string
+}
+
+// ingressPolicyOf is a spec's ingress policy.
+func ingressPolicyOf(spec manifest.Container) IngressPolicy {
+	return IngressPolicy{
+		Callers:           spec.IngressAllowedCallers,
+		Platforms:         spec.IngressAllowedPlatforms,
+		AttestationServer: spec.IngressAttestationServer,
+	}
+}
+
+// SetIngressAllowedCallers replaces a loaded container's ingress policy and
+// installs it on its host, so an owner's signed policy takes effect without
+// a redeploy. A policy with no callers disables ingress verification for
+// the host.
+func (l *Launcher) SetIngressAllowedCallers(containerName string, policy IngressPolicy) error {
 	if l == nil {
 		return fmt.Errorf("launcher is not configured")
 	}
@@ -3486,17 +3515,18 @@ func (l *Launcher) SetIngressAllowedCallers(containerName string, set *ratls.Dep
 		l.mu.Unlock()
 		return fmt.Errorf("container %q not loaded", containerName)
 	}
-	if set != nil && len(set.Entries) == 0 {
-		set = nil
+	if policy.Callers != nil && len(policy.Callers.Entries) == 0 {
+		policy.Callers = nil
 	}
-	spec.IngressAllowedCallers = set
-	spec.IngressAllowedPlatforms = platforms
+	spec.IngressAllowedCallers = policy.Callers
+	spec.IngressAllowedPlatforms = policy.Platforms
+	spec.IngressAttestationServer = policy.AttestationServer
 	l.specs[containerName] = spec
 	hostname, router := spec.Hostname, l.appHostRouter
 	l.mu.Unlock()
 
 	if hostname != "" && router != nil {
-		router.RegisterIngressPolicy(hostname, set, platforms)
+		router.RegisterIngressPolicy(hostname, policy)
 	}
 	return nil
 }

@@ -24,6 +24,7 @@ import (
 	"enclave-os-mini/clients/go/ratls"
 
 	"github.com/Privasys/enclave-os-virtual/internal/apppolicy"
+	"github.com/Privasys/enclave-os-virtual/internal/launcher"
 )
 
 // maxPolicyBody bounds a policy document.
@@ -92,15 +93,9 @@ func (s *Server) handleSetAppPolicy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var callers *struct {
-		Entries   []ratls.DependencyEntry `json:"entries"`
-		Platforms []string                `json:"platforms"`
-	}
+	var callers *signedCallers
 	if len(doc.AllowedCallers) > 0 {
-		callers = &struct {
-			Entries   []ratls.DependencyEntry `json:"entries"`
-			Platforms []string                `json:"platforms"`
-		}{}
+		callers = &signedCallers{}
 		if err := json.Unmarshal(doc.AllowedCallers, callers); err != nil {
 			s.jsonError(w, http.StatusBadRequest, "invalid allowed callers: "+err.Error())
 			return
@@ -147,8 +142,12 @@ func (s *Server) handleSetAppPolicy(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if callers != nil {
-			set := &ratls.DependencySet{Entries: callers.Entries}
-			if err := s.launcher.SetIngressAllowedCallers(name, set, callers.Platforms); err != nil {
+			policy := launcher.IngressPolicy{
+				Callers:           &ratls.DependencySet{Entries: callers.Entries},
+				Platforms:         callers.Platforms,
+				AttestationServer: callers.AttestationServer,
+			}
+			if err := s.launcher.SetIngressAllowedCallers(name, policy); err != nil {
 				fail("allowed_callers", err)
 				return
 			}
@@ -211,4 +210,13 @@ func newPolicyStore(path string, verifier apppolicy.TokenVerifier, log *zap.Logg
 			zap.String("domain", d), zap.Strings("apps", apps))
 	}
 	return store
+}
+
+// signedCallers is the allowed-callers part of an owner's signed policy:
+// whom the app admits, from which machines, and, when the owner named one,
+// the attestation server that verifies the callers' quotes.
+type signedCallers struct {
+	Entries           []ratls.DependencyEntry `json:"entries"`
+	Platforms         []string                `json:"platforms"`
+	AttestationServer string                  `json:"attestation_server"`
 }

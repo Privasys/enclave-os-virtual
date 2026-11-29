@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"enclave-os-mini/clients/go/ratls"
+
 	"github.com/Privasys/enclave-os-virtual/internal/apppolicy"
 	"github.com/Privasys/enclave-os-virtual/internal/manifest"
 	"github.com/Privasys/enclave-os-virtual/internal/surfaces"
@@ -17,16 +18,15 @@ import (
 
 // recordingRouter captures what the launcher installs for a host.
 type recordingRouter struct {
-	host      string
-	policy    *ratls.DependencySet
-	platforms []string
-	calls     int
+	host   string
+	policy IngressPolicy
+	calls  int
 }
 
 func (r *recordingRouter) RegisterAppHost(string, string) {}
 func (r *recordingRouter) UnregisterAppHost(string)       {}
-func (r *recordingRouter) RegisterIngressPolicy(hostname string, policy *ratls.DependencySet, platforms []string) {
-	r.host, r.policy, r.platforms, r.calls = hostname, policy, platforms, r.calls+1
+func (r *recordingRouter) RegisterIngressPolicy(hostname string, policy IngressPolicy) {
+	r.host, r.policy, r.calls = hostname, policy, r.calls+1
 }
 func (r *recordingRouter) SetSessionRelayIdentityKeySeed(string, []byte) error { return nil }
 func (r *recordingRouter) SetExpectedWorkloadDigest(string, [32]byte)          {}
@@ -54,17 +54,21 @@ func TestSetIngressAllowedCallersInstallsOnTheHost(t *testing.T) {
 	l.specs["app"] = manifest.Container{Hostname: "app.example.org"}
 
 	set := &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: "aaaa"}}}
-	if err := l.SetIngressAllowedCallers("app", set, []string{"platform-1"}); err != nil {
+	const as = "https://as.example.com/verify"
+	if err := l.SetIngressAllowedCallers("app", IngressPolicy{Callers: set, Platforms: []string{"platform-1"}, AttestationServer: as}); err != nil {
 		t.Fatal(err)
 	}
 	if router.calls != 1 || router.host != "app.example.org" {
 		t.Fatalf("router calls=%d host=%q", router.calls, router.host)
 	}
-	if router.policy == nil || len(router.policy.Entries) != 1 {
+	if router.policy.Callers == nil || len(router.policy.Callers.Entries) != 1 {
 		t.Fatal("the policy was not installed")
 	}
-	if len(router.platforms) != 1 || router.platforms[0] != "platform-1" {
-		t.Errorf("platforms = %v", router.platforms)
+	if len(router.policy.Platforms) != 1 || router.policy.Platforms[0] != "platform-1" {
+		t.Errorf("platforms = %v", router.policy.Platforms)
+	}
+	if router.policy.AttestationServer != as || l.specs["app"].IngressAttestationServer != as {
+		t.Errorf("attestation server: installed %q, spec %q", router.policy.AttestationServer, l.specs["app"].IngressAttestationServer)
 	}
 	if got := l.specs["app"].IngressAllowedCallers; got == nil || len(got.Entries) != 1 {
 		t.Error("the spec did not keep the new callers")
@@ -72,13 +76,13 @@ func TestSetIngressAllowedCallersInstallsOnTheHost(t *testing.T) {
 
 	// An empty set disables ingress verification rather than admitting nobody
 	// by accident.
-	if err := l.SetIngressAllowedCallers("app", &ratls.DependencySet{}, nil); err != nil {
+	if err := l.SetIngressAllowedCallers("app", IngressPolicy{Callers: &ratls.DependencySet{}}); err != nil {
 		t.Fatal(err)
 	}
-	if router.policy != nil {
+	if router.policy.Callers != nil {
 		t.Error("an empty set left a policy installed")
 	}
-	if err := l.SetIngressAllowedCallers("missing", set, nil); err == nil {
+	if err := l.SetIngressAllowedCallers("missing", IngressPolicy{Callers: set}); err == nil {
 		t.Error("an unknown container was accepted")
 	}
 }

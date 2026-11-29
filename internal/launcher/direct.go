@@ -78,8 +78,9 @@ func (l *Launcher) applySignedPolicy(req *LoadRequest) {
 	callers, deps, owners := src.SignedFor(hex.EncodeToString(raw))
 	if len(callers) > 0 {
 		var c struct {
-			Entries   []ratls.DependencyEntry `json:"entries"`
-			Platforms []string                `json:"platforms"`
+			Entries           []ratls.DependencyEntry `json:"entries"`
+			Platforms         []string                `json:"platforms"`
+			AttestationServer string                  `json:"attestation_server"`
 		}
 		if err := json.Unmarshal(callers, &c); err == nil {
 			if len(c.Entries) > 0 {
@@ -88,6 +89,7 @@ func (l *Launcher) applySignedPolicy(req *LoadRequest) {
 				req.IngressAllowedCallers = nil
 			}
 			req.IngressAllowedPlatforms = c.Platforms
+			req.IngressAttestationServer = c.AttestationServer
 		} else {
 			l.log.Warn("signed allowed callers unreadable; keeping the load request's", zap.String("container", req.Name), zap.Error(err))
 		}
