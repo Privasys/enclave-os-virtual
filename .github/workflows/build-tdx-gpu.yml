@@ -66,7 +66,7 @@ env:
   # checksum database (no GONOSUMDB): the toolchain itself is pinned in go.mod.
   CVM_KERNEL_TAG: kernel-v0.5.2
   CVM_IMAGES_TAG: tdx-gpu-v0.6.2
-  RA_TLS_CLIENTS_REF: 9847bb912706a7c040998c1f4fa0cd3043782c1c
+  RA_TLS_CLIENTS_REF: a3d1f909c4f9b16f0076490599e8b22b0fb3c1bc
   VAULTS_CLIENT_REF: d3aab925133c9a5d99391b03e92601943a4dff71
   XCADDY_VERSION: v0.4.7
   CADDY_VERSION: v2.11.7
