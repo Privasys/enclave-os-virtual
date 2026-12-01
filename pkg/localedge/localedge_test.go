@@ -321,3 +321,13 @@ func TestOptionalConfigureNeverFreezes(t *testing.T) {
 		t.Errorf("optional configure froze the app: %d", res.StatusCode)
 	}
 }
+
+// A refusal on the clear leg goes out through the clear writer, with the
+// runtime's headers, as on the platform.
+func TestClearRefusalsCarryTheClearHeaders(t *testing.T) {
+	e := newEdge(t, manifest, owner)
+	res, _ := do(e, "GET", "/", nil)
+	if res.StatusCode != http.StatusServiceUnavailable || res.Header.Get("X-Privasys-Transport") != "public" || res.Header.Get("Content-Security-Policy") == "" || res.Header.Get("Retry-After") != "5" {
+		t.Errorf("held static page: %d %v", res.StatusCode, res.Header)
+	}
+}

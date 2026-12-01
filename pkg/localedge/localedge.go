@@ -352,7 +352,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isConfigure := e.configure != nil && routeauth.MatchesEndpoint(e.configure.Method, e.configure.Path, r)
 	if ra, ok := routeauth.Match(e.routes, r); ok && !isConfigure {
 		if err := routeGrant(ra, id, bearer); err != nil {
-			jsonError(w, http.StatusForbidden, "route "+ra.Path+" requires "+label(ra)+": "+err.Error())
+			jsonError(out, http.StatusForbidden, "route "+ra.Path+" requires "+label(ra)+": "+err.Error())
 			e.logf("%s %s  refused: %v", r.Method, path, err)
 			return
 		}
@@ -366,20 +366,25 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if e.configure != nil {
 		if !isConfigure && !e.configured.Load() {
-			w.Header().Set("Retry-After", "5")
-			jsonError(w, http.StatusServiceUnavailable, "container is awaiting initial configuration")
+			out.Header().Set("Retry-After", "5")
+			jsonError(out, http.StatusServiceUnavailable, "container is awaiting initial configuration")
 			e.logf("%s %s  held: awaiting the first %s %s", r.Method, path, e.configure.Method, e.configure.Path)
 			return
 		}
 		if isConfigure {
 			if err := ownerGrant(id, bearer); err != nil {
-				jsonError(w, http.StatusForbidden, "configure requires the app owner or admin: "+err.Error())
+				jsonError(out, http.StatusForbidden, "configure requires the app owner or admin: "+err.Error())
 				e.logf("%s %s  refused: %v", r.Method, path, err)
 				return
 			}
 			grantConfigure(r.Header, id)
 			r.Header.Del("Authorization")
 		}
+	}
+	if !clear && bearerToken(r.Header.Get("Authorization")) != "" {
+		// The runtime removes a platform token from every request before
+		// the app; locally the edge cannot tell one from the app's own.
+		e.logf("%s %s  note: a bearer reaches the app; if it is a platform token, the platform removes it, so do not read it", r.Method, path)
 	}
 	rw := &statusWriter{ResponseWriter: out}
 	e.proxy.ServeHTTP(rw, r)
