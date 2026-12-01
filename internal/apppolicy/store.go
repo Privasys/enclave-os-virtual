@@ -107,11 +107,15 @@ func (s *Store) Approver(appID string) string {
 // The rules are:
 //   - the document must name appID, the app it was delivered to; anything
 //     else is refused before the store is touched;
-//   - the first document pins the subject who approved it, and its seq;
+//   - the first document must be approved by one of the app's owners (owners,
+//     the subjects its load request names): anyone can obtain an approval for
+//     any app's handle from the identity provider, which holds no app data,
+//     so ownership is checked here. It pins the subject who approved it, and
+//     its seq;
 //   - later documents must be approved by that subject and carry a higher seq;
 //   - a document may name the NEXT approver, which is how an app changes hands,
 //     but it must still be approved by the current one.
-func (s *Store) Accept(raw []byte, appID string) (*Document, []byte, error) {
+func (s *Store) Accept(raw []byte, appID string, owners []string) (*Document, []byte, error) {
 	doc, rawDoc, token, err := Parse(raw)
 	if err != nil {
 		return nil, nil, err
@@ -149,6 +153,9 @@ func (s *Store) Accept(raw []byte, appID string) (*Document, []byte, error) {
 				return nil, nil, fmt.Errorf("%w: %s", ErrDomainTaken, d)
 			}
 		}
+	}
+	if !pinned && !slices.Contains(owners, sub) {
+		return nil, nil, fmt.Errorf("apppolicy: %s is not an owner of this app, so cannot approve its first policy", sub)
 	}
 	if pinned {
 		if sub != current.Approver {

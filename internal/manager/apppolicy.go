@@ -67,7 +67,9 @@ func (s *Server) handleSetAppPolicy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	doc, rawDoc, err := s.policy.Accept(raw, appID)
+	// The app's owners as its load request names them: only one of them may
+	// approve its first policy.
+	doc, rawDoc, err := s.policy.Accept(raw, appID, s.launcher.ContainerFreezeState(name).Owners)
 	if errors.Is(err, apppolicy.ErrDomainTaken) {
 		s.log.Warn("app policy refused", zap.String("container", name), zap.Error(err))
 		s.jsonError(w, http.StatusConflict, err.Error())

@@ -65,6 +65,9 @@ func envelope(t *testing.T, docJSON, token string) []byte {
 
 const testApp = "11112222333344445555666677778888"
 
+// testOwners are the owners the app's load request names.
+var testOwners = []string{"owner-1", "owner-2"}
+
 func docJSON(seq uint64, extra string) string {
 	return fmt.Sprintf(`{"v":1,"app_id":%q,"seq":%d%s}`, testApp, seq, extra)
 }
@@ -88,14 +91,14 @@ func TestFirstDocumentPinsTheApprover(t *testing.T) {
 		t.Fatal("a fresh app is already pinned")
 	}
 	doc := docJSON(1, "")
-	if _, _, err := s.Accept(envelope(t, doc, idp.approve(t, "owner-1", doc)), testApp); err != nil {
+	if _, _, err := s.Accept(envelope(t, doc, idp.approve(t, "owner-1", doc)), testApp, testOwners); err != nil {
 		t.Fatalf("first document refused: %v", err)
 	}
 	if s.Approver(testApp) != "owner-1" {
 		t.Fatalf("approver = %q", s.Approver(testApp))
 	}
 	next := docJSON(2, "")
-	if _, _, err := s.Accept(envelope(t, next, idp.approve(t, "someone-else", next)), testApp); err == nil {
+	if _, _, err := s.Accept(envelope(t, next, idp.approve(t, "someone-else", next)), testApp, testOwners); err == nil {
 		t.Fatal("another subject's approval was accepted")
 	}
 }
@@ -109,10 +112,10 @@ func TestApprovalDoesNotTransferToAnotherDocument(t *testing.T) {
 	token := idp.approve(t, "owner-1", approved)
 
 	other := docJSON(1, `,"owners":["attacker"]`)
-	if _, _, err := s.Accept(envelope(t, other, token), testApp); err == nil {
+	if _, _, err := s.Accept(envelope(t, other, token), testApp, testOwners); err == nil {
 		t.Fatal("an approval for one document installed another")
 	}
-	if _, _, err := s.Accept(envelope(t, approved, token), testApp); err != nil {
+	if _, _, err := s.Accept(envelope(t, approved, token), testApp, testOwners); err != nil {
 		t.Fatalf("the approved document was refused: %v", err)
 	}
 }
@@ -121,17 +124,17 @@ func TestSequenceMustAdvance(t *testing.T) {
 	idp := newIdP()
 	s := newStore(t, idp)
 	five := docJSON(5, "")
-	if _, _, err := s.Accept(envelope(t, five, idp.approve(t, "owner-1", five)), testApp); err != nil {
+	if _, _, err := s.Accept(envelope(t, five, idp.approve(t, "owner-1", five)), testApp, testOwners); err != nil {
 		t.Fatal(err)
 	}
 	for _, seq := range []uint64{4, 5} {
 		d := docJSON(seq, "")
-		if _, _, err := s.Accept(envelope(t, d, idp.approve(t, "owner-1", d)), testApp); err == nil {
+		if _, _, err := s.Accept(envelope(t, d, idp.approve(t, "owner-1", d)), testApp, testOwners); err == nil {
 			t.Errorf("seq %d was accepted after 5", seq)
 		}
 	}
 	six := docJSON(6, "")
-	if _, _, err := s.Accept(envelope(t, six, idp.approve(t, "owner-1", six)), testApp); err != nil {
+	if _, _, err := s.Accept(envelope(t, six, idp.approve(t, "owner-1", six)), testApp, testOwners); err != nil {
 		t.Errorf("seq 6 refused: %v", err)
 	}
 }
@@ -142,25 +145,25 @@ func TestApproverHandover(t *testing.T) {
 	idp := newIdP()
 	s := newStore(t, idp)
 	first := docJSON(1, "")
-	if _, _, err := s.Accept(envelope(t, first, idp.approve(t, "owner-1", first)), testApp); err != nil {
+	if _, _, err := s.Accept(envelope(t, first, idp.approve(t, "owner-1", first)), testApp, testOwners); err != nil {
 		t.Fatal(err)
 	}
 	handover := docJSON(2, `,"approver":"owner-2"`)
 	// The incoming owner cannot hand the app to themselves.
-	if _, _, err := s.Accept(envelope(t, handover, idp.approve(t, "owner-2", handover)), testApp); err == nil {
+	if _, _, err := s.Accept(envelope(t, handover, idp.approve(t, "owner-2", handover)), testApp, testOwners); err == nil {
 		t.Fatal("the incoming approver approved their own handover")
 	}
-	if _, _, err := s.Accept(envelope(t, handover, idp.approve(t, "owner-1", handover)), testApp); err != nil {
+	if _, _, err := s.Accept(envelope(t, handover, idp.approve(t, "owner-1", handover)), testApp, testOwners); err != nil {
 		t.Fatalf("handover refused: %v", err)
 	}
 	if got := s.Approver(testApp); got != "owner-2" {
 		t.Fatalf("approver after handover = %q", got)
 	}
 	after := docJSON(3, "")
-	if _, _, err := s.Accept(envelope(t, after, idp.approve(t, "owner-1", after)), testApp); err == nil {
+	if _, _, err := s.Accept(envelope(t, after, idp.approve(t, "owner-1", after)), testApp, testOwners); err == nil {
 		t.Error("the previous owner still approved policy")
 	}
-	if _, _, err := s.Accept(envelope(t, after, idp.approve(t, "owner-2", after)), testApp); err != nil {
+	if _, _, err := s.Accept(envelope(t, after, idp.approve(t, "owner-2", after)), testApp, testOwners); err != nil {
 		t.Errorf("the new owner was refused: %v", err)
 	}
 }
@@ -173,7 +176,7 @@ func TestApprovalMustBeAStepUp(t *testing.T) {
 	doc := docJSON(1, "")
 	token := idp.approve(t, "owner-1", doc)
 	idp.tokens[token]["amr"] = []interface{}{"pwd"}
-	if _, _, err := s.Accept(envelope(t, doc, token), testApp); err == nil {
+	if _, _, err := s.Accept(envelope(t, doc, token), testApp, testOwners); err == nil {
 		t.Fatal("a token with no step-up was accepted")
 	}
 }
@@ -184,7 +187,7 @@ func TestUnverifiableTokenIsRefused(t *testing.T) {
 	doc := docJSON(1, "")
 	token := idp.approve(t, "owner-1", doc)
 	idp.fail = true
-	if _, _, err := s.Accept(envelope(t, doc, token), testApp); err == nil {
+	if _, _, err := s.Accept(envelope(t, doc, token), testApp, testOwners); err == nil {
 		t.Fatal("a token the identity provider rejected was accepted")
 	}
 }
@@ -197,7 +200,7 @@ func TestPinsSurviveReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := docJSON(2, "")
-	if _, _, err := s.Accept(envelope(t, doc, idp.approve(t, "owner-1", doc)), testApp); err != nil {
+	if _, _, err := s.Accept(envelope(t, doc, idp.approve(t, "owner-1", doc)), testApp, testOwners); err != nil {
 		t.Fatal(err)
 	}
 	again, err := NewStore(path, idp)
@@ -207,7 +210,7 @@ func TestPinsSurviveReload(t *testing.T) {
 	if again.Approver(testApp) != "owner-1" {
 		t.Fatal("the pin did not survive a reload")
 	}
-	if _, _, err := again.Accept(envelope(t, doc, idp.approve(t, "owner-1", doc)), testApp); err == nil {
+	if _, _, err := again.Accept(envelope(t, doc, idp.approve(t, "owner-1", doc)), testApp, testOwners); err == nil {
 		t.Error("the reloaded store forgot the sequence")
 	}
 }
@@ -229,7 +232,7 @@ func TestMalformedEnvelopesAreRefused(t *testing.T) {
 		"edited in situ": envelope(t, strings.Replace(doc, `"seq":1`, `"seq":9`, 1), good),
 	}
 	for name, raw := range cases {
-		if _, _, err := s.Accept(raw, testApp); err == nil {
+		if _, _, err := s.Accept(raw, testApp, testOwners); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
 	}
@@ -242,7 +245,7 @@ func TestConstellationIsPinnedAndKept(t *testing.T) {
 	s := newStore(t, idp)
 
 	withVault := docJSON(1, `,"constellation":{"mrenclave":"abc123","endpoints":["v1:8443","v2:8443"]}`)
-	if _, _, err := s.Accept(envelope(t, withVault, idp.approve(t, "owner-1", withVault)), testApp); err != nil {
+	if _, _, err := s.Accept(envelope(t, withVault, idp.approve(t, "owner-1", withVault)), testApp, testOwners); err != nil {
 		t.Fatal(err)
 	}
 	c := s.ConstellationFor(testApp)
@@ -269,7 +272,7 @@ func TestConstellationIsPinnedAndKept(t *testing.T) {
 
 	// A later document about peers alone must not unpin the vault.
 	peers := docJSON(2, `,"dependencies":{"entries":[]}`)
-	if _, _, err := s.Accept(envelope(t, peers, idp.approve(t, "owner-1", peers)), testApp); err != nil {
+	if _, _, err := s.Accept(envelope(t, peers, idp.approve(t, "owner-1", peers)), testApp, testOwners); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.ConstellationFor(testApp); !got.Valid() || got.Mrenclave != "abc123" {
@@ -321,14 +324,14 @@ func TestDocumentForAnotherAppPinsNothing(t *testing.T) {
 	doc := docJSON(1, "")
 	raw := envelope(t, doc, idp.approve(t, "owner-1", doc))
 	for _, target := range []string{"99998888777766665555444433332222", ""} {
-		if _, _, err := s.Accept(raw, target); err == nil {
+		if _, _, err := s.Accept(raw, target, testOwners); err == nil {
 			t.Fatalf("a document for %s was accepted for %q", testApp, target)
 		}
 	}
 	if s.Pinned(testApp) {
 		t.Fatal("a refused document pinned its app")
 	}
-	if _, _, err := s.Accept(raw, testApp); err != nil {
+	if _, _, err := s.Accept(raw, testApp, testOwners); err != nil {
 		t.Fatalf("the same document for its own app: %v", err)
 	}
 }
@@ -351,7 +354,7 @@ func TestDirectDomainHasOneOwnerInTheStore(t *testing.T) {
 	}
 	accept := func(app string, seq uint64, domains string) error {
 		d := docFor(app, seq, domains)
-		_, _, err := s.Accept(envelope(t, d, idp.approve(t, "owner-"+app[:4], d)), app)
+		_, _, err := s.Accept(envelope(t, d, idp.approve(t, "owner-"+app[:4], d)), app, []string{"owner-" + app[:4]})
 		return err
 	}
 
@@ -414,11 +417,29 @@ func TestContestedDomainHasNoOwner(t *testing.T) {
 		t.Fatalf("contested = %v", c)
 	}
 	d := fmt.Sprintf(`{"v":1,"app_id":%q,"seq":2,"domains":["shop.example.com","b.example.com"]}`, testApp)
-	if _, _, err := s.Accept(envelope(t, d, idp.approve(t, "owner-1111", d)), testApp); err != nil {
+	if _, _, err := s.Accept(envelope(t, d, idp.approve(t, "owner-1111", d)), testApp, testOwners); err != nil {
 		t.Fatalf("a holder's update that keeps the contested domain: %v", err)
 	}
 	d = fmt.Sprintf(`{"v":1,"app_id":%q,"seq":1,"domains":["shop.example.com"]}`, third)
-	if _, _, err := s.Accept(envelope(t, d, idp.approve(t, "owner-aaaa", d)), third); !errors.Is(err, ErrDomainTaken) {
+	if _, _, err := s.Accept(envelope(t, d, idp.approve(t, "owner-aaaa", d)), third, []string{"owner-aaaa"}); !errors.Is(err, ErrDomainTaken) {
 		t.Fatalf("a third app's claim: %v", err)
+	}
+}
+
+// Anyone can get an approval for any app's handle from the identity provider,
+// so the first document of an app is accepted only from one of its owners: a
+// stranger cannot pin themselves as the approver of an app with no policy yet.
+func TestTheFirstDocumentNeedsAnOwner(t *testing.T) {
+	idp := newIdP()
+	s := newStore(t, idp)
+	doc := docJSON(1, "")
+	if _, _, err := s.Accept(envelope(t, doc, idp.approve(t, "stranger", doc)), testApp, testOwners); err == nil {
+		t.Fatal("a stranger's approval pinned the app's policy")
+	}
+	if _, _, err := s.Accept(envelope(t, doc, idp.approve(t, "stranger", doc)), testApp, nil); err == nil {
+		t.Fatal("an app with no owners accepted a first policy")
+	}
+	if _, _, err := s.Accept(envelope(t, doc, idp.approve(t, "owner-2", doc)), testApp, testOwners); err != nil {
+		t.Fatalf("an owner's first policy was refused: %v", err)
 	}
 }
