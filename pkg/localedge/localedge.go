@@ -1,0 +1,557 @@
+// Package localedge serves an app on a developer's machine the way the
+// enclave runtime serves it on the platform, without enclave-os-virtual: it
+// is the edge behind `privasys dev run`. It reads the app's manifest
+// (privasys.json, the document the image's org.privasys.manifest label
+// carries), refuses it where the launcher would refuse the image, and in
+// front of the app it applies the runtime's own code:
+//
+//   - the declared static and public surfaces are served in the clear with
+//     the clear leg's header allow-lists in both directions, the CORS answer
+//     and the page security headers (package clearleg), exactly as on the
+//     gateway-terminated leg;
+//   - every other route is private: on the platform a browser reaches it
+//     through a sealed session, so here it is stamped
+//     X-Privasys-Transport: sealed and carries the identity headers of the
+//     developer's sign-in (X-Privasys-Sub, -Email, -Name), or none when the
+//     edge runs anonymous;
+//   - the configure endpoint is answered as on the platform: owner or admin
+//     only, X-Privasys-Configure-Authorized on a pass, and every other route
+//     held with a 503 until the first configure call succeeds (unless the
+//     manifest marks configure optional);
+//   - guarded routes (tools[].x-privasys.auth) are checked against the
+//     development identity;
+//   - every header only the runtime may set is removed from the request
+//     first, so an app cannot come to depend on a client sending it.
+//
+// What it does not do, and says so at start: no attestation, no sealing, no
+// prices (a priced route is served unbilled), no rate limits, no vault keys.
+// It is a development tool: it listens on loopback only, refuses requests for
+// any other host name (DNS rebinding) and refuses a cross-origin write to a
+// private route (another page in the developer's browser).
+package localedge
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"sort"
+	"strings"
+	"sync/atomic"
+
+	"github.com/Privasys/enclave-os-virtual/internal/apifees"
+	"github.com/Privasys/enclave-os-virtual/pkg/clearleg"
+	"github.com/Privasys/enclave-os-virtual/pkg/routeauth"
+	"github.com/Privasys/enclave-os-virtual/pkg/surfaces"
+)
+
+// TransportSealed is the transport stamp of a private request: on the
+// platform a browser's private request arrives unsealed from a session.
+const TransportSealed = "sealed"
+
+// The identity and grant headers the runtime asserts to the app.
+const (
+	SubHeader                 = "X-Privasys-Sub"
+	EmailHeader               = "X-Privasys-Email"
+	NameHeader                = "X-Privasys-Name"
+	ConfigureAuthorizedHeader = "X-Privasys-Configure-Authorized"
+)
+
+// Identity is the development sign-in the edge asserts on private routes.
+type Identity struct {
+	Sub   string
+	Email string
+	Name  string
+	// Roles are the caller's app roles: "owner" or "admin" pass the configure
+	// gate and owner routes; any name is matched by role(...) routes.
+	Roles []string
+}
+
+func (id *Identity) has(role string) bool {
+	if id == nil {
+		return false
+	}
+	for _, r := range id.Roles {
+		if r == role {
+			return true
+		}
+	}
+	return false
+}
+
+// appRole is "owner" or "admin" when the identity holds one, else "".
+func (id *Identity) appRole() string {
+	switch {
+	case id.has("owner"):
+		return "owner"
+	case id.has("admin"):
+		return "admin"
+	}
+	return ""
+}
+
+// Configure is the app's configure endpoint, as the platform derives it from
+// the manifest.
+type Configure struct {
+	Method   string
+	Path     string
+	Optional bool
+}
+
+// Config sets up an Edge.
+type Config struct {
+	// Manifest is the app's privasys.json.
+	Manifest []byte
+	// App is the app's local address, e.g. http://127.0.0.1:8080.
+	App *url.URL
+	// Identity is asserted on private routes; nil runs anonymous.
+	Identity *Identity
+	// Logf receives one line per request and per refusal; nil discards.
+	Logf func(format string, args ...any)
+}
+
+// Edge is the local edge for one app.
+type Edge struct {
+	surf       *surfaces.Surfaces
+	routes     []routeauth.RouteAuth
+	configure  *Configure
+	priced     []string
+	id         *Identity
+	logf       func(string, ...any)
+	proxy      *httputil.ReverseProxy
+	configured atomic.Bool
+}
+
+// New reads the manifest and refuses it where the launcher would refuse the
+// image: a malformed surfaces block or auth annotation, a priced or the
+// configure route declared in the clear, a guarded route also declared
+// public or static.
+func New(cfg Config) (*Edge, error) {
+	if cfg.App == nil || cfg.App.Host == "" {
+		return nil, errors.New("localedge: the app address is missing")
+	}
+	raw := strings.TrimSpace(string(cfg.Manifest))
+	e := &Edge{id: cfg.Identity, logf: cfg.Logf}
+	if e.logf == nil {
+		e.logf = func(string, ...any) {}
+	}
+	if raw != "" {
+		surf, err := surfaces.Parse(raw)
+		if err != nil {
+			return nil, err
+		}
+		e.surf = surf
+		if e.routes, err = routeauth.Parse(raw); err != nil {
+			return nil, err
+		}
+		tbl, err := apifees.ParseManifest(raw)
+		if err != nil {
+			return nil, fmt.Errorf("manifest prices: %w", err)
+		}
+		for p := range tbl {
+			e.priced = append(e.priced, p)
+		}
+		sort.Strings(e.priced)
+		if e.configure, err = ConfigureFromManifest([]byte(raw)); err != nil {
+			return nil, err
+		}
+	}
+	if !e.surf.Empty() {
+		if err := e.surf.CheckPriced(e.priced); err != nil {
+			return nil, err
+		}
+		if e.configure != nil {
+			if err := e.surf.CheckConfigAPI(e.configure.Method, e.configure.Path); err != nil {
+				return nil, err
+			}
+		}
+		if err := routeauth.CheckSurfaces(e.routes, e.surf); err != nil {
+			return nil, err
+		}
+	}
+	if e.configure == nil || e.configure.Optional {
+		e.configured.Store(true)
+	}
+	target := cfg.App
+	e.proxy = &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = pr.In.Host
+			if c, ok := pr.In.Context().Value(clientKey{}).(string); ok && c != "" {
+				pr.Out.Header.Set("X-Forwarded-For", c)
+			}
+			pr.Out.Header.Set("X-Forwarded-Proto", "http")
+			pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			e.logf("app unreachable at %s: %v", target, err)
+			jsonError(w, http.StatusBadGateway, "the app is not answering at "+target.String())
+		},
+	}
+	return e, nil
+}
+
+// ConfigureFromManifest derives the configure endpoint as the control plane
+// does: the top-level configure section (optional, or readiness-gated, means
+// no freeze), else a tool with role "config", else a legacy config_api block.
+func ConfigureFromManifest(raw []byte) (*Configure, error) {
+	var m struct {
+		Configure *struct {
+			Endpoint      string `json:"endpoint"`
+			Optional      bool   `json:"optional"`
+			ReadinessPath string `json:"readiness_path"`
+		} `json:"configure"`
+		Tools []struct {
+			Role     string `json:"role"`
+			Endpoint string `json:"endpoint"`
+		} `json:"tools"`
+		ConfigAPI *struct {
+			Method string `json:"method"`
+			Path   string `json:"path"`
+		} `json:"config_api"`
+	}
+	if err := jsonUnmarshalManifest(raw, &m); err != nil {
+		return nil, err
+	}
+	if m.Configure != nil && m.Configure.Endpoint != "" {
+		return &Configure{Method: http.MethodPost, Path: m.Configure.Endpoint,
+			Optional: m.Configure.Optional || m.Configure.ReadinessPath != ""}, nil
+	}
+	for _, t := range m.Tools {
+		if t.Role == "config" && t.Endpoint != "" {
+			return &Configure{Method: http.MethodPost, Path: t.Endpoint}, nil
+		}
+	}
+	if m.ConfigAPI != nil && m.ConfigAPI.Path != "" {
+		method := strings.ToUpper(strings.TrimSpace(m.ConfigAPI.Method))
+		if method == "" {
+			method = http.MethodPost
+		}
+		return &Configure{Method: method, Path: m.ConfigAPI.Path}, nil
+	}
+	return nil, nil
+}
+
+// Summary describes what the edge enforces, one line each, for the start-up
+// banner.
+func (e *Edge) Summary() []string {
+	var out []string
+	out = append(out, "in the clear: "+e.surf.Summary())
+	if len(e.surf.SecurityHeaders) > 0 {
+		names := make([]string, 0, len(e.surf.SecurityHeaders))
+		for n := range e.surf.SecurityHeaders {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		out = append(out, "page security headers on static responses: "+strings.Join(names, ", "))
+	}
+	switch {
+	case e.id == nil:
+		out = append(out, "private routes: anonymous (no X-Privasys-Sub)")
+	default:
+		role := e.id.appRole()
+		if role == "" {
+			role = "no app role"
+		}
+		out = append(out, fmt.Sprintf("private routes: signed in as %s (%s)", e.id.Sub, role))
+	}
+	if e.configure != nil {
+		mode := "every other route waits for it"
+		if e.configure.Optional {
+			mode = "optional, nothing waits"
+		}
+		out = append(out, fmt.Sprintf("configure: %s %s, owner or admin only; %s", e.configure.Method, e.configure.Path, mode))
+	}
+	for _, ra := range e.routes {
+		if ra.Policy != routeauth.PolicyPublic {
+			out = append(out, fmt.Sprintf("guarded route: %s requires %s", ra.Path, ra.Policy))
+		}
+	}
+	if len(e.priced) > 0 {
+		out = append(out, "priced routes served UNBILLED locally: "+strings.Join(e.priced, ", "))
+	}
+	return out
+}
+
+type clientKey struct{}
+
+// ServeHTTP applies the runtime's rules and proxies to the app.
+func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !loopback(r.RemoteAddr) {
+		jsonError(w, http.StatusForbidden, "the local edge serves this machine only")
+		return
+	}
+	if !localHost(r.Host) {
+		// A page elsewhere can point a name it controls at 127.0.0.1 (DNS
+		// rebinding); only loopback names are served.
+		jsonError(w, http.StatusMisdirectedRequest, "the local edge serves localhost names only")
+		return
+	}
+	stripRuntimeHeaders(r.Header)
+	client, _, _ := net.SplitHostPort(r.RemoteAddr)
+	r = r.WithContext(context.WithValue(r.Context(), clientKey{}, client))
+	path := r.URL.Path
+
+	// The clear leg: a CORS preflight for a public path, a static GET/HEAD
+	// or a declared public route.
+	if r.Method == http.MethodOptions && e.surf.OpenCORS() && len(e.surf.PublicMethods(path)) > 0 {
+		clearleg.WritePreflight(w, e.surf, path, clearleg.Public)
+		e.logf("%s %s  clear (preflight)", r.Method, path)
+		return
+	}
+	if e.surf.Covers(r.Method, path) {
+		if clearleg.IsUpgrade(r) {
+			jsonError(w, http.StatusForbidden, "no upgrade on a public route")
+			return
+		}
+		if clearleg.ScrubRequest(r, e.surf, clearleg.Public) {
+			e.logf("%s %s  a credential arrived on a public route; dropped before the app (on the platform the gateway would have seen it)", r.Method, path)
+		}
+		_, isPublic := e.surf.PublicRoute(r.Method, path)
+		rw := &statusWriter{ResponseWriter: clearleg.NewResponseWriter(w, e.surf, isPublic, clearleg.Public)}
+		e.proxy.ServeHTTP(rw, r)
+		e.logf("%s %s  clear -> %d", r.Method, path, rw.status())
+		return
+	}
+
+	// Private: what a browser sends through a sealed session.
+	if crossOriginWrite(r) {
+		jsonError(w, http.StatusForbidden, "a cross-origin write to a private route; on the platform it could not carry this session")
+		e.logf("%s %s  refused: cross-origin write from %s", r.Method, path, r.Header.Get("Origin"))
+		return
+	}
+	r.Header.Set(clearleg.TransportHeader, TransportSealed)
+	e.assertIdentity(r.Header)
+
+	isConfigure := e.configure != nil && routeauth.MatchesEndpoint(e.configure.Method, e.configure.Path, r)
+	if ra, ok := routeauth.Match(e.routes, r); ok && !isConfigure {
+		if err := e.routeGrant(ra); err != nil {
+			jsonError(w, http.StatusForbidden, "route "+ra.Path+" requires "+label(ra)+": "+err.Error())
+			e.logf("%s %s  refused: %v", r.Method, path, err)
+			return
+		}
+		if ra.Policy == routeauth.PolicyOwner {
+			e.grantConfigure(r.Header)
+		}
+	}
+	if e.configure != nil {
+		if !isConfigure && !e.configured.Load() {
+			w.Header().Set("Retry-After", "5")
+			jsonError(w, http.StatusServiceUnavailable, "container is awaiting initial configuration")
+			e.logf("%s %s  held: awaiting the first %s %s", r.Method, path, e.configure.Method, e.configure.Path)
+			return
+		}
+		if isConfigure {
+			if e.id.appRole() == "" {
+				jsonError(w, http.StatusForbidden, "configure requires the app owner or admin")
+				e.logf("%s %s  refused: configure needs the owner or admin role", r.Method, path)
+				return
+			}
+			e.grantConfigure(r.Header)
+		}
+	}
+	rw := &statusWriter{ResponseWriter: w}
+	e.proxy.ServeHTTP(rw, r)
+	if isConfigure && rw.status() >= 200 && rw.status() < 300 && !e.configured.Swap(true) {
+		e.logf("configured: the other routes are served from now on")
+	}
+	e.logf("%s %s  private -> %d", r.Method, path, rw.status())
+}
+
+func (e *Edge) assertIdentity(h http.Header) {
+	if e.id == nil || e.id.Sub == "" {
+		return
+	}
+	h.Set(SubHeader, e.id.Sub)
+	if e.id.Email != "" && headerSafeASCII(e.id.Email) {
+		h.Set(EmailHeader, e.id.Email)
+	}
+	if e.id.Name != "" {
+		h.Set(NameHeader, percentEncodeName(e.id.Name))
+	}
+}
+
+func (e *Edge) grantConfigure(h http.Header) {
+	role := e.id.appRole()
+	if role == "" || !headerSafeASCII(e.id.Sub) || strings.ContainsAny(e.id.Sub, ";= ") {
+		return
+	}
+	h.Set(ConfigureAuthorizedHeader, "role="+role+"; sub="+e.id.Sub)
+}
+
+// routeGrant applies a guarded route's policy to the development identity,
+// with the runtime's semantics.
+func (e *Edge) routeGrant(ra routeauth.RouteAuth) error {
+	switch ra.Policy {
+	case routeauth.PolicyPublic:
+		return nil
+	case routeauth.PolicyAuthenticated:
+		if e.id == nil || e.id.Sub == "" {
+			return errors.New("no caller is signed in (the edge runs anonymous)")
+		}
+		return nil
+	case routeauth.PolicyOwner:
+		if e.id.appRole() == "" {
+			return errors.New("the caller is not the app's owner or admin")
+		}
+		return nil
+	case routeauth.PolicyRole:
+		for _, want := range ra.Roles {
+			if e.id.has(want) {
+				return nil
+			}
+		}
+		return errors.New("the caller carries none of the required roles")
+	}
+	return fmt.Errorf("unknown policy %q", ra.Policy)
+}
+
+func label(ra routeauth.RouteAuth) string {
+	switch ra.Policy {
+	case routeauth.PolicyOwner:
+		return "the app owner or admin"
+	case routeauth.PolicyRole:
+		return "one of the roles " + strings.Join(ra.Roles, ", ")
+	default:
+		return "a signed-in caller"
+	}
+}
+
+// stripRuntimeHeaders removes every header only the runtime may set: the
+// whole X-Privasys- namespace (identity, transport, edge, grants, vouchers,
+// peers) and the forwarding chain, which the edge sets itself.
+func stripRuntimeHeaders(h http.Header) {
+	for name := range h {
+		if strings.HasPrefix(name, "X-Privasys-") || strings.HasPrefix(name, "X-Forwarded-") || name == "Forwarded" {
+			h.Del(name)
+		}
+	}
+}
+
+// crossOriginWrite reports a state-changing request that a page on another
+// site sent from the developer's browser. On the platform such a request
+// could not ride the app's sealed session. A page on any loopback origin (a
+// dev UI server on another port) counts as the app's own.
+func crossOriginWrite(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return r.Header.Get("Sec-Fetch-Site") == "cross-site"
+	}
+	u, err := url.Parse(origin)
+	if err != nil || origin == "null" {
+		return true
+	}
+	return !localHost(u.Host)
+}
+
+// jsonUnmarshalManifest reads a manifest as raw JSON, or base64 JSON as the
+// image label may carry it.
+func jsonUnmarshalManifest(raw []byte, v any) error {
+	if err := json.Unmarshal(raw, v); err == nil {
+		return nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return errors.New("manifest: neither JSON nor base64 JSON")
+	}
+	return json.Unmarshal(decoded, v)
+}
+
+func loopback(remote string) bool {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		host = remote
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func localHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func headerSafeASCII(v string) bool {
+	for i := 0; i < len(v); i++ {
+		if v[i] <= 0x20 || v[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// percentEncodeName encodes the name as the runtime does: everything outside
+// RFC 3986's unreserved set.
+func percentEncodeName(name string) string {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-', c == '.', c == '_', c == '~':
+			b.WriteByte(c)
+		default:
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&0x0f])
+		}
+	}
+	return b.String()
+}
+
+func jsonError(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	fmt.Fprintf(w, "{\"error\":%q}\n", msg)
+}
+
+// statusWriter remembers the status the app answered.
+type statusWriter struct {
+	http.ResponseWriter
+	code int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.code == 0 {
+		w.code = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(p []byte) (int, error) {
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *statusWriter) Flush() { _ = http.NewResponseController(w.ResponseWriter).Flush() }
+
+// Unwrap lets a private route's WebSocket upgrade through (the platform
+// serves those over the sealed mux). The clear writer has no Unwrap, so a
+// public route can never be hijacked.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *statusWriter) status() int {
+	if w.code == 0 {
+		return http.StatusOK
+	}
+	return w.code
+}
