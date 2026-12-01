@@ -175,12 +175,22 @@ func TestKeptEvidenceQuotesOnlyItsOwnKey(t *testing.T) {
 	}
 }
 
+func TestDialHostBracketsIPv6(t *testing.T) {
+	if got := dialHost(net.ParseIP("2606:4700:4700::1111")); got != "[2606:4700:4700::1111]" {
+		t.Errorf("IPv6: %q", got)
+	}
+	if got := dialHost(net.ParseIP("1.1.1.1")); got != "1.1.1.1" {
+		t.Errorf("IPv4: %q", got)
+	}
+}
+
 func TestEgressTargets(t *testing.T) {
 	ctx := context.Background()
 	for _, bad := range []string{"", "host", "1.1.1.1:0", "1.1.1.1:70000", "localhost:443", "a.localhost:443",
 		"127.0.0.1:443", "[::1]:443", "[::1%lo]:443", "[::ffff:127.0.0.1]:443", "[::ffff:169.254.169.254]:443",
 		"0.0.0.0:443", "169.254.169.254:80", "[fe80::1]:443", "[fe80::1%eth0]:443", "224.0.0.1:443",
-		"10.88.0.5:443", "10.88.0.1:443", "192.168.1.1:443", "172.16.0.1:443", "100.64.0.1:443", "[fd00::1]:443"} {
+		"10.88.0.5:443", "10.88.0.1:443", "192.168.1.1:443", "172.16.0.1:443", "100.64.0.1:443", "[fd00::1]:443",
+		"198.18.0.1:443", "240.0.0.1:443", "[64:ff9b::a9fe:a9fe]:443"} {
 		if _, _, _, err := resolveEgressTarget(ctx, bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
@@ -266,13 +276,13 @@ func TestEgressTunnelPresentsTheKeptIdentity(t *testing.T) {
 		o.CACertPath = peer.caPath
 		return ratls.Connect(host, port, o)
 	}
-	egressTargetCheck = func(_ context.Context, v string) (string, net.IP, int, error) {
+	egressTargetCheck = func(_ context.Context, v string) (string, []net.IP, int, error) {
 		h, p, err := net.SplitHostPort(v)
 		if err != nil {
 			return "", nil, 0, err
 		}
 		n, _ := strconv.Atoi(p)
-		return h, net.ParseIP(h), n, nil
+		return h, []net.IP{net.ParseIP(h)}, n, nil
 	}
 	t.Cleanup(func() { egressConnect, egressTargetCheck = oldConnect, oldCheck })
 

@@ -69,6 +69,9 @@ const (
 	maxEgressTunnels = 64
 	// egressDialTimeout bounds the connection and its attestation.
 	egressDialTimeout = 15 * time.Second
+	// egressHalfCloseGrace bounds how long a tunnel stays half-open after one
+	// side finished cleanly, for the other side's answer.
+	egressHalfCloseGrace = 2 * time.Minute
 )
 
 // Test seams: the quote provider, the connect function and the target
@@ -263,18 +266,29 @@ func (t *egressTunnels) give(name string) {
 	t.open[name]--
 }
 
-// cgnatRange is the shared address space (RFC 6598).
-var _, cgnatRange, _ = net.ParseCIDR("100.64.0.0/10")
+// refusedRanges are refused besides the standard predicates: shared address
+// space (RFC 6598), benchmarking (RFC 2544), the reserved class E, and the
+// NAT64 well-known prefix (which could map to any IPv4 address).
+var refusedRanges = func() []*net.IPNet {
+	var out []*net.IPNet
+	for _, c := range []string{"100.64.0.0/10", "198.18.0.0/15", "240.0.0.0/4", "64:ff9b::/96"} {
+		_, n, _ := net.ParseCIDR(c)
+		out = append(out, n)
+	}
+	return out
+}()
 
 // resolveEgressTarget reads host:port, resolves the host here, and refuses
 // it when any address it resolves to is one the manager must not dial for a
 // container: loopback, unspecified, link-local (cloud metadata), multicast,
 // private and shared ranges (the container bridge among them: the manager
 // dials from outside the bridge's isolation), and this machine's own
-// addresses. It returns the name (the SNI) and the checked address, which
-// is the one dialled, so a name cannot resolve differently between the check
-// and the connection. A zone (%) is refused.
-func resolveEgressTarget(ctx context.Context, v string) (string, net.IP, int, error) {
+// addresses. It returns the name (the SNI) and the checked addresses, which
+// are the ones dialled, so a name cannot resolve differently between the
+// check and the connection. A zone (%) is refused. A name that does not
+// resolve and one that resolves somewhere refused get the same answer: the
+// manager's resolver sees names a container's cannot.
+func resolveEgressTarget(ctx context.Context, v string) (string, []net.IP, int, error) {
 	host, portStr, err := net.SplitHostPort(strings.TrimSpace(v))
 	if err != nil || host == "" {
 		return "", nil, 0, errors.New("target must be host:port")
@@ -298,21 +312,32 @@ func resolveEgressTarget(ctx context.Context, v string) (string, net.IP, int, er
 		addrs, err := net.DefaultResolver.LookupIPAddr(rctx, host)
 		cancel()
 		if err != nil || len(addrs) == 0 {
-			return "", nil, 0, errors.New("target name does not resolve")
+			return "", nil, 0, errEgressUnreachable
 		}
 		for _, a := range addrs {
 			if a.Zone != "" {
-				return "", nil, 0, errors.New("target resolves to a zoned address")
+				return "", nil, 0, errEgressUnreachable
 			}
 			ips = append(ips, a.IP)
 		}
 	}
 	for _, ip := range ips {
 		if egressAddressRefused(ip) {
-			return "", nil, 0, errors.New("target address is not reachable through the egress tunnel")
+			return "", nil, 0, errEgressUnreachable
 		}
 	}
-	return host, ips[0], port, nil
+	return host, ips, port, nil
+}
+
+var errEgressUnreachable = errors.New("target is not reachable through the egress tunnel")
+
+// dialHost is ip as ratls.Connect's host argument: an IPv6 address in
+// brackets, since the client joins host and port with a colon.
+func dialHost(ip net.IP) string {
+	if ip.To4() == nil {
+		return "[" + ip.String() + "]"
+	}
+	return ip.String()
 }
 
 // egressAddressRefused reports an address the manager never dials for a
@@ -322,9 +347,14 @@ func egressAddressRefused(ip net.IP) bool {
 		ip = v4
 	}
 	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() || ip.IsInterfaceLocalMulticast() || ip.IsPrivate() || cgnatRange.Contains(ip) ||
+		ip.IsMulticast() || ip.IsInterfaceLocalMulticast() || ip.IsPrivate() ||
 		(bridgeSubnet != nil && bridgeSubnet.Contains(ip)) {
 		return true
+	}
+	for _, n := range refusedRanges {
+		if n.Contains(ip) {
+			return true
+		}
 	}
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
@@ -361,7 +391,20 @@ func (s *Server) handleEgressConnect(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "egress: the upgrade request carries no body")
 		return
 	}
-	host, ip, port, err := egressTargetCheck(r.Context(), r.Header.Get(egressTargetHeader))
+	if !s.egress.take(name) {
+		s.jsonError(w, http.StatusTooManyRequests, fmt.Sprintf("egress: at most %d open tunnels per container", maxEgressTunnels))
+		return
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			s.egress.give(name)
+		}
+	}
+	defer release()
+
+	host, ips, port, err := egressTargetCheck(r.Context(), r.Header.Get(egressTargetHeader))
 	if err != nil {
 		s.jsonError(w, http.StatusBadRequest, "egress: "+err.Error())
 		return
@@ -389,18 +432,6 @@ func (s *Server) handleEgressConnect(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "egress: framing is http or raw")
 		return
 	}
-	if !s.egress.take(name) {
-		s.jsonError(w, http.StatusTooManyRequests, fmt.Sprintf("egress: at most %d open tunnels per container", maxEgressTunnels))
-		return
-	}
-	released := false
-	release := func() {
-		if !released {
-			released = true
-			s.egress.give(name)
-		}
-	}
-	defer release()
 
 	id, err := s.launcher.KeptIdentity(name)
 	if err != nil {
@@ -410,11 +441,17 @@ func (s *Server) handleEgressConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	opts.GetClientCertificate = keptCertificate(id)
 	opts.ClientEvidence = s.keptEvidence(name, id)
-	cli, err := egressConnect(ip.String(), port, opts)
-	if err != nil {
+	var cli *ratls.Client
+	for _, ip := range ips {
+		cli, err = egressConnect(dialHost(ip), port, opts)
+		if err == nil {
+			break
+		}
 		// The detail stays in the log: returned, it would tell a container
 		// which ports answer where.
 		s.log.Info("egress connect failed", zap.String("container", name), zap.String("target", host), zap.String("ip", ip.String()), zap.Int("port", port), zap.Error(err))
+	}
+	if cli == nil {
 		s.jsonError(w, http.StatusBadGateway, "egress: the target could not be reached or did not attest")
 		return
 	}
@@ -460,23 +497,32 @@ func (s *Server) handleEgressConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 // relayEgress copies between the container's connection (with whatever it
-// sent ahead, buffered in br) and the attested connection. Each direction
-// half-closes the other when it ends, so a container that shuts down its
-// write side still reads the answer; both close once both are done.
+// sent ahead, buffered in br) and the attested connection. A side that ends
+// cleanly half-closes the other, so a container that shuts down its write
+// side still reads the answer, for at most egressHalfCloseGrace; a side that
+// ends in an error closes both at once.
 func relayEgress(local net.Conn, br *bufio.Reader, remote net.Conn) {
-	done := make(chan struct{}, 2)
+	done := make(chan error, 2)
 	go func() {
-		_, _ = io.Copy(remote, br)
-		closeWrite(remote)
-		done <- struct{}{}
+		_, err := io.Copy(remote, br)
+		if err == nil {
+			closeWrite(remote)
+		}
+		done <- err
 	}()
 	go func() {
-		_, _ = io.Copy(local, remote)
-		closeWrite(local)
-		done <- struct{}{}
+		_, err := io.Copy(local, remote)
+		if err == nil {
+			closeWrite(local)
+		}
+		done <- err
 	}()
-	<-done
-	<-done
+	if err := <-done; err == nil {
+		select {
+		case <-done:
+		case <-time.After(egressHalfCloseGrace):
+		}
+	}
 	local.Close()
 	remote.Close()
 }
