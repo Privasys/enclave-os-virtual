@@ -144,6 +144,11 @@ func (s *Store) Accept(raw []byte, appID string, owners []string) (*Document, []
 	// allowed, so an app holding a contested domain can still update the
 	// rest of its policy (the domain stays unserved until it is settled).
 	current, pinned := s.pins[doc.AppID]
+	// Ownership first, so a stranger learns nothing about other apps'
+	// domains from the answer.
+	if !pinned && !slices.Contains(owners, sub) {
+		return nil, nil, fmt.Errorf("apppolicy: %s is not an owner of this app, so cannot approve its first policy", sub)
+	}
 	for _, d := range doc.Domains {
 		if slices.Contains(current.Domains, d) {
 			continue
@@ -153,9 +158,6 @@ func (s *Store) Accept(raw []byte, appID string, owners []string) (*Document, []
 				return nil, nil, fmt.Errorf("%w: %s", ErrDomainTaken, d)
 			}
 		}
-	}
-	if !pinned && !slices.Contains(owners, sub) {
-		return nil, nil, fmt.Errorf("apppolicy: %s is not an owner of this app, so cannot approve its first policy", sub)
 	}
 	if pinned {
 		if sub != current.Approver {
