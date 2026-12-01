@@ -3531,13 +3531,17 @@ func (l *Launcher) SetIngressAllowedCallers(containerName string, policy Ingress
 
 // SetConfigOwners replaces the owners team the configure gate admits for a
 // container, so an owner's signed policy decides who owns the app rather than
-// whoever issued its load request.
+// whoever issued its load request. configOwners is guarded by freezeMu, which
+// every request to an app takes (ContainerFreezeState): a write under any
+// other lock is a concurrent map access that stops the manager. The slice is
+// copied so the caller's later changes cannot reach the map's readers.
 func (l *Launcher) SetConfigOwners(containerName string, owners []string) {
 	if l == nil {
 		return
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	owners = append([]string(nil), owners...)
+	l.freezeMu.Lock()
+	defer l.freezeMu.Unlock()
 	l.configOwners[containerName] = owners
 }
 

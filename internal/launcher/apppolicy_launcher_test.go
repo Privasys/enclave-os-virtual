@@ -97,6 +97,50 @@ func TestSetConfigOwnersReplacesTheTeam(t *testing.T) {
 	}
 }
 
+// An owner-signed policy sets the owners team while requests to any app read
+// the freeze state: both must hold the same lock, or the race detector (and in
+// production, the runtime's concurrent map check) stops the process. Run with
+// -race.
+func TestSetConfigOwnersDoesNotRaceRequests(t *testing.T) {
+	l := New(Config{}, zap.NewNop())
+	l.configOwners["app"] = []string{"old"}
+	done := make(chan struct{})
+	readers := make(chan struct{}, 4)
+	for i := 0; i < 4; i++ {
+		go func() {
+			defer func() { readers <- struct{}{} }()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				_ = l.ContainerFreezeState("app")
+				_ = l.ContainerFreezeState("other")
+			}
+		}()
+	}
+	for i := 0; i < 2000; i++ {
+		l.SetConfigOwners("app", []string{"owner"})
+		l.SetConfigOwners("other", []string{"owner"})
+	}
+	close(done)
+	for i := 0; i < 4; i++ {
+		<-readers
+	}
+}
+
+// The stored team is a copy: the caller's later changes do not reach it.
+func TestSetConfigOwnersKeepsACopy(t *testing.T) {
+	l := New(Config{}, zap.NewNop())
+	owners := []string{"a"}
+	l.SetConfigOwners("app", owners)
+	owners[0] = "changed"
+	if got := l.ContainerFreezeState("app").Owners; len(got) != 1 || got[0] != "a" {
+		t.Errorf("owners = %v", got)
+	}
+}
+
 // The certificate advertises which owner-signed document the app enforces, so
 // a verifier can tell a current policy from an older one a host restored.
 func TestAppPolicyStampIsAdvertised(t *testing.T) {
