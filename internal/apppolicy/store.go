@@ -130,7 +130,7 @@ func (s *Store) Accept(raw []byte, appID string, owners []string) (*Document, []
 	if err != nil {
 		return nil, nil, fmt.Errorf("apppolicy: approval token: %w", err)
 	}
-	sub, err := CheckApproval(doc, rawDoc, claims)
+	sub, err := CheckApproval(appID, doc, rawDoc, claims)
 	if err != nil {
 		return nil, nil, err
 	}

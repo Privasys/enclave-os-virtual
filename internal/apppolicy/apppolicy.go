@@ -50,14 +50,26 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/Privasys/enclave-os-virtual/internal/hostname"
 )
 
-// BindingDomain prefixes the operation binding. It matches the identity
-// provider's vault-approval domain, because this is that ceremony.
+// BindingDomain prefixes the v1 operation binding. It matches the identity
+// provider's vault-approval domain, because this is that ceremony. Accepted
+// alongside BindingDomainV2 until the identity provider stops issuing v1 for
+// app policies (wire formats §16.3 step 4); then it goes.
 const BindingDomain = "privasys-vault-approval/v1"
+
+// BindingDomainV2 prefixes the approval text every approval now uses (wire
+// formats §5, §16). An app policy's text names NO vault members, so a vault
+// refuses it, and a vault approval (which names its members) never verifies
+// here.
+const BindingDomainV2 = "privasys-vault-approval/v2"
+
+// OpAppPolicy is the operation an app policy approval names.
+const OpAppPolicy = "app_policy"
 
 // Version is the only document version this runtime accepts.
 const Version = 1
@@ -158,14 +170,45 @@ func Binding(handle, measurementHex string, policyVersion uint64, nonce string, 
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
+// BindingV2 recomputes an app policy approval's vault_op on the current
+// approval text (wire formats §16.1), with no vault members:
+//
+//	privasys-vault-approval/v2 \n 0 \n app_policy \n <handle> \n <target>
+//	\n <seq> \n <approver> \n - \n <nonce> \n <exp>
+//
+// target is the hex SHA-256 of the document bytes exactly as received and
+// stored; approver is oidc:0:<sub> for a relayed approval; "-" is the holder
+// head of a relayed approval. vault_op = b64u(SHA-256(text)). Every line must
+// be non-empty and free of line breaks, or nothing is bound.
+func BindingV2(handle, targetHex string, seq uint64, approver, nonce string, exp int64) (string, error) {
+	lines := []string{
+		BindingDomainV2, "0", OpAppPolicy, handle, targetHex,
+		strconv.FormatUint(seq, 10), approver, "-", nonce, strconv.FormatInt(exp, 10),
+	}
+	for _, l := range lines {
+		if l == "" || strings.ContainsAny(l, "\r\n") {
+			return "", fmt.Errorf("apppolicy: an approval line is empty or holds a line break")
+		}
+	}
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
+}
+
 // CheckApproval verifies that the claims of an already-verified approval token
-// approve this document, and returns the approving subject.
+// approve this document for the app the container was loaded with, and
+// returns the approving subject.
 //
 // The caller has checked the token's signature, issuer, audience and expiry.
-// What is checked here is that the approval is for THIS document: the binding
-// is recomputed from the document in hand plus the token's own nonce and
-// expiry, so a token approving anything else fails.
-func CheckApproval(doc *Document, rawDoc []byte, claims map[string]interface{}) (string, error) {
+// What is checked here is that the approval is for THIS document of THIS app:
+// the binding is recomputed from appID (the container's loaded app id, never
+// the request's), the document bytes in hand, and the token's own subject,
+// nonce and expiry, so a token approving anything else fails. Both the v1
+// binding and the current approval text (BindingV2) are accepted while the
+// identity provider moves to the latter.
+func CheckApproval(appID string, doc *Document, rawDoc []byte, claims map[string]interface{}) (string, error) {
+	if appID == "" || doc.AppID != appID {
+		return "", fmt.Errorf("apppolicy: the document is for a different app")
+	}
 	sub, _ := claims["sub"].(string)
 	if sub == "" {
 		return "", fmt.Errorf("apppolicy: approval names no subject")
@@ -182,11 +225,14 @@ func CheckApproval(doc *Document, rawDoc []byte, claims map[string]interface{}) 
 	if !ok {
 		return "", fmt.Errorf("apppolicy: approval carries no expiry")
 	}
-	want := Binding(HandleFor(doc.AppID), DocumentDigest(rawDoc), doc.Seq, nonce, int64(expF))
-	if want != vaultOp {
-		return "", fmt.Errorf("apppolicy: the approval does not bind this document")
+	handle, target, exp := HandleFor(appID), DocumentDigest(rawDoc), int64(expF)
+	if Binding(handle, target, doc.Seq, nonce, exp) == vaultOp {
+		return sub, nil
 	}
-	return sub, nil
+	if v2, err := BindingV2(handle, target, doc.Seq, "oidc:0:"+sub, nonce, exp); err == nil && v2 == vaultOp {
+		return sub, nil
+	}
+	return "", fmt.Errorf("apppolicy: the approval does not bind this document")
 }
 
 // hasWebAuthn reports whether the authentication-methods claim records a
