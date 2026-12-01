@@ -215,6 +215,17 @@ func (c *Container) ContainerMerkleTree(imageDigest []byte) *merkle.Tree {
 		Data: []byte(c.Name),
 	})
 
+	// Internal: the container has no public route. Measured, so the same
+	// container loaded with a public route has a different root and a verifier
+	// can tell which one it reached. Present only when set, so the root of
+	// every container with a public route is unchanged.
+	if c.Internal {
+		leaves = append(leaves, merkle.Leaf{
+			Name: "container.internal",
+			Data: []byte{1},
+		})
+	}
+
 	return merkle.New(leaves)
 }
 

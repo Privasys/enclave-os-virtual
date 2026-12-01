@@ -272,6 +272,7 @@ Each container gets its own Merkle tree with these leaves:
 | `container.<name>.image_ref` | Full image reference string |
 | `container.<name>.name` | Container name |
 | `container.<name>.volumes_hash` | SHA-256 of sorted volume mounts |
+| `container.<name>.internal` | `0x01`, present only for an internal container (no public route) |
 
 **Note**: The `vault_token` field (used for runtime secrets) is deliberately
 excluded from the Merkle tree.  Changing the vault token does not change the
