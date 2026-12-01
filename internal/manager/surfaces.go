@@ -59,8 +59,8 @@ const TransportHeader = sessionrelay.TransportHeader
 const (
 	TransportSealed   = sessionrelay.TransportSealed
 	TransportAttested = "attested"
-	TransportPublic   = "public"
-	TransportDirect   = "direct"
+	TransportPublic   = clearleg.Public
+	TransportDirect   = clearleg.Direct
 )
 
 var (

@@ -218,13 +218,15 @@ func ConfigureFromManifest(raw []byte) (*Configure, error) {
 	if err := jsonUnmarshalManifest(raw, &m); err != nil {
 		return nil, err
 	}
+	// configureSkipsFreeze: an optional or readiness-gated section never
+	// freezes, whichever form names the endpoint.
+	skip := m.Configure != nil && (m.Configure.Optional || m.Configure.ReadinessPath != "")
 	if m.Configure != nil && m.Configure.Endpoint != "" {
-		return &Configure{Method: http.MethodPost, Path: m.Configure.Endpoint,
-			Optional: m.Configure.Optional || m.Configure.ReadinessPath != ""}, nil
+		return &Configure{Method: http.MethodPost, Path: m.Configure.Endpoint, Optional: skip}, nil
 	}
 	for _, t := range m.Tools {
 		if t.Role == "config" && t.Endpoint != "" {
-			return &Configure{Method: http.MethodPost, Path: t.Endpoint}, nil
+			return &Configure{Method: http.MethodPost, Path: t.Endpoint, Optional: skip}, nil
 		}
 	}
 	if m.ConfigAPI != nil && m.ConfigAPI.Path != "" {
@@ -232,7 +234,7 @@ func ConfigureFromManifest(raw []byte) (*Configure, error) {
 		if method == "" {
 			method = http.MethodPost
 		}
-		return &Configure{Method: method, Path: m.ConfigAPI.Path}, nil
+		return &Configure{Method: method, Path: m.ConfigAPI.Path, Optional: skip}, nil
 	}
 	return nil, nil
 }
@@ -265,11 +267,16 @@ func (e *Edge) Summary() []string {
 		if e.configure.Optional {
 			mode = "optional, nothing waits"
 		}
-		out = append(out, fmt.Sprintf("configure: %s %s, owner or admin only; %s", e.configure.Method, e.configure.Path, mode))
+		out = append(out, fmt.Sprintf("configure: %s %s, owner or admin with a bearer (any, locally); %s", e.configure.Method, e.configure.Path, mode))
 	}
 	for _, ra := range e.routes {
 		if ra.Policy != routeauth.PolicyPublic {
-			out = append(out, fmt.Sprintf("guarded route: %s requires %s", ra.Path, ra.Policy))
+			switch ra.Policy {
+			case routeauth.PolicyAuthenticated:
+				out = append(out, fmt.Sprintf("guarded route: %s requires a signed-in caller", ra.Path))
+			default:
+				out = append(out, fmt.Sprintf("guarded route: %s requires %s, with a bearer (any, locally)", ra.Path, label(ra)))
+			}
 		}
 	}
 	if len(e.priced) > 0 {
@@ -280,7 +287,10 @@ func (e *Edge) Summary() []string {
 
 type clientKey struct{}
 
-// ServeHTTP applies the runtime's rules and proxies to the app.
+// ServeHTTP applies the runtime's rules and proxies to the app, in the
+// manager's order (internal/manager/apphost.go): the leg first (the clear
+// treatment, or the sealed stamp and identity), then the guarded-route gate,
+// then the configure gate and its freeze, which apply on both legs.
 func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !loopback(r.RemoteAddr) {
 		jsonError(w, http.StatusForbidden, "the local edge serves this machine only")
@@ -297,14 +307,19 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(context.WithValue(r.Context(), clientKey{}, client))
 	path := r.URL.Path
 
-	// The clear leg: a CORS preflight for a public path, a static GET/HEAD
-	// or a declared public route.
+	// A CORS preflight for a public path is answered here.
 	if r.Method == http.MethodOptions && e.surf.OpenCORS() && len(e.surf.PublicMethods(path)) > 0 {
 		clearleg.WritePreflight(w, e.surf, path, clearleg.Public)
 		e.logf("%s %s  clear (preflight)", r.Method, path)
 		return
 	}
-	if e.surf.Covers(r.Method, path) {
+
+	// The leg.
+	clear := e.surf.Covers(r.Method, path)
+	var out http.ResponseWriter = w
+	var id *Identity
+	leg := "private"
+	if clear {
 		if clearleg.IsUpgrade(r) {
 			jsonError(w, http.StatusForbidden, "no upgrade on a public route")
 			return
@@ -313,30 +328,40 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.logf("%s %s  a credential arrived on a public route; dropped before the app (on the platform the gateway would have seen it)", r.Method, path)
 		}
 		_, isPublic := e.surf.PublicRoute(r.Method, path)
-		rw := &statusWriter{ResponseWriter: clearleg.NewResponseWriter(w, e.surf, isPublic, clearleg.Public)}
-		e.proxy.ServeHTTP(rw, r)
-		e.logf("%s %s  clear -> %d", r.Method, path, rw.status())
-		return
+		out = clearleg.NewResponseWriter(w, e.surf, isPublic, clearleg.Public)
+		leg = "clear"
+	} else {
+		// What a browser sends through a sealed session. A request another
+		// site made from the developer's browser (a link, an image, a form,
+		// a WebSocket) could not ride that session on the platform.
+		if crossSite(r) {
+			jsonError(w, http.StatusForbidden, "a request from another site to a private route; on the platform it could not carry this session")
+			e.logf("%s %s  refused: from another site (%s)", r.Method, path, firstNonEmpty(r.Header.Get("Origin"), r.Header.Get("Sec-Fetch-Site")))
+			return
+		}
+		r.Header.Set(clearleg.TransportHeader, TransportSealed)
+		id = e.id
+		e.assertIdentity(r.Header)
 	}
-
-	// Private: what a browser sends through a sealed session.
-	if crossOriginWrite(r) {
-		jsonError(w, http.StatusForbidden, "a cross-origin write to a private route; on the platform it could not carry this session")
-		e.logf("%s %s  refused: cross-origin write from %s", r.Method, path, r.Header.Get("Origin"))
-		return
-	}
-	r.Header.Set(clearleg.TransportHeader, TransportSealed)
-	e.assertIdentity(r.Header)
+	// On the platform, owner and role(...) routes and configure take their
+	// authority from the caller's platform bearer, never from the sealed
+	// session's subject, and the runtime removes that bearer before the app.
+	// Locally any bearer stands for it.
+	bearer := !clear && bearerToken(r.Header.Get("Authorization")) != ""
 
 	isConfigure := e.configure != nil && routeauth.MatchesEndpoint(e.configure.Method, e.configure.Path, r)
 	if ra, ok := routeauth.Match(e.routes, r); ok && !isConfigure {
-		if err := e.routeGrant(ra); err != nil {
+		if err := routeGrant(ra, id, bearer); err != nil {
 			jsonError(w, http.StatusForbidden, "route "+ra.Path+" requires "+label(ra)+": "+err.Error())
 			e.logf("%s %s  refused: %v", r.Method, path, err)
 			return
 		}
-		if ra.Policy == routeauth.PolicyOwner {
-			e.grantConfigure(r.Header)
+		switch ra.Policy {
+		case routeauth.PolicyOwner:
+			grantConfigure(r.Header, id)
+			r.Header.Del("Authorization")
+		case routeauth.PolicyRole:
+			r.Header.Del("Authorization")
 		}
 	}
 	if e.configure != nil {
@@ -347,20 +372,21 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if isConfigure {
-			if e.id.appRole() == "" {
-				jsonError(w, http.StatusForbidden, "configure requires the app owner or admin")
-				e.logf("%s %s  refused: configure needs the owner or admin role", r.Method, path)
+			if err := ownerGrant(id, bearer); err != nil {
+				jsonError(w, http.StatusForbidden, "configure requires the app owner or admin: "+err.Error())
+				e.logf("%s %s  refused: %v", r.Method, path, err)
 				return
 			}
-			e.grantConfigure(r.Header)
+			grantConfigure(r.Header, id)
+			r.Header.Del("Authorization")
 		}
 	}
-	rw := &statusWriter{ResponseWriter: w}
+	rw := &statusWriter{ResponseWriter: out}
 	e.proxy.ServeHTTP(rw, r)
 	if isConfigure && rw.status() >= 200 && rw.status() < 300 && !e.configured.Swap(true) {
 		e.logf("configured: the other routes are served from now on")
 	}
-	e.logf("%s %s  private -> %d", r.Method, path, rw.status())
+	e.logf("%s %s  %s -> %d", r.Method, path, leg, rw.status())
 }
 
 func (e *Edge) assertIdentity(h http.Header) {
@@ -376,39 +402,72 @@ func (e *Edge) assertIdentity(h http.Header) {
 	}
 }
 
-func (e *Edge) grantConfigure(h http.Header) {
-	role := e.id.appRole()
-	if role == "" || !headerSafeASCII(e.id.Sub) || strings.ContainsAny(e.id.Sub, ";= ") {
+func grantConfigure(h http.Header, id *Identity) {
+	role := id.appRole()
+	if role == "" || !ValidSubject(id.Sub) {
 		return
 	}
-	h.Set(ConfigureAuthorizedHeader, "role="+role+"; sub="+e.id.Sub)
+	h.Set(ConfigureAuthorizedHeader, "role="+role+"; sub="+id.Sub)
 }
 
-// routeGrant applies a guarded route's policy to the development identity,
-// with the runtime's semantics.
-func (e *Edge) routeGrant(ra routeauth.RouteAuth) error {
+// ValidSubject reports whether sub can be asserted in a header as the
+// runtime asserts it.
+func ValidSubject(sub string) bool {
+	return sub != "" && headerSafeASCII(sub) && !strings.ContainsAny(sub, ";=")
+}
+
+var errNoBearer = errors.New("no bearer: on the platform this takes the caller's platform token (Authorization: Bearer …), not the session alone; locally any bearer stands for it")
+
+func ownerGrant(id *Identity, bearer bool) error {
+	if !bearer {
+		return errNoBearer
+	}
+	if id.appRole() == "" {
+		return errors.New("the caller is not the app's owner or admin")
+	}
+	return nil
+}
+
+// routeGrant applies a guarded route's policy with the runtime's semantics:
+// authenticated takes the session's subject; owner and role(...) take the
+// platform bearer's roles.
+func routeGrant(ra routeauth.RouteAuth, id *Identity, bearer bool) error {
 	switch ra.Policy {
 	case routeauth.PolicyPublic:
 		return nil
 	case routeauth.PolicyAuthenticated:
-		if e.id == nil || e.id.Sub == "" {
-			return errors.New("no caller is signed in (the edge runs anonymous)")
+		if id == nil || id.Sub == "" {
+			return errors.New("no caller is signed in")
 		}
 		return nil
 	case routeauth.PolicyOwner:
-		if e.id.appRole() == "" {
-			return errors.New("the caller is not the app's owner or admin")
-		}
-		return nil
+		return ownerGrant(id, bearer)
 	case routeauth.PolicyRole:
+		if !bearer {
+			return errNoBearer
+		}
 		for _, want := range ra.Roles {
-			if e.id.has(want) {
+			if id.has(want) {
 				return nil
 			}
 		}
 		return errors.New("the caller carries none of the required roles")
 	}
 	return fmt.Errorf("unknown policy %q", ra.Policy)
+}
+
+func bearerToken(h string) string {
+	if len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	return ""
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 func label(ra routeauth.RouteAuth) string {
@@ -424,27 +483,34 @@ func label(ra routeauth.RouteAuth) string {
 
 // stripRuntimeHeaders removes every header only the runtime may set: the
 // whole X-Privasys- namespace (identity, transport, edge, grants, vouchers,
-// peers) and the forwarding chain, which the edge sets itself.
+// peers) and the forwarding chain, which the edge sets itself. Connection
+// keeps only an upgrade: a header it names would otherwise be removed by the
+// proxy after the edge set it.
 func stripRuntimeHeaders(h http.Header) {
 	for name := range h {
 		if strings.HasPrefix(name, "X-Privasys-") || strings.HasPrefix(name, "X-Forwarded-") || name == "Forwarded" {
 			h.Del(name)
 		}
 	}
+	if v := h.Get("Connection"); v != "" {
+		if strings.Contains(strings.ToLower(v), "upgrade") {
+			h.Set("Connection", "Upgrade")
+		} else {
+			h.Del("Connection")
+		}
+	}
 }
 
-// crossOriginWrite reports a state-changing request that a page on another
-// site sent from the developer's browser. On the platform such a request
-// could not ride the app's sealed session. A page on any loopback origin (a
-// dev UI server on another port) counts as the app's own.
-func crossOriginWrite(r *http.Request) bool {
-	switch r.Method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
-		return false
+// crossSite reports a request another site made from the developer's
+// browser. A page on any loopback origin (a dev UI server on another port)
+// counts as the app's own.
+func crossSite(r *http.Request) bool {
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		return true
 	}
 	origin := r.Header.Get("Origin")
 	if origin == "" {
-		return r.Header.Get("Sec-Fetch-Site") == "cross-site"
+		return false
 	}
 	u, err := url.Parse(origin)
 	if err != nil || origin == "null" {

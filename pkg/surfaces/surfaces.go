@@ -556,5 +556,13 @@ func (s *Surfaces) Summary() string {
 	if s.DirectPrivate() {
 		parts = append(parts, "private on direct names")
 	}
+	if len(s.SecurityHeaders) > 0 {
+		names := make([]string, 0, len(s.SecurityHeaders))
+		for n := range s.SecurityHeaders {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		parts = append(parts, "security headers "+strings.Join(names, " "))
+	}
 	return strings.Join(parts, ", ")
 }

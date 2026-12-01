@@ -98,6 +98,7 @@ func TestStaticIsServedAsOnTheClearLeg(t *testing.T) {
 
 func TestPublicRouteKeepsItsDeclaredHeaderAndOpensCORS(t *testing.T) {
 	e := newEdge(t, manifest, owner)
+	e.configured.Store(true)
 	res, seen := do(e, "POST", "/hooks/demo", map[string]string{"X-Demo-Signature": "s", "Authorization": "Bearer x"})
 	if seen["X-Demo-Signature"] != "s" || seen["Authorization"] != "" {
 		t.Errorf("public route headers: %v", seen)
@@ -145,14 +146,17 @@ func TestConfigureIsAnsweredAsOnThePlatform(t *testing.T) {
 	if res, _ := do(e, "GET", "/api/data", nil); res.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("before configure: %d, want 503", res.StatusCode)
 	}
-	if res, _ := do(e, "POST", "/configure", map[string]string{"X-Fail": "1"}); res.StatusCode != http.StatusBadRequest {
+	if res, _ := do(e, "POST", "/configure", map[string]string{"X-Fail": "1", "Authorization": "Bearer dev"}); res.StatusCode != http.StatusBadRequest {
 		t.Fatalf("failed configure: %d", res.StatusCode)
 	}
 	if res, _ := do(e, "GET", "/api/data", nil); res.StatusCode != http.StatusServiceUnavailable {
 		t.Fatal("a failed configure lifted the freeze")
 	}
-	res, seen := do(e, "POST", "/Configure.json", nil)
-	if res.StatusCode != http.StatusOK || seen["X-Privasys-Configure-Authorized"] != "role=owner; sub=dev-sub" {
+	if res, _ := do(e, "POST", "/configure", nil); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("configure without a bearer: %d, want 403 as on the platform", res.StatusCode)
+	}
+	res, seen := do(e, "POST", "/Configure.json", map[string]string{"Authorization": "Bearer dev"})
+	if res.StatusCode != http.StatusOK || seen["X-Privasys-Configure-Authorized"] != "role=owner; sub=dev-sub" || seen["Authorization"] != "" {
 		t.Fatalf("configure: %d %v", res.StatusCode, seen)
 	}
 	if res, _ := do(e, "GET", "/api/data", nil); res.StatusCode != http.StatusOK {
@@ -160,7 +164,7 @@ func TestConfigureIsAnsweredAsOnThePlatform(t *testing.T) {
 	}
 
 	stranger := newEdge(t, manifest, &Identity{Sub: "someone"})
-	if res, _ := do(stranger, "POST", "/configure", nil); res.StatusCode != http.StatusForbidden {
+	if res, _ := do(stranger, "POST", "/configure", map[string]string{"Authorization": "Bearer dev"}); res.StatusCode != http.StatusForbidden {
 		t.Errorf("configure without the owner role: %d", res.StatusCode)
 	}
 	optional := newEdge(t, `{"configure":{"endpoint":"/configure","optional":true}}`, nil)
@@ -185,7 +189,7 @@ func TestGuardedRoutes(t *testing.T) {
 	for _, c := range cases {
 		e := newEdge(t, manifest, c.id)
 		e.configured.Store(true)
-		res, seen := do(e, "GET", c.path, nil)
+		res, seen := do(e, "GET", c.path, map[string]string{"Authorization": "Bearer dev"})
 		if res.StatusCode != c.want {
 			t.Errorf("%v %s: %d, want %d", c.id, c.path, res.StatusCode, c.want)
 		}
@@ -233,5 +237,87 @@ func TestTheManifestIsRefusedWhereTheLauncherRefusesTheImage(t *testing.T) {
 		if _, err := New(Config{Manifest: []byte(m), App: app}); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// On the platform owner and role routes take their authority from the
+// caller's platform bearer, never from the session alone, and the bearer
+// never reaches the app.
+func TestOwnerAndRoleRoutesNeedABearerAsOnThePlatform(t *testing.T) {
+	e := newEdge(t, manifest, &Identity{Sub: "u", Roles: []string{"owner", "ops"}})
+	e.configured.Store(true)
+	for _, p := range []string{"/api/admin", "/api/ops"} {
+		if res, _ := do(e, "GET", p, nil); res.StatusCode != http.StatusForbidden {
+			t.Errorf("%s without a bearer: %d", p, res.StatusCode)
+		}
+		res, seen := do(e, "GET", p, map[string]string{"Authorization": "Bearer dev"})
+		if res.StatusCode != http.StatusOK || seen["Authorization"] != "" {
+			t.Errorf("%s with a bearer: %d, bearer reached the app: %q", p, res.StatusCode, seen["Authorization"])
+		}
+	}
+	if res, _ := do(e, "GET", "/api/me", nil); res.StatusCode != http.StatusOK {
+		t.Errorf("an authenticated route takes the session's subject: %d", res.StatusCode)
+	}
+}
+
+// The clear leg runs the same gates after the clear treatment, so a route
+// that only matches once canonicalised, or a static page before configure,
+// is answered as on the platform.
+func TestTheClearLegKeepsTheGates(t *testing.T) {
+	m := `{"configure":{"endpoint":"/configure"},
+  "tools":[{"name":"a","endpoint":"/admin","x-privasys":{"auth":"owner"}},{"name":"r","endpoint":"/report","x-privasys":{"auth":"authenticated"}}],
+  "surfaces":{"static":["/"],"public":[{"method":"POST","path":"/ADMIN"},{"method":"GET","path":"/report.json"},{"method":"POST","path":"/Configure"}]}}`
+	e := newEdge(t, m, owner)
+	if res, _ := do(e, "GET", "/", nil); res.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("static before configure: %d, want 503", res.StatusCode)
+	}
+	if res, _ := do(e, "POST", "/Configure", map[string]string{"Authorization": "Bearer dev"}); res.StatusCode != http.StatusForbidden {
+		t.Errorf("configure on the clear leg: %d, want 403", res.StatusCode)
+	}
+	e.configured.Store(true)
+	if res, _ := do(e, "POST", "/ADMIN", map[string]string{"Authorization": "Bearer dev"}); res.StatusCode != http.StatusForbidden {
+		t.Errorf("an owner route on the clear leg: %d, want 403", res.StatusCode)
+	}
+	if res, _ := do(e, "GET", "/report.json", nil); res.StatusCode != http.StatusForbidden {
+		t.Errorf("an authenticated route on the clear leg: %d, want 403", res.StatusCode)
+	}
+}
+
+// Another site in the developer's browser gets nothing from a private route,
+// whatever the method.
+func TestAnotherSiteGetsNoPrivateRoute(t *testing.T) {
+	e := newEdge(t, manifest, owner)
+	e.configured.Store(true)
+	for _, h := range []map[string]string{
+		{"Sec-Fetch-Site": "cross-site"},
+		{"Origin": "https://evil.example", "Upgrade": "websocket", "Connection": "Upgrade"},
+		{"Origin": "null"},
+	} {
+		if res, _ := do(e, "GET", "/api/data", h); res.StatusCode != http.StatusForbidden {
+			t.Errorf("%v: %d", h, res.StatusCode)
+		}
+	}
+	if res, _ := do(e, "GET", "/api/data", map[string]string{"Sec-Fetch-Site": "same-site", "Origin": "http://localhost:5173"}); res.StatusCode != http.StatusOK {
+		t.Errorf("a local dev UI: %d", res.StatusCode)
+	}
+	if res, _ := do(e, "GET", "/", map[string]string{"Sec-Fetch-Site": "cross-site"}); res.StatusCode != http.StatusOK {
+		t.Errorf("a static page is public to every site: %d", res.StatusCode)
+	}
+}
+
+// A Connection header cannot make the proxy drop the edge's own stamps.
+func TestConnectionCannotRemoveTheStamps(t *testing.T) {
+	e := newEdge(t, manifest, owner)
+	e.configured.Store(true)
+	_, seen := do(e, "GET", "/api/data", map[string]string{"Connection": "X-Privasys-Sub, X-Privasys-Transport"})
+	if seen["X-Privasys-Sub"] != "dev-sub" || seen["X-Privasys-Transport"] != "sealed" {
+		t.Errorf("stamps removed: %v", seen)
+	}
+}
+
+func TestOptionalConfigureNeverFreezes(t *testing.T) {
+	e := newEdge(t, `{"configure":{"optional":true},"tools":[{"name":"c","role":"config","endpoint":"/setup"}]}`, nil)
+	if res, _ := do(e, "GET", "/x", nil); res.StatusCode != http.StatusOK {
+		t.Errorf("optional configure froze the app: %d", res.StatusCode)
 	}
 }
