@@ -9,7 +9,7 @@ import (
 
 	"github.com/Privasys/enclave-os-virtual/internal/manifest"
 	"github.com/Privasys/enclave-os-virtual/internal/sessionrelay"
-	"github.com/Privasys/enclave-os-virtual/internal/surfaces"
+	"github.com/Privasys/enclave-os-virtual/pkg/surfaces"
 	"go.uber.org/zap"
 )
 

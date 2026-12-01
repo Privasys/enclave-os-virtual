@@ -34,7 +34,7 @@ func TestConfigureGateCoversMethodOverrides(t *testing.T) {
 	if matchesConfigAPI(spec, r) {
 		t.Fatal("a plain GET was taken for the POST configure endpoint")
 	}
-	for _, h := range configMethodOverrides {
+	for _, h := range []string{"X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override"} {
 		r := httptest.NewRequest("GET", "/configure", nil)
 		r.Header.Set(h, "post")
 		if !matchesConfigAPI(spec, r) {

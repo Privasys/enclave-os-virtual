@@ -144,6 +144,77 @@ type Surfaces struct {
 	// the client verified no attestation). Empty: a direct name gets the
 	// static and public surfaces only, like the gateway-terminated leg.
 	Direct string `json:"direct,omitempty"`
+	// SecurityHeaders are page security headers the runtime adds to every
+	// static response (Content-Security-Policy with its frame-ancestors,
+	// X-Content-Type-Options, ...). The clear leg drops every response header
+	// an app sets outside its allow-list, so a page's own CSP never reaches
+	// the browser; declared here, in the measured manifest, the policy is
+	// part of the attested identity and a verifier reads it off the image.
+	// Only the names in SecurityHeaderNames are accepted.
+	SecurityHeaders map[string]string `json:"security_headers,omitempty"`
+}
+
+// SecurityHeaderNames are the headers surfaces.security_headers may declare:
+// each one only restricts what a browser does with the page. Transport
+// security (Strict-Transport-Security) is the edge's, and anything that
+// carries state or identity can never be declared.
+var SecurityHeaderNames = map[string]bool{
+	"Content-Security-Policy":             true,
+	"Content-Security-Policy-Report-Only": true,
+	"X-Content-Type-Options":              true,
+	"X-Frame-Options":                     true,
+	"Referrer-Policy":                     true,
+	"Permissions-Policy":                  true,
+	"Cross-Origin-Opener-Policy":          true,
+	"Cross-Origin-Embedder-Policy":        true,
+	"Cross-Origin-Resource-Policy":        true,
+}
+
+// maxSecurityHeaderValue bounds one declared value.
+const maxSecurityHeaderValue = 4096
+
+// strictReferrerPolicies are the Referrer-Policy values a declaration may
+// choose: none sends a path to another origin. The runtime's own default on
+// a static response is same-origin.
+var strictReferrerPolicies = map[string]bool{
+	"no-referrer": true, "same-origin": true, "strict-origin": true, "strict-origin-when-cross-origin": true,
+}
+
+// validateSecurityHeader checks one declared header and returns its value as
+// it will be sent.
+func validateSecurityHeader(name, value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", fmt.Errorf("surfaces.security_headers: %s has an empty value", name)
+	}
+	if len(value) > maxSecurityHeaderValue {
+		return "", fmt.Errorf("surfaces.security_headers: %s is longer than %d bytes", name, maxSecurityHeaderValue)
+	}
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; c < 0x20 || c > 0x7e {
+			return "", fmt.Errorf("surfaces.security_headers: %s holds a byte a header cannot carry", name)
+		}
+	}
+	switch name {
+	case "X-Content-Type-Options":
+		if !strings.EqualFold(value, "nosniff") {
+			return "", fmt.Errorf("surfaces.security_headers: X-Content-Type-Options can only be nosniff")
+		}
+		return "nosniff", nil
+	case "X-Frame-Options":
+		v := strings.ToUpper(value)
+		if v != "DENY" && v != "SAMEORIGIN" {
+			return "", fmt.Errorf("surfaces.security_headers: X-Frame-Options is DENY or SAMEORIGIN")
+		}
+		return v, nil
+	case "Referrer-Policy":
+		v := strings.ToLower(value)
+		if !strictReferrerPolicies[v] {
+			return "", fmt.Errorf("surfaces.security_headers: Referrer-Policy %q would send a path to other origins; use no-referrer, same-origin, strict-origin or strict-origin-when-cross-origin", value)
+		}
+		return v, nil
+	}
+	return value, nil
 }
 
 // DirectPrivate reports whether private routes are served on direct names.
@@ -350,6 +421,24 @@ func (s *Surfaces) Validate() error {
 	}
 	if s.Limits.RPS < 0 || s.Limits.Burst < 0 {
 		return fmt.Errorf("surfaces.limits: negative values")
+	}
+	if len(s.SecurityHeaders) > 0 {
+		hs := make(map[string]string, len(s.SecurityHeaders))
+		for name, value := range s.SecurityHeaders {
+			c := http.CanonicalHeaderKey(strings.TrimSpace(name))
+			if !SecurityHeaderNames[c] {
+				return fmt.Errorf("surfaces.security_headers: %q is not a page security header the runtime sets", name)
+			}
+			if _, dup := hs[c]; dup {
+				return fmt.Errorf("surfaces.security_headers: %s is declared twice", c)
+			}
+			v, err := validateSecurityHeader(c, value)
+			if err != nil {
+				return err
+			}
+			hs[c] = v
+		}
+		s.SecurityHeaders = hs
 	}
 	return nil
 }

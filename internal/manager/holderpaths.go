@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/Privasys/enclave-os-virtual/internal/surfaces"
+	"github.com/Privasys/enclave-os-virtual/pkg/surfaces"
 )
 
 // The holder-facing paths on an app's hostname (capabilities, and the

@@ -9,7 +9,7 @@ import (
 
 	"github.com/Privasys/enclave-os-virtual/internal/auth"
 	"github.com/Privasys/enclave-os-virtual/internal/launcher"
-	"github.com/Privasys/enclave-os-virtual/internal/routeauth"
+	"github.com/Privasys/enclave-os-virtual/pkg/routeauth"
 )
 
 // TestWhichTokensEachGateAccepts pins, for every kind of bearer, what each

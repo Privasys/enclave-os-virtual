@@ -13,14 +13,15 @@ import (
 
 	"github.com/Privasys/enclave-os-virtual/internal/edge"
 	"github.com/Privasys/enclave-os-virtual/internal/sessionrelay"
-	"github.com/Privasys/enclave-os-virtual/internal/surfaces"
 	"github.com/Privasys/enclave-os-virtual/internal/ttlmap"
+	"github.com/Privasys/enclave-os-virtual/pkg/clearleg"
+	"github.com/Privasys/enclave-os-virtual/pkg/surfaces"
 )
 
 // The clear leg. A request that reaches an app in plaintext on the
 // gateway-terminated leg (X-Privasys-Edge: terminate) is only let through
 // when the app declared the route as a static or public surface
-// (internal/surfaces). Whatever is let through is served anonymous by
+// (pkg/surfaces). Whatever is let through is served anonymous by
 // construction, so that a developer mistake cannot turn a public route into
 // a channel for account data past the gateway:
 //
@@ -84,63 +85,6 @@ var (
 func init() {
 	prometheus.MustRegister(publicRequests, publicCredentialsSeen)
 }
-
-// publicRequestAllow are the request headers that survive on a public or
-// static route. Everything else is deleted before the app sees the request;
-// a route may add its own (a webhook signature) through its declaration.
-var publicRequestAllow = canonical(map[string]bool{
-	"Accept":            true,
-	"Accept-Encoding":   true,
-	"Accept-Language":   true,
-	"Cache-Control":     true,
-	"Content-Type":      true,
-	"Content-Length":    true,
-	"If-None-Match":     true,
-	"If-Modified-Since": true,
-	"Range":             true,
-	"User-Agent":        true,
-	"Origin":            true,
-	"X-Forwarded-Proto": true,
-	"X-Forwarded-Host":  true,
-	// Hop-by-hop headers the proxy manages itself.
-	"Connection": true, "Transfer-Encoding": true, "Te": true,
-})
-
-// publicResponseAllow are the response headers that survive on a public or
-// static route. Set-Cookie is deliberately absent: with no cookie ever set on
-// the app origin there is nothing for a browser to send back past the
-// gateway. The CORS set is added by the runtime itself.
-var publicResponseAllow = canonical(map[string]bool{
-	"Content-Type":        true,
-	"Content-Length":      true,
-	"Content-Encoding":    true,
-	"Content-Disposition": true,
-	"Content-Range":       true,
-	"Accept-Ranges":       true,
-	"Cache-Control":       true,
-	"Expires":             true,
-	"ETag":                true,
-	"Last-Modified":       true,
-	"Location":            true,
-	"Retry-After":         true,
-	"Vary":                true,
-	"Date":                true,
-	"Transfer-Encoding":   true,
-})
-
-// canonical rekeys an allow-list by canonical header name, so "ETag" and
-// "Etag" are one entry.
-func canonical(m map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(m))
-	for k, v := range m {
-		out[http.CanonicalHeaderKey(k)] = v
-	}
-	return out
-}
-
-// credentialHeaders are counted when they arrive on a public route: each one
-// is a credential the gateway has already seen.
-var credentialHeaders = []string{"Authorization", "Cookie", "X-App-Auth", "X-Privasys-Spend", "X-Privasys-Spend-Proof"}
 
 // SetSurfaces records what a Host serves in the clear on the
 // gateway-terminated leg (implements launcher.AppHostRouter). nil clears it.
@@ -241,7 +185,7 @@ func (s *Server) servePublic(w http.ResponseWriter, r *http.Request) (http.Respo
 
 	// A WebSocket or any other upgrade is never public: the sealed mux is the
 	// only browser socket, and there is no anonymous version of it.
-	if r.Header.Get("Upgrade") != "" || strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") {
+	if clearleg.IsUpgrade(r) {
 		s.jsonError(w, http.StatusForbidden, "no upgrade on a public route")
 		publicRequests.WithLabelValues(host, "refused").Inc()
 		return nil, false
@@ -258,48 +202,18 @@ func (s *Server) servePublic(w http.ResponseWriter, r *http.Request) (http.Respo
 	if isPreflight {
 		// Only reached when the app opened CORS and a public route covers
 		// the path (clearAllowed). No credentials, ever.
-		h := w.Header()
-		h.Set("Access-Control-Allow-Origin", "*")
-		h.Set("Access-Control-Allow-Methods", strings.Join(surf.PublicMethods(path), ", "))
-		allowHeaders := append([]string{"Accept", "Content-Type"}, surf.PublicHeaders(path)...)
-		h.Set("Access-Control-Allow-Headers", strings.Join(allowHeaders, ", "))
-		h.Set("Access-Control-Max-Age", "600")
-		h.Set(TransportHeader, transport)
-		w.WriteHeader(http.StatusNoContent)
+		clearleg.WritePreflight(w, surf, path, transport)
 		publicRequests.WithLabelValues(host, "preflight").Inc()
 		return nil, false
 	}
 
 	// Anonymous by construction: keep the allow-list plus the route's own
 	// headers, drop everything else, and count a credential that arrived.
-	allowed := func(name string) bool {
-		if publicRequestAllow[name] {
-			return true
-		}
-		for _, h := range surf.PublicHeaders(path) {
-			if h == name {
-				return true
-			}
-		}
-		return false
-	}
-	seenCredential := false
-	for _, h := range credentialHeaders {
-		if r.Header.Get(h) != "" {
-			seenCredential = true
-			break
-		}
-	}
-	for name := range r.Header {
-		if !allowed(name) {
-			r.Header.Del(name)
-		}
-	}
+	seenCredential := clearleg.ScrubRequest(r, surf, transport)
 	// The app gets the client address but not the full chain.
 	if client != "" {
 		r.Header.Set("X-Forwarded-For", client)
 	}
-	r.Header.Set(TransportHeader, transport)
 	if seenCredential {
 		publicCredentialsSeen.WithLabelValues(host).Inc()
 		s.publicLimiter.noteCredential(host)
@@ -308,17 +222,12 @@ func (s *Server) servePublic(w http.ResponseWriter, r *http.Request) (http.Respo
 			zap.String("host", host), zap.String("method", r.Method), zap.String("path", path))
 	}
 
-	pw := &publicResponseWriter{
-		ResponseWriter: w,
-		cors:           isPublicRoute && surf.OpenCORS(),
-		static:         !isPublicRoute,
-		transport:      transport,
-	}
+	pw := clearleg.NewResponseWriter(w, surf, isPublicRoute, transport)
 	start := time.Now()
 	s.log.Info("public request",
 		zap.String("host", host), zap.String("method", r.Method), zap.String("path", path),
 		zap.String("client", client))
-	return &timedPublicWriter{publicResponseWriter: pw, s: s, host: host, method: r.Method, path: path, start: start}, true
+	return &timedPublicWriter{ResponseWriter: pw, s: s, host: host, method: r.Method, path: path, start: start}, true
 }
 
 // clientAddress is the client the gateway saw: the last X-Forwarded-For
@@ -338,66 +247,9 @@ func clientAddress(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-// publicResponseWriter reduces an app's response headers to the allow-list
-// and adds the runtime's own markers before the headers go out.
-type publicResponseWriter struct {
-	http.ResponseWriter
-	cors        bool
-	static      bool
-	transport   string // TransportPublic or TransportDirect
-	wroteHeader bool
-	status      int
-}
-
-func (w *publicResponseWriter) WriteHeader(code int) {
-	if w.wroteHeader {
-		return
-	}
-	w.wroteHeader = true
-	w.status = code
-	h := w.ResponseWriter.Header()
-	for name := range h {
-		if !publicResponseAllow[name] {
-			h.Del(name)
-		}
-	}
-	transport := w.transport
-	if transport == "" {
-		transport = TransportPublic
-	}
-	h.Set(TransportHeader, transport)
-	if w.cors {
-		h.Set("Access-Control-Allow-Origin", "*")
-		h.Set("Access-Control-Expose-Headers", "Content-Type, ETag, Last-Modified, Retry-After, "+TransportHeader)
-	}
-	if w.static {
-		h.Set("Referrer-Policy", "same-origin")
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *publicResponseWriter) Write(p []byte) (int, error) {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	return w.ResponseWriter.Write(p)
-}
-
-func (w *publicResponseWriter) Flush() {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	// The writer underneath may only expose Flush through Unwrap (the
-	// metrics wrapper does), which ResponseController follows.
-	_ = http.NewResponseController(w.ResponseWriter).Flush()
-}
-
-// No Unwrap on purpose: a public writer must never be hijacked for an
-// upgrade (servePublic refuses upgrades before this writer exists).
-
 // timedPublicWriter records the outcome once the app has answered.
 type timedPublicWriter struct {
-	*publicResponseWriter
+	*clearleg.ResponseWriter
 	s                  *Server
 	host, method, path string
 	start              time.Time
@@ -405,12 +257,12 @@ type timedPublicWriter struct {
 }
 
 func (w *timedPublicWriter) WriteHeader(code int) {
-	w.publicResponseWriter.WriteHeader(code)
+	w.ResponseWriter.WriteHeader(code)
 	w.record()
 }
 
 func (w *timedPublicWriter) Write(p []byte) (int, error) {
-	n, err := w.publicResponseWriter.Write(p)
+	n, err := w.ResponseWriter.Write(p)
 	w.record()
 	return n, err
 }
@@ -420,11 +272,11 @@ func (w *timedPublicWriter) record() {
 		return
 	}
 	w.done = true
-	outcome := fmt.Sprintf("%dxx", w.status/100)
+	outcome := fmt.Sprintf("%dxx", w.Status/100)
 	publicRequests.WithLabelValues(w.host, outcome).Inc()
 	w.s.log.Info("public response",
 		zap.String("host", w.host), zap.String("method", w.method), zap.String("path", w.path),
-		zap.Int("status", w.status), zap.Duration("duration", time.Since(w.start)))
+		zap.Int("status", w.Status), zap.Duration("duration", time.Since(w.start)))
 }
 
 // publicLimiter is a per-(host, client) token bucket.

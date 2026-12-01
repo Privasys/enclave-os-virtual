@@ -11,7 +11,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/Privasys/enclave-os-virtual/internal/edge"
-	"github.com/Privasys/enclave-os-virtual/internal/surfaces"
+	"github.com/Privasys/enclave-os-virtual/pkg/surfaces"
 )
 
 const surfHost = "web.apps-test.privasys.org"
@@ -473,5 +473,51 @@ func TestRequiresSealedExemptionsAreSegmentAware(t *testing.T) {
 		if s.requiresSealed(clearReq("GET", p, nil)) {
 			t.Errorf("GET %s must stay reachable in the clear", p)
 		}
+	}
+}
+
+// TestStaticPagesCarryTheDeclaredSecurityHeaders pins surfaces.security_headers:
+// the runtime sets the declared page security headers on a static response,
+// replacing whatever the app sent (its own copies are outside the response
+// allow-list), and never on a public route.
+func TestStaticPagesCarryTheDeclaredSecurityHeaders(t *testing.T) {
+	s := surfServer(t, `{"surfaces":{
+  "static":["/"],
+  "public":[{"method":"GET","path":"/api/v1/public/"}],
+  "security_headers":{
+    "content-security-policy":"default-src 'self'; frame-ancestors 'none'",
+    "X-Content-Type-Options":"NOSNIFF",
+    "Referrer-Policy":"no-referrer"}}}`)
+
+	rec := httptest.NewRecorder()
+	w, ok := s.servePublic(rec, clearReq("GET", "/", nil))
+	if !ok {
+		t.Fatal("static refused")
+	}
+	w.Header().Set("Content-Security-Policy", "default-src *")
+	w.Header().Set("X-Frame-Options", "ALLOWALL")
+	w.WriteHeader(http.StatusOK)
+	h := rec.Result().Header
+	if got := h.Get("Content-Security-Policy"); got != "default-src 'self'; frame-ancestors 'none'" {
+		t.Errorf("CSP = %q, want the declared one", got)
+	}
+	if got := h.Values("Content-Security-Policy"); len(got) != 1 {
+		t.Errorf("one CSP only, got %q", got)
+	}
+	if h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "no-referrer" {
+		t.Errorf("declared headers missing: %v", h)
+	}
+	if h.Get("X-Frame-Options") != "" {
+		t.Error("an undeclared header the app sent must be dropped")
+	}
+
+	rec = httptest.NewRecorder()
+	w, ok = s.servePublic(rec, clearReq("GET", "/api/v1/public/x", nil))
+	if !ok {
+		t.Fatal("public refused")
+	}
+	w.WriteHeader(http.StatusOK)
+	if rec.Result().Header.Get("Content-Security-Policy") != "" {
+		t.Error("page security headers are for static responses only")
 	}
 }

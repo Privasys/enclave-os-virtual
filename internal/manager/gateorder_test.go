@@ -14,7 +14,7 @@ import (
 	"github.com/Privasys/enclave-os-virtual/internal/apifees"
 	"github.com/Privasys/enclave-os-virtual/internal/edge"
 	"github.com/Privasys/enclave-os-virtual/internal/launcher"
-	"github.com/Privasys/enclave-os-virtual/internal/routeauth"
+	"github.com/Privasys/enclave-os-virtual/pkg/routeauth"
 )
 
 // TestTheAppHostGatesRunInOrder pins the order of the gates an app request

@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/Privasys/enclave-os-virtual/internal/launcher"
-	"github.com/Privasys/enclave-os-virtual/internal/routeauth"
+	"github.com/Privasys/enclave-os-virtual/pkg/routeauth"
 )
 
 var guarded = []routeauth.RouteAuth{

@@ -59,14 +59,14 @@ import (
 	"github.com/Privasys/enclave-os-virtual/internal/merkle"
 	"github.com/Privasys/enclave-os-virtual/internal/network"
 	"github.com/Privasys/enclave-os-virtual/internal/oids"
-	"github.com/Privasys/enclave-os-virtual/internal/routeauth"
 	"github.com/Privasys/enclave-os-virtual/internal/sessionrelay"
-	"github.com/Privasys/enclave-os-virtual/internal/surfaces"
 	"github.com/Privasys/enclave-os-virtual/internal/tpm"
 	"github.com/Privasys/enclave-os-virtual/internal/trustedtime"
 	"github.com/Privasys/enclave-os-virtual/internal/ttlmap"
 	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
 	"github.com/Privasys/enclave-os-virtual/internal/volume"
+	"github.com/Privasys/enclave-os-virtual/pkg/routeauth"
+	"github.com/Privasys/enclave-os-virtual/pkg/surfaces"
 
 	"github.com/containerd/containerd/v2/client"
 )
@@ -1812,10 +1812,8 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		}
 		// A guarded route served in the clear could never be checked: the
 		// clear leg is anonymous and strips the bearer.
-		for _, ra := range routeAuth {
-			if surf.CoversPath(ra.Path) {
-				return nil, fmt.Errorf("launcher: %s: surfaces: route %s declares auth %s but is also declared public or static", req.Name, ra.Path, ra.Policy)
-			}
+		if err := routeauth.CheckSurfaces(routeAuth, surf); err != nil {
+			return nil, fmt.Errorf("launcher: %s: %w", req.Name, err)
 		}
 	}
 

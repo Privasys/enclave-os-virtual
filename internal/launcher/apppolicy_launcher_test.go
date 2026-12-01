@@ -13,7 +13,7 @@ import (
 
 	"github.com/Privasys/enclave-os-virtual/internal/apppolicy"
 	"github.com/Privasys/enclave-os-virtual/internal/manifest"
-	"github.com/Privasys/enclave-os-virtual/internal/surfaces"
+	"github.com/Privasys/enclave-os-virtual/pkg/surfaces"
 )
 
 // recordingRouter captures what the launcher installs for a host.

@@ -242,3 +242,40 @@ func TestCanonicalPathAndUnderPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestSecurityHeadersValidate(t *testing.T) {
+	ok, err := Parse(`{"surfaces":{"static":["/"],"security_headers":{"content-security-policy":" frame-ancestors 'none' ","x-frame-options":"deny","Referrer-Policy":"Same-Origin"}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"Content-Security-Policy": "frame-ancestors 'none'",
+		"X-Frame-Options":         "DENY",
+		"Referrer-Policy":         "same-origin",
+	}
+	for k, v := range want {
+		if ok.SecurityHeaders[k] != v {
+			t.Errorf("%s = %q, want %q", k, ok.SecurityHeaders[k], v)
+		}
+	}
+	for _, bad := range []string{
+		`{"Set-Cookie":"a=b"}`,
+		`{"Strict-Transport-Security":"max-age=1"}`,
+		`{"Access-Control-Allow-Origin":"*"}`,
+		`{"X-Privasys-Sub":"x"}`,
+		`{"X-Content-Type-Options":"sniff"}`,
+		`{"X-Frame-Options":"ALLOW-FROM https://x"}`,
+		`{"Referrer-Policy":"unsafe-url"}`,
+		`{"Content-Security-Policy":""}`,
+		`{"Content-Security-Policy":"a\nb"}`,
+		`{"Content-Security-Policy":"a","content-security-policy":"b"}`,
+	} {
+		if _, err := Parse(`{"surfaces":{"static":["/"],"security_headers":` + bad + `}}`); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
+	}
+	long := strings.Repeat("a", maxSecurityHeaderValue+1)
+	if _, err := Parse(`{"surfaces":{"static":["/"],"security_headers":{"Content-Security-Policy":"` + long + `"}}}`); err == nil {
+		t.Error("an oversized value was accepted")
+	}
+}

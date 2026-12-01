@@ -52,7 +52,6 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -72,11 +71,11 @@ import (
 	"github.com/Privasys/enclave-os-virtual/internal/enclaveauth"
 	"github.com/Privasys/enclave-os-virtual/internal/launcher"
 	"github.com/Privasys/enclave-os-virtual/internal/network"
-	"github.com/Privasys/enclave-os-virtual/internal/routeauth"
 	"github.com/Privasys/enclave-os-virtual/internal/sessionrelay"
-	"github.com/Privasys/enclave-os-virtual/internal/surfaces"
 	"github.com/Privasys/enclave-os-virtual/internal/trustedtime"
 	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
+	"github.com/Privasys/enclave-os-virtual/pkg/routeauth"
+	"github.com/Privasys/enclave-os-virtual/pkg/surfaces"
 )
 
 const (
@@ -2161,52 +2160,22 @@ func (s *statusRecorder) Write(b []byte) (int, error) {
 }
 
 // matchesConfigAPI reports whether the inbound request may reach the
-// container's declared configure endpoint. The app's router decides what a
-// path means, and routers are lenient: many ignore letter case or a trailing
-// slash, resolve dot segments and doubled slashes, drop a ";parameter", or
-// take the method from an override header or a `_method` form field, or
-// accept a format suffix (`/configure.json`). So the gate compares canonical
-// forms and errs toward guarding: anything an app might route to its
-// configure handler needs the owner.
+// container's declared configure endpoint (routeauth.MatchesEndpoint: the
+// same canonical comparison `privasys dev run` uses).
 func matchesConfigAPI(spec *launcher.ConfigAPISpec, r *http.Request) bool {
-	if spec == nil {
-		return false
-	}
-	if !configMethodMatches(spec.Method, r) {
-		return false
-	}
-	return sameRouteAnyFormat(configPathKey(r.URL.Path), configPathKey(spec.Path))
+	return spec != nil && routeauth.MatchesEndpoint(spec.Method, spec.Path, r)
 }
 
-// sameRouteAnyFormat reports whether got, a canonical path, is want or want
-// followed by any ".format" ("/configure.json", "/configure.turbo_stream"):
-// routers read such a suffix as a response format and serve the same
-// handler, and the set of formats an app registers is open-ended, so every
-// suffix counts. Whatever follows the dot counts too, slashes included: the
-// gate sees the decoded path, and an encoded slash ("%2F") can reach the
-// app's router as part of the format. Both sides are configPathKey forms.
-func sameRouteAnyFormat(got, want string) bool {
-	if got == want {
-		return true
-	}
-	return want != "/" && strings.HasPrefix(got, want+".")
-}
+// sameRouteAnyFormat and configPathKey are routeauth's (the price lookup
+// shares them).
+func sameRouteAnyFormat(got, want string) bool { return routeauth.SameRouteAnyFormat(got, want) }
 
-// matchRouteAuth reports the guarded route the request may reach, matched
-// like the configure endpoint: every spelling a router reads as the same
-// path, any format suffix. A tool names no method, so every method of the
-// path is guarded.
+func configPathKey(p string) string { return routeauth.PathKey(p) }
+
+// matchRouteAuth reports the guarded route the request may reach
+// (routeauth.Match).
 func matchRouteAuth(routes []routeauth.RouteAuth, r *http.Request) (routeauth.RouteAuth, bool) {
-	if len(routes) == 0 {
-		return routeauth.RouteAuth{}, false
-	}
-	got := configPathKey(r.URL.Path)
-	for _, ra := range routes {
-		if sameRouteAnyFormat(got, configPathKey(ra.Path)) {
-			return ra, true
-		}
-	}
-	return routeauth.RouteAuth{}, false
+	return routeauth.Match(routes, r)
 }
 
 func routeAuthLabel(ra routeauth.RouteAuth) string {
@@ -2261,40 +2230,6 @@ func (s *Server) authorizeOtherRoute(r *http.Request, containerName string, ra r
 		}
 	}
 	return errors.New("token carries none of the required roles")
-}
-
-// configMethodOverrides are the headers frameworks read the method from.
-var configMethodOverrides = []string{"X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override"}
-
-func configMethodMatches(want string, r *http.Request) bool {
-	// Frameworks also read the method from a `_method` field in a POST form
-	// body, which the gate cannot inspect without consuming it. So any POST
-	// to the configure path is guarded, whatever method the app declared.
-	if r.Method == http.MethodPost {
-		return true
-	}
-	same := func(m string) bool {
-		m = strings.TrimSpace(m)
-		return strings.EqualFold(want, m) || (strings.EqualFold(want, http.MethodGet) && strings.EqualFold(m, http.MethodHead))
-	}
-	if same(r.Method) {
-		return true
-	}
-	for _, h := range configMethodOverrides {
-		for _, v := range r.Header.Values(h) {
-			if same(v) {
-				return true
-			}
-		}
-	}
-	return same(r.URL.Query().Get("_method"))
-}
-
-// configPathKey is the form two spellings of one route share: the canonical
-// path a router resolves (surfaces.CanonicalPath) without its trailing slash,
-// in lower case.
-func configPathKey(p string) string {
-	return strings.ToLower(path.Clean(surfaces.CanonicalPath(p)))
 }
 
 // configureGrant decides whether the caller may hit the container's configure
