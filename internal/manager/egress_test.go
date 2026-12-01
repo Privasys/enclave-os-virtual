@@ -367,6 +367,9 @@ func TestEgressConnectRefusals(t *testing.T) {
 		"bad target":  {"Upgrade": egressUpgrade, egressTargetHeader: "127.0.0.1:443"},
 		"bad framing": {"Upgrade": egressUpgrade, egressTargetHeader: "1.1.1.1:443", egressFramingHeader: "smoke"},
 		"bad attest":  {"Upgrade": egressUpgrade, egressTargetHeader: "1.1.1.1:443", egressAttestationHeader: "none"},
+		"bad context": {"Upgrade": egressUpgrade, egressTargetHeader: "1.1.1.1:443", egressContextHeader: "abc"},
+		"context, deterministic": {"Upgrade": egressUpgrade, egressTargetHeader: "1.1.1.1:443", egressAttestationHeader: "deterministic",
+			egressContextHeader: base64.RawURLEncoding.EncodeToString(make([]byte, 32))},
 	} {
 		r := inEnclaveReq("POST", "/api/v1/egress-connect", nil)
 		for k, v := range h {

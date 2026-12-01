@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ratls "enclave-os-mini/clients/go/ratls"
@@ -63,15 +64,21 @@ const (
 	egressServerNameHeader  = "X-Privasys-Egress-Server-Name" // SNI, default the host
 	egressAttestationHeader = "X-Privasys-Egress-Attestation" // challenge (default) | deterministic
 	egressFramingHeader     = "X-Privasys-Egress-Framing"     // http (default) | raw
+	egressContextHeader     = "X-Privasys-Egress-Context"     // optional 32-byte challenge, base64url
 	// maxEgressPeerFrame bounds the peer frame sent after the 101.
 	maxEgressPeerFrame = 1 << 20
 	// maxEgressTunnels bounds the open tunnels of one container.
 	maxEgressTunnels = 64
 	// egressDialTimeout bounds the connection and its attestation.
 	egressDialTimeout = 15 * time.Second
-	// egressHalfCloseGrace bounds how long a tunnel stays half-open after one
-	// side finished cleanly, for the other side's answer.
-	egressHalfCloseGrace = 2 * time.Minute
+	// egressHalfCloseIdle bounds how long a half-open tunnel may go without a
+	// byte before it is closed: the other side's answer may stream for as
+	// long as it keeps flowing.
+	egressHalfCloseIdle = 2 * time.Minute
+	// maxEgressAddresses bounds the addresses tried for one target, and
+	// egressConnectBudget the time all the attempts may take.
+	maxEgressAddresses  = 4
+	egressConnectBudget = 45 * time.Second
 )
 
 // Test seams: the quote provider, the connect function and the target
@@ -423,6 +430,18 @@ func (s *Server) handleEgressConnect(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "egress: attestation is challenge or deterministic")
 		return
 	}
+	if v := strings.TrimSpace(r.Header.Get(egressContextHeader)); v != "" {
+		c, err := b64urlDecode(v)
+		if err != nil || len(c) != ratls.ContextLen {
+			s.jsonError(w, http.StatusBadRequest, "egress: context must be 32 bytes, base64url")
+			return
+		}
+		if opts.Attestation != ratls.AttestationChallenge {
+			s.jsonError(w, http.StatusBadRequest, "egress: a context needs challenge attestation")
+			return
+		}
+		opts.Context = c
+	}
 	switch strings.ToLower(strings.TrimSpace(r.Header.Get(egressFramingHeader))) {
 	case "", "http":
 		opts.Framing = ratls.FramingHTTP
@@ -442,7 +461,14 @@ func (s *Server) handleEgressConnect(w http.ResponseWriter, r *http.Request) {
 	opts.GetClientCertificate = keptCertificate(id)
 	opts.ClientEvidence = s.keptEvidence(name, id)
 	var cli *ratls.Client
+	if len(ips) > maxEgressAddresses {
+		ips = ips[:maxEgressAddresses]
+	}
+	deadline := time.Now().Add(egressConnectBudget)
 	for _, ip := range ips {
+		if time.Now().After(deadline) {
+			break
+		}
 		cli, err = egressConnect(dialHost(ip), port, opts)
 		if err == nil {
 			break
@@ -499,32 +525,55 @@ func (s *Server) handleEgressConnect(w http.ResponseWriter, r *http.Request) {
 // relayEgress copies between the container's connection (with whatever it
 // sent ahead, buffered in br) and the attested connection. A side that ends
 // cleanly half-closes the other, so a container that shuts down its write
-// side still reads the answer, for at most egressHalfCloseGrace; a side that
-// ends in an error closes both at once.
+// side still reads the answer, for as long as bytes keep flowing (the tunnel
+// closes after egressHalfCloseIdle without one); a side that ends in an error
+// closes both at once.
 func relayEgress(local net.Conn, br *bufio.Reader, remote net.Conn) {
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
 	done := make(chan error, 2)
 	go func() {
-		_, err := io.Copy(remote, br)
+		_, err := io.Copy(activityWriter{remote, &last}, br)
 		if err == nil {
 			closeWrite(remote)
 		}
 		done <- err
 	}()
 	go func() {
-		_, err := io.Copy(local, remote)
+		_, err := io.Copy(activityWriter{local, &last}, remote)
 		if err == nil {
 			closeWrite(local)
 		}
 		done <- err
 	}()
 	if err := <-done; err == nil {
-		select {
-		case <-done:
-		case <-time.After(egressHalfCloseGrace):
+		tick := time.NewTicker(egressHalfCloseIdle / 8)
+		defer tick.Stop()
+	wait:
+		for {
+			select {
+			case <-done:
+				break wait
+			case <-tick.C:
+				if time.Since(time.Unix(0, last.Load())) > egressHalfCloseIdle {
+					break wait
+				}
+			}
 		}
 	}
 	local.Close()
 	remote.Close()
+}
+
+// activityWriter records the time of every write through it.
+type activityWriter struct {
+	w    io.Writer
+	last *atomic.Int64
+}
+
+func (a activityWriter) Write(p []byte) (int, error) {
+	a.last.Store(time.Now().UnixNano())
+	return a.w.Write(p)
 }
 
 // closeWrite half-closes c when it can, and closes it otherwise.
