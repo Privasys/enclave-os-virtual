@@ -733,7 +733,12 @@ type Launcher struct {
 
 	// mintedIdentities maps container name → SPKI hash of each client
 	// identity minted for it → expiry (MintIdentity, ContainerOwnsIdentity).
-	mintedIdentities map[string]*ttlmap.Map[[32]byte, time.Time]
+	mintedIdentities map[string]*ttlmap.Map[[32]byte, *vaultkey.Identity]
+	// keptIdentity is each container's current identity for the routes that
+	// never hand the key out (key-free header evidence, the egress proxy):
+	// reused while it has keptMinLife left, so those routes do not mint per
+	// call. Guarded by mu.
+	keptIdentity map[string]*vaultkey.Identity
 
 	// Loaded container specs (mirrors what is running).
 	specs map[string]manifest.Container
@@ -795,7 +800,8 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 		billingFrozen:      make(map[string]string),
 		containerTokens:    make(map[string]string),
 		resourceDecls:      make(map[string][]ResourceDecl),
-		mintedIdentities:   make(map[string]*ttlmap.Map[[32]byte, time.Time]),
+		mintedIdentities:   make(map[string]*ttlmap.Map[[32]byte, *vaultkey.Identity]),
+		keptIdentity:       make(map[string]*vaultkey.Identity),
 		attestationTokens:  make(map[string]string),
 		sovereignBranches:  make(map[string][]byte),
 		holderWrapKeys:     make(map[string][]byte),
@@ -2278,6 +2284,10 @@ func (l *Launcher) Unload(ctx context.Context, name string) error {
 	l.clearFailure(name)
 	delete(l.containerTokens, name)
 	delete(l.resourceDecls, name)
+	// The container's identities, private keys included, go with it: a later
+	// container of the same name must never sign or quote with them.
+	delete(l.mintedIdentities, name)
+	delete(l.keptIdentity, name)
 
 	// Garbage-collect the image if no other loaded container references it.
 	// Frees disk on the enclave so old/abandoned images do not accumulate.
@@ -3232,18 +3242,75 @@ func (l *Launcher) MintIdentity(name string) (certPEM, keyPEM []byte, err error)
 	if !l.mintRoom(name) {
 		return nil, nil, fmt.Errorf("launcher: container %q holds %d live identities; retry later", name, maxMintedIdentities)
 	}
-	id, err := vaultkey.MintIdentity(digest, appID)
+	id, err := l.mintStored(name, digest, appID)
 	if err != nil {
 		return nil, nil, err
 	}
-	l.mu.Lock()
-	if !l.mintedFor(name).Put(id.SPKIHash, id.NotAfter) {
-		// Another mint took the last slot while this one was signing.
-		l.mu.Unlock()
-		return nil, nil, fmt.Errorf("launcher: container %q holds %d live identities; retry later", name, maxMintedIdentities)
-	}
-	l.mu.Unlock()
 	return vaultkey.EncodeIdentityPEM(id.Cert)
+}
+
+// mintStored mints an identity for the container and records it, key
+// included, in the container's table.
+func (l *Launcher) mintStored(name string, digest, appID []byte) (*vaultkey.Identity, error) {
+	id, err := vaultkey.MintIdentity(digest, appID)
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.imageDigests[name]; !ok {
+		// Unloaded while this one was signing.
+		return nil, fmt.Errorf("launcher: unknown container %q", name)
+	}
+	if !l.mintedFor(name).Put(id.SPKIHash, id) {
+		// Another mint took the last slot while this one was signing.
+		return nil, fmt.Errorf("launcher: container %q holds %d live identities; retry later", name, maxMintedIdentities)
+	}
+	return id, nil
+}
+
+// keptMinLife is how long a kept identity must still be valid to be reused.
+const keptMinLife = 10 * time.Minute
+
+// KeptIdentity returns the container's current client identity for the
+// routes that never hand the key out, minting one when there is none with at
+// least keptMinLife left. The private key never leaves the manager: the
+// manager quotes for it (key-free header evidence) and signs with it (the
+// egress proxy), so only the manager can make a certificate for that key and
+// the SPKI-bound quote vouches for the certificate's app id and code hash.
+func (l *Launcher) KeptIdentity(name string) (*vaultkey.Identity, error) {
+	now, err := trustedtime.Now()
+	if err != nil {
+		return nil, fmt.Errorf("launcher: no trusted time for an identity: %w", err)
+	}
+	l.mu.RLock()
+	cur := l.keptIdentity[name]
+	digest := l.imageDigests[name]
+	appID := l.appIDs[name]
+	l.mu.RUnlock()
+	if len(digest) == 0 {
+		return nil, fmt.Errorf("launcher: unknown container %q", name)
+	}
+	if cur != nil && now.Add(keptMinLife).Before(cur.NotAfter) {
+		return cur, nil
+	}
+	if !l.mintRoom(name) {
+		return nil, fmt.Errorf("launcher: container %q holds %d live identities; retry later", name, maxMintedIdentities)
+	}
+	id, err := l.mintStored(name, digest, appID)
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.imageDigests[name]; !ok {
+		return nil, fmt.Errorf("launcher: unknown container %q", name)
+	}
+	// A concurrent caller may have installed a newer one; keep the later.
+	if prev := l.keptIdentity[name]; prev == nil || prev.NotAfter.Before(id.NotAfter) {
+		l.keptIdentity[name] = id
+	}
+	return l.keptIdentity[name], nil
 }
 
 const (
@@ -3265,13 +3332,13 @@ var mintedNow = func() (time.Time, bool) {
 // mintedFor is the container's identity table: at most maxMintedIdentities;
 // full, a mint is refused until expired identities are swept, at most once
 // per mintedSweepInterval. Callers hold l.mu for writing.
-func (l *Launcher) mintedFor(name string) *ttlmap.Map[[32]byte, time.Time] {
+func (l *Launcher) mintedFor(name string) *ttlmap.Map[[32]byte, *vaultkey.Identity] {
 	m := l.mintedIdentities[name]
 	if m == nil {
-		m = ttlmap.New[[32]byte](ttlmap.Options[time.Time]{
+		m = ttlmap.New[[32]byte](ttlmap.Options[*vaultkey.Identity]{
 			Max:        maxMintedIdentities,
 			SweepEvery: mintedSweepInterval,
-			Expired:    func(notAfter, now time.Time) bool { return now.After(notAfter) },
+			Expired:    func(id *vaultkey.Identity, now time.Time) bool { return now.After(id.NotAfter) },
 			Now:        func() (time.Time, bool) { return mintedNow() },
 		})
 		l.mintedIdentities[name] = m
@@ -3303,8 +3370,8 @@ func (l *Launcher) ContainerOwnsIdentity(name string, spkiHash [32]byte) bool {
 	if m == nil {
 		return false
 	}
-	exp, ok := m.Get(spkiHash)
-	return ok && now.Before(exp)
+	id, ok := m.Get(spkiHash)
+	return ok && now.Before(id.NotAfter)
 }
 
 // mintContainerToken returns a fresh 32-byte hex-encoded random token.

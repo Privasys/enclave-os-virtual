@@ -248,6 +248,9 @@ type Server struct {
 	// the measured manifest. Everything else on that leg stays sealed
 	// (surfaces.go).
 	surfaces sync.Map // map[string]*surfaces.Surfaces
+
+	// egress counts each container's open egress tunnels (egress.go).
+	egress egressTunnels
 	// publicLimiter bounds the clear leg per client address.
 	publicLimiter *publicLimiter
 
@@ -721,6 +724,13 @@ func (s *Server) handler() http.Handler {
 	// mutual leg): a quote over the identity key, the callee's client_context
 	// and the connection's exporter value the container computed.
 	mux.HandleFunc("POST /api/v1/egress-evidence", s.handleEgressEvidence)
+	// The keyless identity (egress.go): the container never gets its key.
+	// Header evidence for an out-of-band call: the certificate and a quote,
+	// no key.
+	mux.HandleFunc("POST /api/v1/egress-header-identity", s.handleHeaderIdentity)
+	// A mutual RA-TLS connection the manager makes with the container's
+	// identity, handed to the container as a plaintext tunnel (HTTP upgrade).
+	mux.HandleFunc("POST /api/v1/egress-connect", s.handleEgressConnect)
 	// Caddy forwards a caller's present message here (host only); the verdict
 	// is recorded per connection for the ingress gate.
 	mux.HandleFunc("POST /api/v1/peer-evidence", s.handlePeerEvidence)

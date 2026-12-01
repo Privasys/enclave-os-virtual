@@ -56,3 +56,24 @@ func SetHolderFoldersForTest(l *Launcher, name string, decls []ResourceDecl, wra
 	l.resourceDecls[name] = decls
 	l.holderWrapKeys[name] = wrap
 }
+
+// RegisterContainerIdentityForTest gives name an image digest, an app id and
+// a container token, as a load leaves them, so identity minting and the
+// container-token routes work without a task.
+func RegisterContainerIdentityForTest(l *Launcher, name, token string, digest, appID []byte) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.imageDigests[name] = digest
+	l.appIDs[name] = appID
+	l.containerTokens[name] = token
+}
+
+// UnloadIdentitiesForTest drops name's identities as an unload does.
+func UnloadIdentitiesForTest(l *Launcher, name string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.imageDigests, name)
+	delete(l.containerTokens, name)
+	delete(l.mintedIdentities, name)
+	delete(l.keptIdentity, name)
+}

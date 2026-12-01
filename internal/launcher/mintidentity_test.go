@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Privasys/enclave-os-virtual/internal/ttlmap"
+	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
 	"go.uber.org/zap"
 )
 
@@ -22,14 +23,14 @@ func TestMintIdentityIsCappedPerContainer(t *testing.T) {
 		log:              zap.NewNop(),
 		imageDigests:     map[string][]byte{name: bytes.Repeat([]byte{1}, 32)},
 		appIDs:           map[string][]byte{name: bytes.Repeat([]byte{2}, 16)},
-		mintedIdentities: map[string]*ttlmap.Map[[32]byte, time.Time]{},
+		mintedIdentities: map[string]*ttlmap.Map[[32]byte, *vaultkey.Identity]{},
 	}
 	l.mu.Lock()
 	minted := l.mintedFor(name)
 	for i := 0; i < maxMintedIdentities-1; i++ {
 		var h [32]byte
 		h[0], h[1] = byte(i), byte(i>>8)
-		minted.Put(h, clock.Add(time.Hour))
+		minted.Put(h, &vaultkey.Identity{NotAfter: clock.Add(time.Hour)})
 	}
 	l.mu.Unlock()
 
@@ -46,7 +47,7 @@ func TestMintIdentityIsCappedPerContainer(t *testing.T) {
 	// Expired entries free room, but only once the sweep interval has passed.
 	l.mu.Lock()
 	for h := range minted.All() {
-		minted.Put(h, clock.Add(-time.Minute))
+		minted.Put(h, &vaultkey.Identity{NotAfter: clock.Add(-time.Minute)})
 	}
 	l.mu.Unlock()
 	if _, _, err := l.MintIdentity(name); err == nil {
