@@ -5,6 +5,7 @@ package manager
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -13,6 +14,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -174,13 +176,17 @@ func TestKeptEvidenceQuotesOnlyItsOwnKey(t *testing.T) {
 }
 
 func TestEgressTargets(t *testing.T) {
-	for _, bad := range []string{"", "host", "host:0", "host:70000", "localhost:443", "a.localhost:443", "127.0.0.1:443", "[::1]:443", "0.0.0.0:443", "169.254.169.254:80", "[fe80::1]:443", "224.0.0.1:443"} {
-		if _, _, err := parseEgressTarget(bad); err == nil {
+	ctx := context.Background()
+	for _, bad := range []string{"", "host", "1.1.1.1:0", "1.1.1.1:70000", "localhost:443", "a.localhost:443",
+		"127.0.0.1:443", "[::1]:443", "[::1%lo]:443", "[::ffff:127.0.0.1]:443", "[::ffff:169.254.169.254]:443",
+		"0.0.0.0:443", "169.254.169.254:80", "[fe80::1]:443", "[fe80::1%eth0]:443", "224.0.0.1:443",
+		"10.88.0.5:443", "10.88.0.1:443", "192.168.1.1:443", "172.16.0.1:443", "100.64.0.1:443", "[fd00::1]:443"} {
+		if _, _, _, err := resolveEgressTarget(ctx, bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
 	}
-	for _, ok := range []string{"vault.privasys.org:8443", "34.155.4.106:443", "app.apps.privasys.org:443", "10.88.0.5:443"} {
-		if _, _, err := parseEgressTarget(ok); err != nil {
+	for _, ok := range []string{"34.155.4.106:443", "1.1.1.1:8443", "[2606:4700:4700::1111]:443"} {
+		if _, _, _, err := resolveEgressTarget(ctx, ok); err != nil {
 			t.Errorf("%q refused: %v", ok, err)
 		}
 	}
@@ -260,13 +266,13 @@ func TestEgressTunnelPresentsTheKeptIdentity(t *testing.T) {
 		o.CACertPath = peer.caPath
 		return ratls.Connect(host, port, o)
 	}
-	egressTargetCheck = func(v string) (string, int, error) {
+	egressTargetCheck = func(_ context.Context, v string) (string, net.IP, int, error) {
 		h, p, err := net.SplitHostPort(v)
 		if err != nil {
-			return "", 0, err
+			return "", nil, 0, err
 		}
 		n, _ := strconv.Atoi(p)
-		return h, n, nil
+		return h, net.ParseIP(h), n, nil
 	}
 	t.Cleanup(func() { egressConnect, egressTargetCheck = oldConnect, oldCheck })
 
@@ -298,16 +304,22 @@ func TestEgressTunnelPresentsTheKeptIdentity(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		t.Fatalf("status %d: %s", resp.StatusCode, b)
 	}
-	rawPeer, err := base64.RawURLEncoding.DecodeString(resp.Header.Get(egressPeerHeader))
-	if err != nil {
+	// The peer comes as the first frame after the 101.
+	var n [4]byte
+	if _, err := io.ReadFull(br, n[:]); err != nil {
+		t.Fatal(err)
+	}
+	rawPeer := make([]byte, binary.BigEndian.Uint32(n[:]))
+	if _, err := io.ReadFull(br, rawPeer); err != nil {
 		t.Fatal(err)
 	}
 	var got egressPeer
 	if err := json.Unmarshal(rawPeer, &got); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(got.Leaf, peer.leafDER) || got.Evidence == nil || got.Evidence.TEE != "tdx" {
-		t.Fatalf("peer header: leaf match %v, evidence %+v", bytes.Equal(got.Leaf, peer.leafDER), got.Evidence)
+	leafDER, _ := base64.RawURLEncoding.DecodeString(got.Leaf)
+	if !bytes.Equal(leafDER, peer.leafDER) || got.Evidence.TEE != "tdx" || got.Evidence.Mode != "deterministic" || got.Evidence.Quote == "" {
+		t.Fatalf("peer frame: leaf match %v, evidence %+v", bytes.Equal(leafDER, peer.leafDER), got.Evidence)
 	}
 
 	// Plain HTTP through the tunnel reaches the peer.
@@ -341,10 +353,10 @@ func TestEgressTunnelPresentsTheKeptIdentity(t *testing.T) {
 func TestEgressConnectRefusals(t *testing.T) {
 	s, _ := egServer(t)
 	for name, h := range map[string]map[string]string{
-		"no upgrade":  {egressTargetHeader: "vault.example:443"},
+		"no upgrade":  {egressTargetHeader: "1.1.1.1:443"},
 		"bad target":  {"Upgrade": egressUpgrade, egressTargetHeader: "127.0.0.1:443"},
-		"bad framing": {"Upgrade": egressUpgrade, egressTargetHeader: "vault.example:443", egressFramingHeader: "smoke"},
-		"bad attest":  {"Upgrade": egressUpgrade, egressTargetHeader: "vault.example:443", egressAttestationHeader: "none"},
+		"bad framing": {"Upgrade": egressUpgrade, egressTargetHeader: "1.1.1.1:443", egressFramingHeader: "smoke"},
+		"bad attest":  {"Upgrade": egressUpgrade, egressTargetHeader: "1.1.1.1:443", egressAttestationHeader: "none"},
 	} {
 		r := inEnclaveReq("POST", "/api/v1/egress-connect", nil)
 		for k, v := range h {
@@ -364,11 +376,20 @@ func TestEgressConnectRefusals(t *testing.T) {
 	}
 	r := inEnclaveReq("POST", "/api/v1/egress-connect", nil)
 	r.Header.Set("Upgrade", egressUpgrade)
-	r.Header.Set(egressTargetHeader, "vault.example:443")
+	r.Header.Set(egressTargetHeader, "1.1.1.1:443")
 	rec := httptest.NewRecorder()
 	s.handleEgressConnect(rec, r)
 	if rec.Code != http.StatusTooManyRequests {
 		t.Errorf("past the cap: %d", rec.Code)
+	}
+	// A body on the upgrade would reach the peer: refused.
+	r = inEnclaveReq("POST", "/api/v1/egress-connect", strings.NewReader("x"))
+	r.Header.Set("Upgrade", egressUpgrade)
+	r.Header.Set(egressTargetHeader, "1.1.1.1:443")
+	rec = httptest.NewRecorder()
+	s.handleEgressConnect(rec, r)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("a body on the upgrade: %d", rec.Code)
 	}
 }
 

@@ -3258,9 +3258,11 @@ func (l *Launcher) mintStored(name string, digest, appID []byte) (*vaultkey.Iden
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, ok := l.imageDigests[name]; !ok {
-		// Unloaded while this one was signing.
-		return nil, fmt.Errorf("launcher: unknown container %q", name)
+	// Unloaded while this one was signing, or unloaded and loaded again
+	// under the same name (a new image or app id): the identity carries the
+	// old ones and must not become the new container's.
+	if cur, ok := l.imageDigests[name]; !ok || !bytes.Equal(cur, digest) || !bytes.Equal(l.appIDs[name], appID) {
+		return nil, fmt.Errorf("launcher: container %q changed while its identity was minted; retry", name)
 	}
 	if !l.mintedFor(name).Put(id.SPKIHash, id) {
 		// Another mint took the last slot while this one was signing.
@@ -3303,8 +3305,8 @@ func (l *Launcher) KeptIdentity(name string) (*vaultkey.Identity, error) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, ok := l.imageDigests[name]; !ok {
-		return nil, fmt.Errorf("launcher: unknown container %q", name)
+	if cur, ok := l.imageDigests[name]; !ok || !bytes.Equal(cur, digest) || !bytes.Equal(l.appIDs[name], appID) {
+		return nil, fmt.Errorf("launcher: container %q changed while its identity was minted; retry", name)
 	}
 	// A concurrent caller may have installed a newer one; keep the later.
 	if prev := l.keptIdentity[name]; prev == nil || prev.NotAfter.Before(id.NotAfter) {
