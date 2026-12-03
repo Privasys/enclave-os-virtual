@@ -76,6 +76,16 @@ func (c *v2Client) single(w *httptest.ResponseRecorder, path string, ctr uint64)
 	return res
 }
 
+// refusedCode is the relay's own code on a sealed answer, or "" on the app's.
+func refusedCode(res v2Response) string {
+	for _, h := range res.Headers {
+		if h[0] == refusedHeader {
+			return h[1]
+		}
+	}
+	return ""
+}
+
 func TestServeV2SealsTheRequestAndTheAnswer(t *testing.T) {
 	var got *http.Request
 	var body []byte
@@ -84,6 +94,7 @@ func TestServeV2SealsTheRequestAndTheAnswer(t *testing.T) {
 		body, _ = io.ReadAll(r.Body)
 		w.Header().Set("X-Answer", "yes")
 		w.Header().Set("Set-Cookie", "a=b")
+		w.Header().Set("X-Privasys-Refused", "replay") // only the relay says this
 		w.WriteHeader(http.StatusUnauthorized)
 		io.WriteString(w, "the app's own 401")
 	})
@@ -201,7 +212,7 @@ func TestServeV2SealsItsOwnRefusals(t *testing.T) {
 		panic(http.ErrAbortHandler) // what the proxy does when it is cancelled
 	})
 	r, ctr := c.outer(v2Request{Method: "GET", Target: "/a", Headers: []sealedHeader{{"x-privasys-sub", "someone"}}})
-	if res := c.single(c.serve(r), "/a", ctr); res.Status != 400 {
+	if res := c.single(c.serve(r), "/a", ctr); res.Status != 400 || refusedCode(res) != "invalid" {
 		t.Errorf("an asserted name: %d %s", res.Status, res.Body)
 	}
 	r, ctr = c.outer(v2Request{Method: "GET", Target: "/a"})
@@ -210,7 +221,7 @@ func TestServeV2SealsItsOwnRefusals(t *testing.T) {
 		t.Errorf("an outer query: %d %s", res.Status, res.Body)
 	}
 	r, ctr = c.outer(v2Request{Method: "GET", Target: "/large"})
-	if res := c.single(c.serve(r), "/large", ctr); res.Status != 502 {
+	if res := c.single(c.serve(r), "/large", ctr); res.Status != 502 || refusedCode(res) != "response-too-large" {
 		t.Errorf("large response headers: %d %s", res.Status, res.Body)
 	}
 }
@@ -259,10 +270,10 @@ func TestSessionKeepsItsFirstVersion(t *testing.T) {
 	if c.serve(r); served != 1 {
 		t.Fatal("version 2 was not served")
 	}
-	if w := c.serve(replay); w.Code != 401 || served != 1 {
-		t.Fatalf("replay: %d", w.Code)
+	if res := c.single(c.serve(replay), "/a", 0); res.Status != 409 || refusedCode(res) != "replay" || served != 1 {
+		t.Fatalf("replay: %+v", res)
 	}
-	if w := c.serve(v1(c, 5)); w.Code != 401 || served != 1 {
+	if w := c.serve(v1(c, 5)); w.Code != 400 || served != 1 {
 		t.Fatalf("version 1 on a version 2 session: %d", w.Code)
 	}
 	c = newV2Client(t, NewManager(), next)
@@ -271,8 +282,8 @@ func TestSessionKeepsItsFirstVersion(t *testing.T) {
 	}
 	c.ctr = 5
 	r, _ = c.outer(v2Request{Method: "GET", Target: "/a"})
-	if w := c.serve(r); w.Code != 401 || served != 2 {
-		t.Fatalf("version 2 on a version 1 session: %d", w.Code)
+	if res := c.single(c.serve(r), "/a", 5); res.Status != 400 || refusedCode(res) != "version" || served != 2 {
+		t.Fatalf("version 2 on a version 1 session: %+v", res)
 	}
 }
 

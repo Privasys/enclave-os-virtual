@@ -208,10 +208,12 @@ type Session struct {
 	// demand (wsStreamPrefixes): a session runs many concurrent streams and
 	// each needs an independent keystream, so the prefixes cannot be
 	// derived up front.
-	IKM       []byte
-	Salt      []byte
-	S2CCtr    uint64
-	C2SNext   uint64 // smallest acceptable c2s ctr; rejects replay incl. the last frame
+	IKM    []byte
+	Salt   []byte
+	S2CCtr uint64
+	// window is the request counters accepted so far, allocated with the
+	// first. Guarded by Manager.mu.
+	window    *counterWindow
 	ExpiresAt time.Time
 	// Sub is the wallet-authenticated subject when the session was
 	// bootstrapped from an EncAuth voucher (silent rebind / cold resume).
@@ -714,13 +716,18 @@ func (m *Manager) handleSealed(w http.ResponseWriter, r *http.Request, next http
 		http.Error(w, "aead open", http.StatusUnauthorized)
 		return
 	}
-	// Replay rejection: the SDK uses a strict counter, so accept only
-	// ctr >= the smallest not-yet-seen value and advance past it. This
-	// also rejects a byte-exact replay of the most recent frame (same
-	// nonce/AAD/ct would otherwise pass AEAD). Out-of-order requests
-	// across parallel fetches will fail; that's a deliberate trade-off.
-	if !m.acceptRequest(sess, 1, env.Ctr) {
-		http.Error(w, "replay", http.StatusUnauthorized)
+	switch m.acceptRequest(sess, 1, env.Ctr) {
+	case requestAccepted:
+	case requestNoSession:
+		http.Error(w, "unknown or expired session", http.StatusUnauthorized)
+		return
+	case requestWrongWire:
+		http.Error(w, "the session uses another wire version", http.StatusBadRequest)
+		return
+	default:
+		// Never a 401: the SDK would send the request again, and the relay
+		// cannot tell whether the first copy ran.
+		http.Error(w, "replay", http.StatusConflict)
 		return
 	}
 

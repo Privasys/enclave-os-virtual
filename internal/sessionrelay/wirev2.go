@@ -50,13 +50,37 @@ const (
 // wireError is a refusal of a v2 request, with the status the relay answers.
 type wireError struct {
 	status int
+	code   string
 	msg    string
 }
+
+// refusedHeader is sealed on every answer the relay itself gives on version 2,
+// with a code that says why. An app cannot produce it: its x-privasys-* headers
+// are not sealed.
+const refusedHeader = "x-privasys-refused"
+
+// The codes of refusals that depend on the status alone.
+const (
+	refusedInvalid          = "invalid"            // 400: the request breaks a rule
+	refusedTooLarge         = "too-large"          // 431: its headers are over the limits
+	refusedResponseTooLarge = "response-too-large" // 502: the app ran, and its headers are over them
+)
 
 func (e *wireError) Error() string { return "sealed v2: " + e.msg }
 
 func refuse(status int, format string, args ...any) error {
-	return &wireError{status: status, msg: fmt.Sprintf(format, args...)}
+	code := refusedInvalid
+	switch status {
+	case http.StatusRequestHeaderFieldsTooLarge:
+		code = refusedTooLarge
+	case http.StatusBadGateway:
+		code = refusedResponseTooLarge
+	}
+	return refuseAs(status, code, format, args...)
+}
+
+func refuseAs(status int, code, format string, args ...any) error {
+	return &wireError{status: status, code: code, msg: fmt.Sprintf(format, args...)}
 }
 
 // ── Keys ────────────────────────────────────────────────────────────

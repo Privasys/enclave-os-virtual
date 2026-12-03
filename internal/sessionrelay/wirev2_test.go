@@ -181,7 +181,11 @@ func buildKatV2(t *testing.T) katV2 {
 		Status: 201, Headers: []sealedHeader{{"content-type", "application/json"}, {"link", "</a>"}, {"link", "</b>"}}, Body: []byte(katResponsePT),
 	}))
 	add("response_relay_error_431", "s2c", 1, aadV2Response(path, sid, 1), mustEnc(t, v2Response{
-		Status: 431, Headers: []sealedHeader{{"content-type", "text/plain; charset=utf-8"}}, Body: []byte("sealed headers too large\n"),
+		Status: 431, Headers: []sealedHeader{{"content-type", "text/plain; charset=utf-8"}, {"x-privasys-refused", "too-large"}}, Body: []byte("sealed headers too large\n"),
+	}))
+
+	add("response_relay_error_409_replay", "s2c", 100, aadV2Response(path, sid, 0), mustEnc(t, v2Response{
+		Status: 409, Headers: []sealedHeader{{"content-type", "text/plain; charset=utf-8"}, {"x-privasys-refused", "replay"}}, Body: []byte("replay\n"),
 	}))
 
 	// WebSocket: the open, its acknowledgement and one message.

@@ -31,7 +31,7 @@ func TestSealedRequestNeverCrossesHosts(t *testing.T) {
 	if code := send("other-app.example.com"); code != http.StatusUnauthorized || reached {
 		t.Fatalf("cross-host sealed request: status %d, reached app %v", code, reached)
 	}
-	if sess.C2SNext != 0 {
+	if sess.window != nil {
 		t.Fatal("a cross-host request advanced the session (it was decrypted)")
 	}
 	if code := send("example.com"); code == http.StatusUnauthorized || !reached {

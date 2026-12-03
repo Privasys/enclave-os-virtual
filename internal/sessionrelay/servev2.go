@@ -80,19 +80,39 @@ func (s *Session) useWire(wire uint64) bool {
 	return true
 }
 
-// acceptRequest records an opened request envelope: it refuses a counter that
-// is not above every one seen, and the version the session does not use. An
-// accepted request also extends the session.
-func (m *Manager) acceptRequest(sess *Session, wire, ctr uint64) bool {
+type requestVerdict int
+
+const (
+	requestAccepted  requestVerdict = iota
+	requestNoSession                // the session ended while the body arrived
+	requestWrongWire                // the session uses the other version
+	requestReplay                   // the counter was accepted before, or is too old to tell
+)
+
+// acceptRequest decides on an opened request envelope and records it, before
+// the app is called. An accepted request extends the session; nothing else
+// does.
+func (m *Manager) acceptRequest(sess *Session, wire, ctr uint64) requestVerdict {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if ctr < sess.C2SNext || !sess.useWire(wire) {
-		return false
+	now := m.now()
+	// The session was looked up before the body was read, which can take as
+	// long as the sender likes.
+	if m.sessions[sess.ID] != sess || now.After(sess.ExpiresAt) {
+		return requestNoSession
 	}
-	sess.C2SNext = ctr + 1
-	// Only an authenticated, non-replayed frame keeps the session alive.
-	sess.ExpiresAt = m.now().Add(m.ttl)
-	return true
+	if sess.wire != 0 && sess.wire != wire {
+		return requestWrongWire
+	}
+	if sess.window == nil {
+		sess.window = &counterWindow{}
+	}
+	if sess.window.take(ctr, now) != counterNew {
+		return requestReplay
+	}
+	sess.useWire(wire)
+	sess.ExpiresAt = now.Add(m.ttl)
+	return requestAccepted
 }
 
 // serveV2 serves one version 2 request. body is the outer body.
@@ -117,8 +137,9 @@ func (m *Manager) serveV2(w http.ResponseWriter, r *http.Request, next http.Hand
 		http.Error(w, "aead open", http.StatusUnauthorized)
 		return
 	}
-	if !m.acceptRequest(sess, wireV2, env.Ctr) {
-		http.Error(w, "replay", http.StatusUnauthorized)
+	verdict := m.acceptRequest(sess, wireV2, env.Ctr)
+	if verdict == requestNoSession {
+		http.Error(w, "unknown or expired session", http.StatusUnauthorized)
 		return
 	}
 
@@ -126,6 +147,12 @@ func (m *Manager) serveV2(w http.ResponseWriter, r *http.Request, next http.Hand
 	defer cancel(nil)
 	sw := &v2RespWriter{outer: w, m: m, sess: sess, path: path, reqCtr: env.Ctr, header: make(http.Header), cancel: cancel}
 	req, err := parseV2Request(pt, r.RequestURI)
+	switch verdict {
+	case requestWrongWire:
+		err = refuseAs(http.StatusBadRequest, "version", "the session uses another wire version")
+	case requestReplay:
+		err = refuseAs(http.StatusConflict, "replay", "the request was received before, or is too old to tell")
+	}
 	if err != nil {
 		sw.refuse(err)
 		return
@@ -331,12 +358,12 @@ func (w *v2RespWriter) finish() {
 
 // refuse answers for the relay, sealed, before any of the app's answer left.
 func (w *v2RespWriter) refuse(err error) {
-	status := http.StatusBadRequest
-	if we, ok := err.(*wireError); ok {
-		status = we.status
+	we, ok := err.(*wireError)
+	if !ok {
+		we = &wireError{status: http.StatusBadRequest, code: refusedInvalid, msg: err.Error()}
 	}
 	w.wrote, w.refused = true, true
-	w.single(uint64(status), []sealedHeader{{"content-type", "text/plain; charset=utf-8"}}, []byte(err.Error()+"\n"))
+	w.single(uint64(we.status), []sealedHeader{{"content-type", "text/plain; charset=utf-8"}, {refusedHeader, we.code}}, []byte(we.Error()+"\n"))
 	w.flushOuter()
 }
 

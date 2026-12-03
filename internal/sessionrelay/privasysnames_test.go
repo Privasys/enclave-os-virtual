@@ -23,7 +23,7 @@ var refusedPrivasysNames = []string{
 	"x-privasys-voucher-claims", "x-privasys-voucher-jti", "x-privasys-voucher-provider", "x-privasys-voucher-rp-id",
 	// The relay's own, and answers.
 	"x-privasys-sealed", "x-privasys-inner-status", "x-privasys-reason", "x-privasys-encauth-reject",
-	"x-privasys-payer-refused",
+	"x-privasys-payer-refused", "x-privasys-refused",
 	// Between attested parties, never from a browser.
 	"x-privasys-on-behalf-of", "x-privasys-app-", "x-privasys-egress-", "x-privasys-attestation",
 	// From an app to the runtime, stripped from every response.
