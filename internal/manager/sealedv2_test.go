@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -76,8 +77,9 @@ func bootstrapClient(t *testing.T, base, host string, withVoucher bool) *sealedC
 		SessionID string `json:"session_id"`
 		EncPub    string `json:"enc_pub"`
 		Sub       string `json:"sub"`
+		Wire      []int  `json:"wire"`
 	}
-	if err := json.NewDecoder(res.Body).Decode(&r); err != nil || (r.Sub != "") != withVoucher {
+	if err := json.NewDecoder(res.Body).Decode(&r); err != nil || (r.Sub != "") != withVoucher || slices.Equal(r.Wire, []int{1, 2}) != withVoucher {
 		t.Fatalf("bootstrap: %d %+v %v", res.StatusCode, r, err)
 	}
 	raw, _ := b64.DecodeString(r.EncPub)

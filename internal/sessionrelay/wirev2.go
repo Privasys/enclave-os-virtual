@@ -4,7 +4,7 @@
 package sessionrelay
 
 // Wire version 2 of the sealed session: the encodings, keys and rules
-// (servev2.go serves it). The bootstrap does not offer it yet.
+// (servev2.go serves it, and the bootstrap offers it with an accepted voucher).
 //
 //   - A request seals its method, its full target (path and query) and every
 //     header the caller set, beside its body.

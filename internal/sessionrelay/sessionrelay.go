@@ -506,6 +506,9 @@ type initResponse struct {
 	// X-Privasys-Reason header) because the gateway-terminate leg's CORS
 	// does not expose custom headers to the browser SDK.
 	EncAuthReject string `json:"encauth_reject,omitempty"`
+	// Wire lists the wire versions the session can speak, sent only when it
+	// can speak more than version 1, so only with an accepted voucher.
+	Wire []int `json:"wire,omitempty"`
 }
 
 func (m *Manager) handleInit(w http.ResponseWriter, r *http.Request) {
@@ -634,6 +637,9 @@ func (m *Manager) handleInit(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:     sess.ExpiresAt.Unix(),
 		Sub:           sub,
 		EncAuthReject: rejectReason,
+	}
+	if sess.v2 != nil {
+		resp.Wire = []int{1, wireV2}
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
