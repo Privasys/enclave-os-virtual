@@ -59,6 +59,11 @@ type wireError struct {
 // are not sealed.
 const refusedHeader = "x-privasys-refused"
 
+// refusedResendInvalid is a 400 for a resend whose marker names no session of
+// the caller's for this app. The first copy is not claimed, so it may still
+// run; after a 400 "invalid" it cannot.
+const refusedResendInvalid = "resend-invalid"
+
 // The codes of refusals that depend on the status alone.
 const (
 	refusedInvalid          = "invalid"            // 400: the request breaks a rule
@@ -252,7 +257,7 @@ func parseV2Request(pt []byte, outerPath string) (*v2Request, error) {
 		return nil, err
 	}
 	if r.Resend != nil && len(r.Resend.Session) != sessionIDLen {
-		return nil, refuse(http.StatusBadRequest, "the resend names no session id")
+		return nil, refuseAs(http.StatusBadRequest, refusedResendInvalid, "the resend names no session id")
 	}
 	if !isToken(r.Method) || strings.EqualFold(r.Method, http.MethodConnect) {
 		return &r, refuse(http.StatusBadRequest, "method %q", r.Method)

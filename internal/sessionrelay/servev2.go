@@ -178,7 +178,7 @@ func (m *Manager) serveV2(w http.ResponseWriter, r *http.Request, next http.Hand
 	case requestResendUnknown:
 		err = refuseAs(http.StatusConflict, "resend-unknown", "the first copy of the request is too old to tell whether it was accepted")
 	case requestResendInvalid:
-		err = refuse(http.StatusBadRequest, "the resend names a session that is not the caller's for this app")
+		err = refuseAs(http.StatusBadRequest, refusedResendInvalid, "the resend names a session that is not the caller's for this app")
 	}
 	if err != nil {
 		sw.refuse(err)

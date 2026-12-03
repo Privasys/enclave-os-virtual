@@ -114,6 +114,7 @@ func TestResendNamesOnlyTheCallersOwnSession(t *testing.T) {
 		"another person's":                     func(g *resendRig) []byte { g.old.sess.Sub = "user-2"; return g.old.sess.Salt },
 		"none, on a session without a subject": func(g *resendRig) []byte { g.now.sess.Sub = ""; return g.old.sess.Salt },
 		"another app's":                        func(g *resendRig) []byte { g.old.sess.Host = "other.example"; return g.old.sess.Salt },
+		"no session id":                        func(*resendRig) []byte { return make([]byte, sessionIDLen-1) },
 		"the new session":                      func(g *resendRig) []byte { return g.now.sess.Salt },
 		"an expired one of another person": func(g *resendRig) []byte {
 			g.old.serve(g.first())
@@ -127,7 +128,7 @@ func TestResendNamesOnlyTheCallersOwnSession(t *testing.T) {
 		sid := change(g)
 		before := g.old.sess.window
 		s, c := g.resend(sid, 5)
-		g.want(name, 0, 400, "invalid", s, c)
+		g.want(name, 0, 400, "resend-invalid", s, c)
 		if g.old.sess.window != before || before != nil && before.next > 5 {
 			t.Errorf("%s: the marker touched the session it named", name)
 		}
