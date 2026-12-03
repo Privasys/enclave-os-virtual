@@ -1351,7 +1351,7 @@ type AppHostRouter interface {
 	// digest doesn't match this app's measurement is rejected, so an app
 	// code/config change wakes the user. The launcher computes the digest
 	// from the container's stamped OID values on Load.
-	SetExpectedWorkloadDigest(host string, digest [32]byte)
+	SetExpectedWorkloadDigest(host string, digests ...[32]byte)
 
 	// SetSurfaces declares what a Host serves in the CLEAR on the
 	// gateway-terminated leg, overriding the require-sealed default for
@@ -1468,15 +1468,15 @@ func (l *Launcher) armSessionRelayWorkloadDigest(containerName, host string) {
 	if i := strings.Index(imageRef, "@"); i >= 0 {
 		imageRef = imageRef[:i]
 	}
-	digest := sessionrelay.WorkloadDigest(map[string]string{
+	digests := sessionrelay.WorkloadDigests(map[string]string{
 		sessionrelay.WorkloadConfigMerkleRoot: hex.EncodeToString(root[:]),
 		sessionrelay.WorkloadCodeHash:         hex.EncodeToString(imageDigest),
 		sessionrelay.WorkloadImageRef:         imageRef,
 		sessionrelay.WorkloadKeySource:        volEnc,
 	})
-	l.appHostRouter.SetExpectedWorkloadDigest(host, digest)
+	l.appHostRouter.SetExpectedWorkloadDigest(host, digests...)
 	l.log.Info("session-relay workload-digest wake armed",
-		zap.String("host", host), zap.String("workload_digest", hex.EncodeToString(digest[:])))
+		zap.String("host", host), zap.String("workload_digest", hex.EncodeToString(digests[0][:])))
 }
 
 // rearmWorkloadDigest re-arms a running container's workload digest after a

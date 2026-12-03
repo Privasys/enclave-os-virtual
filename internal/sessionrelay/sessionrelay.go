@@ -164,7 +164,7 @@ type Manager struct {
 	// app code/config change (OID 3.2 moves) wakes the user. Hosts with no
 	// entry are not workload-checked (back-compat: instance pinning still
 	// rests on enc_pub equality).
-	expectedWorkloadDigest map[string][32]byte
+	expectedWorkloadDigest map[string][][32]byte
 
 	// Fixed-window EncAuth rebind counters keyed by voucher sid. rebindSwept
 	// is the last sweep of expired windows.
@@ -263,7 +263,7 @@ func NewManager() *Manager {
 	return &Manager{
 		sessions:               make(map[string]*Session),
 		rebinds:                make(map[string]*rebindWindow),
-		expectedWorkloadDigest: make(map[string][32]byte),
+		expectedWorkloadDigest: make(map[string][][32]byte),
 		encKeys:                make(map[string]*ecdh.PrivateKey),
 		ttl:                    defaultTTL,
 		now:                    time.Now,
@@ -347,11 +347,12 @@ func (m *Manager) SetExpectedQuoteDigest(h [32]byte) {
 // values it stamps into the container leaf. This is NOT the static OID
 // 3.6 app-id. When set, an EncAuth voucher for this Host whose workload
 // digest differs is rejected, so an app code/config change wakes the
-// user. host is matched case-insensitively without a port (see hostKey).
-func (m *Manager) SetExpectedWorkloadDigest(host string, digest [32]byte) {
+// user. A voucher may hold any of digests (WorkloadDigests). host is matched
+// case-insensitively without a port (see hostKey).
+func (m *Manager) SetExpectedWorkloadDigest(host string, digests ...[32]byte) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.expectedWorkloadDigest[hostKey(host)] = digest
+	m.expectedWorkloadDigest[hostKey(host)] = digests
 }
 
 // ClearExpectedWorkloadDigest disarms the per-app binding for a Host
@@ -548,7 +549,7 @@ func (m *Manager) handleInit(w http.ResponseWriter, r *http.Request) {
 	verifier := m.encAuthVerifier
 	hasQuoteDigest := m.hasExpectedQuoteDigest
 	quoteDigest := m.expectedQuoteDigest
-	expectedWorkloadDigest, hasExpectedWorkloadDigest := m.expectedWorkloadDigest[hostKey(r.Host)]
+	expectedWorkloadDigests := m.expectedWorkloadDigest[hostKey(r.Host)]
 	m.mu.RUnlock()
 
 	shared, err := encPriv.ECDH(sdkPub)
@@ -578,12 +579,11 @@ func (m *Manager) handleInit(w http.ResponseWriter, r *http.Request) {
 		verifyAt, vErr := trustedtime.Now()
 		if vErr == nil {
 			payload, vErr = verifier.Verify(req.EncAuth, VerifyContext{
-				EncStaticPub:              encPubBytes,
-				QuoteDigest:               quoteDigest,
-				HasQuoteDigest:            hasQuoteDigest,
-				ExpectedWorkloadDigest:    expectedWorkloadDigest,
-				HasExpectedWorkloadDigest: hasExpectedWorkloadDigest,
-				Now:                       verifyAt,
+				EncStaticPub:            encPubBytes,
+				QuoteDigest:             quoteDigest,
+				HasQuoteDigest:          hasQuoteDigest,
+				ExpectedWorkloadDigests: expectedWorkloadDigests,
+				Now:                     verifyAt,
 			})
 		}
 		if vErr != nil {

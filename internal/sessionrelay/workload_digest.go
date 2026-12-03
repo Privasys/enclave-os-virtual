@@ -20,6 +20,27 @@ const (
 	WorkloadKeySource        = "workload_key_source"         // OID 3.4
 )
 
+// WorkloadDigests are the digests a genuine voucher for this workload may
+// hold: WorkloadDigest, and, when a value is empty, the one with the text
+// "null" in its place. The certificate omits an empty value (an app without a
+// volume has no key source), and a wallet reads the omission as null, which
+// the released ones write into the digest. No genuine value is "null".
+func WorkloadDigests(fields map[string]string) [][32]byte {
+	out := [][32]byte{WorkloadDigest(fields)}
+	withNull := make(map[string]string, len(fields))
+	empty := false
+	for k, v := range fields {
+		if v == "" {
+			v, empty = "null", true
+		}
+		withNull[k] = v
+	}
+	if empty {
+		out = append(out, WorkloadDigest(withNull))
+	}
+	return out
+}
+
 // WorkloadDigest computes the per-app workload-measurement digest (the
 // voucher's field 4, named `app_id` on the wire) over the workload OID
 // values, byte-identical to the wallet's `workloadDigestHash`

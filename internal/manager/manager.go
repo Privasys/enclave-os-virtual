@@ -483,8 +483,8 @@ func (s *Server) UnregisterAppHost(hostname string) {
 // field-4 workload digest does not match is rejected, so an app code/config
 // change (OID 3.2 moving) wakes the user. Implements launcher.AppHostRouter so
 // the Load path can arm it from the container's stamped OID values.
-func (s *Server) SetExpectedWorkloadDigest(host string, digest [32]byte) {
-	s.sessionRelay.SetExpectedWorkloadDigest(host, digest)
+func (s *Server) SetExpectedWorkloadDigest(host string, digests ...[32]byte) {
+	s.sessionRelay.SetExpectedWorkloadDigest(host, digests...)
 }
 
 func (s *Server) lookupAppHost(hostname string) (string, bool) {

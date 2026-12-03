@@ -16,6 +16,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -69,10 +70,9 @@ type VerifyContext struct {
 	QuoteDigest    [32]byte
 	HasQuoteDigest bool
 
-	// ExpectedWorkloadDigest + HasExpectedWorkloadDigest arm the per-app
-	// workload-measurement binding (Sc 1). When armed, the voucher's
-	// field 4 must byte-equal the expected workload digest for the app
-	// this bootstrap is routed to.
+	// ExpectedWorkloadDigests arms the per-app workload-measurement binding
+	// (Sc 1) when it is not empty: the voucher's field 4 must byte-equal one
+	// of them (WorkloadDigests) for the app this bootstrap is routed to.
 	//
 	// NOTE ON NAMING: the wire field is unfortunately named `app_id`
 	// (crypto-contract §8.1; wallet `workloadDigestHash`), but it is NOT the
@@ -86,8 +86,7 @@ type VerifyContext struct {
 	// re-approves. The check is performed by the trusted, attested
 	// manager — never by the app container — so the gated app cannot
 	// subvert it.
-	ExpectedWorkloadDigest    [32]byte
-	HasExpectedWorkloadDigest bool
+	ExpectedWorkloadDigests [][32]byte
 
 	// Now is the reference time for the not_before/not_after window.
 	Now time.Time
@@ -234,7 +233,8 @@ func (v *DefaultEncAuthVerifier) Verify(env *EncAuthEnvelope, vc VerifyContext) 
 	// digest — see VerifyContext, NOT the static OID 3.6 app-id) must
 	// match the app this bootstrap is routed to; a mismatch means the app
 	// code/config changed (OID 3.2 moved) and the user must re-approve.
-	if vc.HasExpectedWorkloadDigest && !bytes.Equal(payload.WorkloadDigest, vc.ExpectedWorkloadDigest[:]) {
+	if len(vc.ExpectedWorkloadDigests) > 0 && !slices.ContainsFunc(vc.ExpectedWorkloadDigests,
+		func(d [32]byte) bool { return bytes.Equal(payload.WorkloadDigest, d[:]) }) {
 		return nil, ErrWorkloadDigestMismatch
 	}
 

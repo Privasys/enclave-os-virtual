@@ -51,7 +51,7 @@ type digestRouter struct {
 	digests map[string][32]byte
 }
 
-func (r *digestRouter) SetExpectedWorkloadDigest(host string, d [32]byte) { r.digests[host] = d }
+func (r *digestRouter) SetExpectedWorkloadDigest(host string, d ...[32]byte) { r.digests[host] = d[0] }
 
 // A volume key moving to a new generation in place re-arms the voucher
 // digest with the new key source, so the wallet's next sign-in matches.

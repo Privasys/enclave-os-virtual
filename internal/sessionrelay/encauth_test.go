@@ -78,13 +78,13 @@ func TestEncAuthVerify_HappyPath(t *testing.T) {
 	// digest is rejected (the app code/config changed).
 	if _, err := v.Verify(env, VerifyContext{
 		EncStaticPub: encPub, Now: now,
-		ExpectedWorkloadDigest: to32(bytes32(0xa1)), HasExpectedWorkloadDigest: true,
+		ExpectedWorkloadDigests: [][32]byte{to32(bytes32(0xa1))},
 	}); err != nil {
 		t.Fatalf("verify with matching workload digest: %v", err)
 	}
 	if _, err := v.Verify(env, VerifyContext{
 		EncStaticPub: encPub, Now: now,
-		ExpectedWorkloadDigest: to32(bytes32(0xc3)), HasExpectedWorkloadDigest: true,
+		ExpectedWorkloadDigests: [][32]byte{to32(bytes32(0xc3))},
 	}); err == nil {
 		t.Fatal("expected verify failure on workload-digest mismatch")
 	}
@@ -252,7 +252,7 @@ func TestEncAuthRejectReason(t *testing.T) {
 			env:  seal(payload),
 			vc: VerifyContext{
 				EncStaticPub: encPub, Now: now,
-				ExpectedWorkloadDigest: to32(bytes32(0xc3)), HasExpectedWorkloadDigest: true,
+				ExpectedWorkloadDigests: [][32]byte{to32(bytes32(0xc3))},
 			},
 			reason: RejectWorkloadChanged,
 		},

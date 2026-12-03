@@ -4,8 +4,15 @@
 package sessionrelay
 
 import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 // Workload-digest KAT. The same vector is pinned in the wallet jest test
@@ -73,4 +80,57 @@ func TestWorkloadDigestKAT(t *testing.T) {
 	if v3 == v1 {
 		t.Fatal("a code-hash change must change the workload digest")
 	}
+}
+
+// An app without a volume has no key source in its certificate. A voucher for
+// it is accepted with the line left out and with "null" in it, as the released
+// wallets write it, and no voucher of another workload is.
+func TestWorkloadDigestsOfAnAppWithoutAVolume(t *testing.T) {
+	fields := func(keySource string) map[string]string {
+		return map[string]string{
+			WorkloadConfigMerkleRoot: katWDConfigMerkleRoot, WorkloadCodeHash: katWDCodeHash,
+			WorkloadImageRef: katWDImageRef, WorkloadKeySource: keySource,
+		}
+	}
+	if got := WorkloadDigests(fields(katWDKeySource)); len(got) != 1 || got[0] != WorkloadDigest(fields(katWDKeySource)) {
+		t.Fatalf("with a key source: %x", got)
+	}
+	// SHA-256 of the four lines, sorted, the last one "workload_key_source=null".
+	lines := strings.Join([]string{
+		"workload_code_hash=" + katWDCodeHash, "workload_config_merkle_root=" + katWDConfigMerkleRoot,
+		"workload_image_ref=" + katWDImageRef, "workload_key_source=null",
+	}, string(rune(10)))
+	want := [][32]byte{WorkloadDigest(fields("")), sha256.Sum256([]byte(lines))}
+	digests := WorkloadDigests(fields(""))
+	if !slices.Equal(digests, want) {
+		t.Fatalf("without a key source: %x, want %x", digests, want)
+	}
+
+	// The pinned voucher holds the digest a1…a1: any place in the list will do,
+	// and a list without it refuses it.
+	idpPub, err := sec1ToP256(mustHex(t, katEncAuthIdpPubHex))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := &DefaultEncAuthVerifier{Resolver: JWKSResolverFunc(
+		func(context.Context, string) (*ecdsa.PublicKey, error) { return idpPub, nil },
+	)}
+	env := &EncAuthEnvelope{V: 1, Payload: katEncAuthPayloadB64, HwSig: katEncAuthHwSigB64, IdpSig: katEncAuthIdpSigB64}
+	a1, c3 := to32(bytes32(0xa1)), to32(bytes32(0xc3))
+	for _, tc := range []struct {
+		digests [][32]byte
+		ok      bool
+	}{{[][32]byte{a1, c3}, true}, {[][32]byte{c3, a1}, true}, {[][32]byte{c3, want[0]}, false}} {
+		_, err := v.Verify(env, VerifyContext{
+			EncStaticPub: mustHex(t, katEncPubSec1Hex), Now: time.Unix(katEncAuthNow, 0), ExpectedWorkloadDigests: tc.digests,
+		})
+		if (err == nil) != tc.ok || (!tc.ok && !errors.Is(err, ErrWorkloadDigestMismatch)) {
+			t.Errorf("%x: %v", tc.digests, err)
+		}
+	}
+}
+
+func mustHex(t *testing.T, s string) []byte {
+	b, _ := hexDecode(t, s)
+	return b
 }
