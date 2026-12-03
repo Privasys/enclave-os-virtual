@@ -92,6 +92,14 @@
       "envelope": "a36176026363747219012c626374586b79c86716bffdfc2091a776e550439a6f092d7b54d811cede7214f91b3e3fa496ece813277da8dace6ae92aaf9f8c0363a5209f689d29c10c06533da5705c77243d3aa0f9d776bf0fbecb322c088cdb4080d01b02b14f2be51cc0f5b65b5b30f01c701f20bd4ba3b5bd2b8e"
     },
     {
+      "name": "request_resend",
+      "key": "c2s",
+      "ctr": 301,
+      "aad": "privasys-sealed/v2:req:/v1/chat/completions:oKGio6SlpqeoqaqrrK2urw",
+      "plaintext": "a50164504f535402742f76312f636861742f636f6d706c6574696f6e73038004427b7d058250b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b71903e8",
+      "envelope": "a36176026363747219012d626374584962f1fc5d6e79e7e4d00d78722a51c74946e1d9dc7b5fb664e096db1052ad41dbf817d3998b9723c3e99c6b933e34c821f2267d08a75d2f59ab9e469d2ca8987395f02b68953a47b51d"
+    },
+    {
       "name": "response_single",
       "key": "s2c",
       "ctr": 0,
@@ -362,7 +370,7 @@
     {
       "name": "unknown_key",
       "outer_path": "/a",
-      "plaintext": "a5016347455402622f61038004400500",
+      "plaintext": "a5016347455402622f61038004400600",
       "status": 400
     },
     {
@@ -375,6 +383,36 @@
       "name": "indefinite_map",
       "outer_path": "/a",
       "plaintext": "bf016347455402622f6103800440ff",
+      "status": 400
+    },
+    {
+      "name": "resend_null",
+      "outer_path": "/a",
+      "plaintext": "a5016347455402622f610380044005f6",
+      "status": 400
+    },
+    {
+      "name": "resend_without_a_counter",
+      "outer_path": "/a",
+      "plaintext": "a5016347455402622f6103800440058150b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7",
+      "status": 400
+    },
+    {
+      "name": "resend_of_three",
+      "outer_path": "/a",
+      "plaintext": "a5016347455402622f6103800440058350b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b70000",
+      "status": 400
+    },
+    {
+      "name": "resend_session_id_of_15_bytes",
+      "outer_path": "/a",
+      "plaintext": "a5016347455402622f610380044005824fb7b7b7b7b7b7b7b7b7b7b7b7b7b7b700",
+      "status": 400
+    },
+    {
+      "name": "resend_counter_long_integer",
+      "outer_path": "/a",
+      "plaintext": "a5016347455402622f6103800440058250b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b71800",
       "status": 400
     },
     {

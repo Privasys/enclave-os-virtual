@@ -189,6 +189,15 @@ type v2Request struct {
 	Target  string         `cbor:"2,keyasint"`
 	Headers []sealedHeader `cbor:"3,keyasint"`
 	Body    []byte         `cbor:"4,keyasint"`
+	// Resend names the first copy of a request sent again after a rebind.
+	Resend *v2Resend `cbor:"5,keyasint,omitempty"`
+}
+
+// v2Resend is [old session id, old counter].
+type v2Resend struct {
+	_       struct{} `cbor:",toarray"`
+	Session []byte
+	Ctr     uint64
 }
 
 type v2Response struct {
@@ -218,7 +227,7 @@ var v2Enc = func() cbor.EncMode {
 }()
 
 // decodeV2 decodes a plaintext into v, a pointer to one of the structs above.
-// The structs always encode every key, so encoding the result again and
+// The structs encode every key but an absent resend, so encoding the result again and
 // comparing refuses whatever is not canonical: a missing, unknown, repeated
 // or misplaced key, a long integer, an indefinite length, a null, a trailing
 // byte.
@@ -248,6 +257,9 @@ func parseV2Request(pt []byte, outerPath string) (*v2Request, error) {
 	}
 	if err := checkRequestHeaders(r.Headers); err != nil {
 		return nil, err
+	}
+	if r.Resend != nil && len(r.Resend.Session) != sessionIDLen {
+		return nil, refuse(http.StatusBadRequest, "the resend names no session id")
 	}
 	return &r, nil
 }

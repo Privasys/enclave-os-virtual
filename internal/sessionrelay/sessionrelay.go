@@ -187,6 +187,10 @@ type Manager struct {
 	muxConns    int
 	maxMuxConns int
 
+	// ended holds what expired sessions accepted, for a resend that names one
+	// (resend.go). Guarded by mu.
+	ended endedSessions
+
 	// inner reaches the middleware's inner handler for sealed WebSockets.
 	// Set by Middleware.
 	inner *innerServer
@@ -716,7 +720,7 @@ func (m *Manager) handleSealed(w http.ResponseWriter, r *http.Request, next http
 		http.Error(w, "aead open", http.StatusUnauthorized)
 		return
 	}
-	switch m.acceptRequest(sess, 1, env.Ctr) {
+	switch m.acceptRequest(sess, 1, env.Ctr, nil) {
 	case requestAccepted:
 	case requestNoSession:
 		http.Error(w, "unknown or expired session", http.StatusUnauthorized)
@@ -795,8 +799,12 @@ func (m *Manager) lookupByID(id string) (*Session, bool) {
 
 // evictLocked removes a session. What bounds and orders its use lives on the
 // Session, so a stream opened while the session is evicted still meets it.
-// Caller holds m.mu.
+// It leaves a record of what the session accepted, under the same lock, so no
+// request finds neither. Caller holds m.mu.
 func (m *Manager) evictLocked(id string) {
+	if s := m.sessions[id]; s != nil && s.window != nil && s.Sub != "" {
+		m.ended.add(id, s, m.now(), m.maxSessions)
+	}
 	delete(m.sessions, id)
 }
 

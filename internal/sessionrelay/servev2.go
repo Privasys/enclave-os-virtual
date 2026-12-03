@@ -87,12 +87,19 @@ const (
 	requestNoSession                // the session ended while the body arrived
 	requestWrongWire                // the session uses the other version
 	requestReplay                   // the counter was accepted before, or is too old to tell
+	// A resend whose first copy the relay accepted, whose first copy is too old
+	// to tell, and one that names a session it may not.
+	requestAlreadyAccepted
+	requestResendUnknown
+	requestResendInvalid
 )
 
 // acceptRequest decides on an opened request envelope and records it, before
 // the app is called. An accepted request extends the session; nothing else
-// does.
-func (m *Manager) acceptRequest(sess *Session, wire, ctr uint64) requestVerdict {
+// does. resend is nil unless the request replaces an earlier copy of itself: then
+// that copy is marked as received in the same decision, so only one of the two
+// runs.
+func (m *Manager) acceptRequest(sess *Session, wire, ctr uint64, resend *v2Resend) requestVerdict {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
@@ -112,6 +119,9 @@ func (m *Manager) acceptRequest(sess *Session, wire, ctr uint64) requestVerdict 
 	}
 	sess.useWire(wire)
 	sess.ExpiresAt = now.Add(m.ttl)
+	if resend != nil {
+		return m.claimResendLocked(sess, resend, now)
+	}
 	return requestAccepted
 }
 
@@ -137,7 +147,12 @@ func (m *Manager) serveV2(w http.ResponseWriter, r *http.Request, next http.Hand
 		http.Error(w, "aead open", http.StatusUnauthorized)
 		return
 	}
-	verdict := m.acceptRequest(sess, wireV2, env.Ctr)
+	req, err := parseV2Request(pt, r.RequestURI)
+	var resend *v2Resend
+	if err == nil {
+		resend = req.Resend
+	}
+	verdict := m.acceptRequest(sess, wireV2, env.Ctr, resend)
 	if verdict == requestNoSession {
 		http.Error(w, "unknown or expired session", http.StatusUnauthorized)
 		return
@@ -146,12 +161,17 @@ func (m *Manager) serveV2(w http.ResponseWriter, r *http.Request, next http.Hand
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
 	sw := &v2RespWriter{outer: w, m: m, sess: sess, path: path, reqCtr: env.Ctr, header: make(http.Header), cancel: cancel}
-	req, err := parseV2Request(pt, r.RequestURI)
 	switch verdict {
 	case requestWrongWire:
 		err = refuseAs(http.StatusBadRequest, "version", "the session uses another wire version")
 	case requestReplay:
 		err = refuseAs(http.StatusConflict, "replay", "the request was received before, or is too old to tell")
+	case requestAlreadyAccepted:
+		err = refuseAs(http.StatusConflict, "already-accepted", "the first copy of the request was accepted")
+	case requestResendUnknown:
+		err = refuseAs(http.StatusConflict, "resend-unknown", "the first copy of the request is too old to tell whether it was accepted")
+	case requestResendInvalid:
+		err = refuse(http.StatusBadRequest, "the resend names a session that is not the caller's for this app")
 	}
 	if err != nil {
 		sw.refuse(err)

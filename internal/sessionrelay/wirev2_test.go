@@ -176,6 +176,11 @@ func buildKatV2(t *testing.T) katV2 {
 		Body:    []byte("{}"),
 	}))
 
+	add("request_resend", "c2s", 301, aadV2Request(path, sid), mustEnc(t, v2Request{
+		Method: "POST", Target: path, Body: []byte("{}"),
+		Resend: &v2Resend{Session: bytes.Repeat([]byte{0xb7}, sessionIDLen), Ctr: 1000},
+	}))
+
 	// Responses.
 	add("response_single", "s2c", 0, aadV2Response(path, sid, 0), mustEnc(t, v2Response{
 		Status: 201, Headers: []sealedHeader{{"content-type", "application/json"}, {"link", "</a>"}, {"link", "</b>"}}, Body: []byte(katResponsePT),
@@ -263,9 +268,14 @@ func buildKatV2(t *testing.T) katV2 {
 		{"trailing_byte", good + "00"},
 		{"missing_body", "a3" + "0163474554" + "02622f61" + "0380"},
 		{"null_body", "a4" + "0163474554" + "02622f61" + "0380" + "04f6"},
-		{"unknown_key", "a5" + "0163474554" + "02622f61" + "0380" + "0440" + "0500"},
+		{"unknown_key", "a5" + "0163474554" + "02622f61" + "0380" + "0440" + "0600"},
 		{"repeated_key", "a5" + "0163474554" + "02622f61" + "0380" + "0440" + "0440"},
 		{"indefinite_map", "bf" + good[2:] + "ff"},
+		{"resend_null", "a5" + good[2:] + "05f6"},
+		{"resend_without_a_counter", "a5" + good[2:] + "058150" + strings.Repeat("b7", 16)},
+		{"resend_of_three", "a5" + good[2:] + "058350" + strings.Repeat("b7", 16) + "0000"},
+		{"resend_session_id_of_15_bytes", "a5" + good[2:] + "05824f" + strings.Repeat("b7", 15) + "00"},
+		{"resend_counter_long_integer", "a5" + good[2:] + "058250" + strings.Repeat("b7", 16) + "1800"},
 		{"header_of_three", "a4" + "0163474554" + "02622f61" + "0381" + "83616161626163" + "0440"},
 		{"header_of_one", "a4" + "0163474554" + "02622f61" + "0381" + "816161" + "0440"},
 	} {
