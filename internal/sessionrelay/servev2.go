@@ -401,9 +401,7 @@ func (s *innerServer) client() *http.Client {
 		}
 		go srv.Serve(s) //nolint:errcheck // Accept never fails
 		s.c = &http.Client{
-			// A redirect is the app's answer. Following it would let the app
-			// send the caller's credentials to another app's host.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			CheckRedirect: noRedirect,
 			Transport: &http.Transport{
 				DisableKeepAlives: true,
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {

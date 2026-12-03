@@ -193,7 +193,7 @@ func TestMuxStreamEcho(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		m.mu.RLock()
-		n := m.muxSessionStreams[sess.ID]
+		n := sess.liveStreams
 		m.mu.RUnlock()
 		if n == 0 {
 			break
@@ -299,7 +299,7 @@ func TestMuxRejects(t *testing.T) {
 		deadline := time.Now().Add(2 * time.Second)
 		for {
 			m.mu.RLock()
-			n := m.muxSessionStreams[sess.ID]
+			n := sess.liveStreams
 			m.mu.RUnlock()
 			if n == 0 {
 				break

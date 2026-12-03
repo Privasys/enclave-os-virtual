@@ -182,18 +182,6 @@ type Manager struct {
 	// endpoint ("host:port") sealed WebSocket streams are relayed to. Set
 	// via SetWSUpstream; nil disables the mux (501).
 	wsUpstream func(host string) (string, bool)
-	// muxSessionStreams counts live mux streams per session id, bounding
-	// how many concurrent WebSocket streams one session may hold open
-	// (muxMaxStreamsPerSession). Guarded by mu.
-	muxSessionStreams map[string]int
-	// muxUsedStreams records every stream id a session has EVER opened:
-	// stream ids are single-use, so a recorded OPEN+frames sequence cannot
-	// be replayed as a fresh stream by a malicious gateway (the per-stream
-	// counters only order frames WITHIN one stream instance; this is the
-	// cross-instance equivalent of the HTTP path's C2SNext). Bounded by
-	// muxMaxStreamsPerSessionLifetime and cleared on session eviction.
-	// Guarded by mu.
-	muxUsedStreams map[string]map[uint64]struct{}
 	// muxConns counts live mux connections; maxMuxConns caps them (0 means
 	// defaultMaxMuxConns). Guarded by mu.
 	muxConns    int
@@ -244,6 +232,14 @@ type Session struct {
 	// wire is the version of the first envelope the session opened; the other
 	// one is refused from then on. Guarded by Manager.mu.
 	wire uint64
+	// liveStreams counts the session's open mux streams
+	// (muxMaxStreamsPerSession). Guarded by Manager.mu.
+	liveStreams int
+	// usedStreams holds every stream id the session has ever opened: an id is
+	// used once, because a stream's keys and nonces depend on it and its
+	// counters start at 0. Bounded by muxMaxStreamsPerSessionLifetime. Guarded
+	// by Manager.mu.
+	usedStreams map[uint64]struct{}
 }
 
 // sameHost reports whether host is the session's bootstrap host.
@@ -261,8 +257,6 @@ func NewManager() *Manager {
 		rebinds:                make(map[string]*rebindWindow),
 		expectedWorkloadDigest: make(map[string][32]byte),
 		encKeys:                make(map[string]*ecdh.PrivateKey),
-		muxSessionStreams:      make(map[string]int),
-		muxUsedStreams:         make(map[string]map[uint64]struct{}),
 		ttl:                    defaultTTL,
 		now:                    time.Now,
 		maxSessions:            defaultMaxSessions,
@@ -772,27 +766,31 @@ func (m *Manager) lookupByID(id string) (*Session, bool) {
 	if id == "" {
 		return nil, false
 	}
+	now := m.now()
 	m.mu.RLock()
 	sess, ok := m.sessions[id]
+	expired := ok && now.After(sess.ExpiresAt)
 	m.mu.RUnlock()
 	if !ok {
 		return nil, false
 	}
-	if m.now().After(sess.ExpiresAt) {
+	if expired {
 		m.mu.Lock()
-		m.evictLocked(id)
+		// A request served meanwhile may have extended it.
+		if now.After(sess.ExpiresAt) {
+			m.evictLocked(id)
+		}
 		m.mu.Unlock()
 		return nil, false
 	}
 	return sess, true
 }
 
-// evictLocked removes a session and every per-session bookkeeping entry
-// keyed by it. Caller holds m.mu.
+// evictLocked removes a session. What bounds and orders its use lives on the
+// Session, so a stream opened while the session is evicted still meets it.
+// Caller holds m.mu.
 func (m *Manager) evictLocked(id string) {
 	delete(m.sessions, id)
-	delete(m.muxSessionStreams, id)
-	delete(m.muxUsedStreams, id)
 }
 
 // admit stores a new session unless the table is full.

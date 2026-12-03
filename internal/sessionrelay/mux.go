@@ -358,7 +358,7 @@ func (mc *muxConn) handleOpen(sid string, stream uint64, payload []byte) {
 		return
 	}
 	mc.m.mu.Lock()
-	if mc.m.muxSessionStreams[sid] >= muxMaxStreamsPerSession {
+	if sess.liveStreams >= muxMaxStreamsPerSession {
 		mc.m.mu.Unlock()
 		mc.smu.Unlock()
 		_ = mc.writeClose(sid, stream, websocket.StatusTryAgainLater, "session stream limit reached")
@@ -367,25 +367,23 @@ func (mc *muxConn) handleOpen(sid string, stream uint64, payload []byte) {
 	// Stream ids are single-use per session: a recorded OPEN cannot be
 	// replayed as a fresh stream (its per-stream counters would otherwise
 	// restart and the enclave would re-execute the recorded frames).
-	used := mc.m.muxUsedStreams[sid]
-	if used == nil {
-		used = make(map[uint64]struct{})
-		mc.m.muxUsedStreams[sid] = used
-	}
-	if _, replayed := used[stream]; replayed {
+	if _, replayed := sess.usedStreams[stream]; replayed {
 		mc.m.mu.Unlock()
 		mc.smu.Unlock()
 		_ = mc.writeClose(sid, stream, websocket.StatusPolicyViolation, "stream id already used")
 		return
 	}
-	if len(used) >= muxMaxStreamsPerSessionLifetime {
+	if len(sess.usedStreams) >= muxMaxStreamsPerSessionLifetime {
 		mc.m.mu.Unlock()
 		mc.smu.Unlock()
 		_ = mc.writeClose(sid, stream, websocket.StatusTryAgainLater, "session stream budget exhausted; re-establish the session")
 		return
 	}
-	used[stream] = struct{}{}
-	mc.m.muxSessionStreams[sid]++
+	if sess.usedStreams == nil {
+		sess.usedStreams = make(map[uint64]struct{})
+	}
+	sess.usedStreams[stream] = struct{}{}
+	sess.liveStreams++
 	mc.m.mu.Unlock()
 
 	st := &muxStream{
@@ -458,7 +456,10 @@ func (st *muxStream) run(openEnv []byte) {
 		if st.sess.Sub != "" {
 			hdr.Set(edge.SubHeader, st.sess.Sub)
 		}
-		appWS, _, err = websocket.Dial(dialCtx, "ws://"+upstream+st.path, &websocket.DialOptions{HTTPHeader: hdr})
+		appWS, _, err = websocket.Dial(dialCtx, "ws://"+upstream+st.path, &websocket.DialOptions{
+			HTTPClient: &http.Client{CheckRedirect: noRedirect},
+			HTTPHeader: hdr,
+		})
 	}
 	if err != nil {
 		st.shutdown(websocket.StatusBadGateway, "upstream websocket unreachable", true)
@@ -572,6 +573,11 @@ func (st *muxStream) open(sealed []byte, ctr uint64) ([]byte, error) {
 	return st.c2s.Open(nil, makeNonce(st.c2sPrefix[:], ctr), env.Ct, st.ad)
 }
 
+// noRedirect keeps a WebSocket dial at the app it was for: a redirect is the
+// app's answer, and following it would carry the caller's identity to a host
+// the app chose.
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 // appWSAck is the plaintext of the sealed stream ack (s2c ctr 0).
 var appWSAck = []byte("ack")
 
@@ -602,11 +608,7 @@ func (st *muxStream) shutdown(code websocket.StatusCode, reason string, notifyGa
 		delete(st.mc.streams, st.key)
 		st.mc.smu.Unlock()
 		st.mc.m.mu.Lock()
-		if n := st.mc.m.muxSessionStreams[st.key.sid]; n <= 1 {
-			delete(st.mc.m.muxSessionStreams, st.key.sid)
-		} else {
-			st.mc.m.muxSessionStreams[st.key.sid] = n - 1
-		}
+		st.sess.liveStreams--
 		st.mc.m.mu.Unlock()
 		if notifyGateway {
 			_ = st.mc.writeClose(st.key.sid, st.key.stream, code, reason)
