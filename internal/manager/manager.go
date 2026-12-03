@@ -2054,6 +2054,9 @@ const (
 func (s *Server) serveAppWithVoucher(w http.ResponseWriter, r *http.Request, containerName string) {
 	tok := r.Header.Get(voucherHeader)
 	if tok == "" || s.verifier == nil {
+		// The raw voucher never reaches the app, on any path: a runtime with
+		// no verifier cannot honour one, and an app holding it could replay it.
+		r.Header.Del(voucherHeader)
 		s.appProxy.ServeHTTP(w, r)
 		return
 	}
