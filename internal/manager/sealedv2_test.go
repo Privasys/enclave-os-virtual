@@ -306,16 +306,26 @@ func TestSealedV2FromEnvelopeToContainer(t *testing.T) {
 	notReached("a refused configure")
 
 	// The owner's platform token opens the gate and stops there.
-	if got := c.call("POST", "/configure", bearer(owner), "{}"); got != 200 {
+	first := append(bearer(owner), [2]string{"x-privasys-voucher", "raw"},
+		[2]string{"x-privasys-wallet-attestation", "wia"}, [2]string{"x-privasys-wallet-proof", "proof"})
+	if got := c.call("POST", "/configure", first, "{}"); got != 200 {
 		t.Fatalf("configure by the owner: %d", got)
 	}
 	h := reached()
 	if h.Get("Authorization") != "" || h.Get(ConfigureAuthorizedHeader) != "role=owner; sub=p1" || h.Get(edge.SubHeader) != "p1" {
 		t.Fatalf("the container got %v", h)
 	}
+	for _, n := range []string{voucherHeader, auth.WalletAttestationHeader, auth.WalletProofHeader} {
+		if h.Get(n) != "" {
+			t.Errorf("the first configure gave the container %s", n)
+		}
+	}
 
 	// The app's own token is the app's. A platform one never is, in either
 	// header, and the wallet's proofs stop at the runtime.
+	if c.call("GET", "/x", [][2]string{{"authorization", "Bearer\t" + owner}}, ""); reached().Get("Authorization") != "" {
+		t.Fatal("a tab after the scheme carried a platform token to the container")
+	}
 	if c.call("GET", "/x?y=1", bearer(own), ""); reached().Get("Authorization") != "Bearer "+own {
 		t.Fatal("the app's own token did not reach it")
 	}

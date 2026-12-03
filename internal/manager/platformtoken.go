@@ -6,6 +6,8 @@ import (
 	"net/http/httputil"
 	"strings"
 
+	"enclave-os-mini/clients/go/spend"
+
 	"github.com/Privasys/enclave-os-virtual/internal/auth"
 )
 
@@ -135,11 +137,18 @@ func withholdToken(tok, roleClaim, appID string) bool {
 // appID, every bearer withholdToken refuses: Authorization, X-App-Auth and a
 // bearer WebSocket subprotocol.
 func stripPlatformTokens(h http.Header, roleClaim, appID string) {
-	if tok := bearerToken(h.Get("Authorization")); tok != "" && withholdToken(tok, roleClaim, appID) {
-		h.Del("Authorization")
+	// Every copy of a header is read: an app may take another one than the first.
+	for _, v := range h.Values("Authorization") {
+		if tok := bearerToken(v); tok != "" && withholdToken(tok, roleClaim, appID) {
+			h.Del("Authorization")
+			break
+		}
 	}
-	if tok := strings.TrimSpace(h.Get("X-App-Auth")); tok != "" && withholdToken(tok, roleClaim, appID) {
-		h.Del("X-App-Auth")
+	for _, v := range h.Values("X-App-Auth") {
+		if tok := strings.TrimSpace(v); tok != "" && withholdToken(tok, roleClaim, appID) {
+			h.Del("X-App-Auth")
+			break
+		}
 	}
 	lines := h.Values(wsProtocolHeader)
 	if len(lines) == 0 {
@@ -170,6 +179,21 @@ func stripPlatformTokens(h http.Header, roleClaim, appID string) {
 	}
 }
 
+// stripRuntimeCredentials removes what a caller sends for the runtime alone,
+// which an app could replay, and every X-Privasys-* name spelled with an
+// underscore: many frameworks read X_Privasys_Sub as X-Privasys-Sub, which
+// only the runtime asserts.
+func stripRuntimeCredentials(h http.Header) {
+	for _, name := range []string{voucherHeader, spend.HeaderToken, spend.HeaderProof, auth.WalletAttestationHeader, auth.WalletProofHeader} {
+		h.Del(name)
+	}
+	for name := range h {
+		if strings.Contains(name, "_") && strings.HasPrefix(strings.ToLower(strings.ReplaceAll(name, "_", "-")), "x-privasys-") {
+			delete(h, name)
+		}
+	}
+}
+
 // rewriteAppRequest is the app proxy's Rewrite: every leg (sealed, gateway,
 // direct) reaches a container through it.
 func (s *Server) rewriteAppRequest(pr *httputil.ProxyRequest) {
@@ -183,6 +207,7 @@ func (s *Server) rewriteAppRequest(pr *httputil.ProxyRequest) {
 	// A platform bearer is the runtime's, not the app's. The outbound copy
 	// only: the runtime's own gates keep reading pr.In.
 	stripPlatformTokens(pr.Out.Header, s.verifier.RoleClaim(), s.appID(host))
+	stripRuntimeCredentials(pr.Out.Header)
 	setConfigureGrant(pr)
 }
 

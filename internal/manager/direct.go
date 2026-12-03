@@ -276,7 +276,8 @@ func (s *Server) serveDirect(w http.ResponseWriter, r *http.Request) (*http.Requ
 // bearerToken returns the credential of a Bearer Authorization value, the
 // scheme matched in any letter case (RFC 9110), or "".
 func bearerToken(authz string) string {
-	scheme, cred, found := strings.Cut(strings.TrimSpace(authz), " ")
+	// Some apps split on a tab too, so the runtime must see that token.
+	scheme, cred, found := strings.Cut(strings.ReplaceAll(strings.TrimSpace(authz), "\t", " "), " ")
 	if !found || !strings.EqualFold(scheme, "Bearer") {
 		return ""
 	}
