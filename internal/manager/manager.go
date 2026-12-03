@@ -2127,13 +2127,13 @@ func (s *Server) serveAppWithVoucher(w http.ResponseWriter, r *http.Request, con
 	// Best-effort and detached: settlement must never disturb the user-visible
 	// response, and a lost call is covered by the reservation's own expiry.
 	if s.settler != nil {
-		status := rw.status
+		status, refused := rw.status, answerRefused(r)
 		jti := vc.JTI
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			var serr error
-			if status == 0 || (status >= 200 && status < 300) {
+			if !refused && (status == 0 || (status >= 200 && status < 300)) {
 				serr = s.settler.Settle(ctx, jti)
 			} else {
 				serr = s.settler.Release(ctx, jti)

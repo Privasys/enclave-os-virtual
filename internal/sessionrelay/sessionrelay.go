@@ -198,6 +198,10 @@ type Manager struct {
 	// defaultMaxMuxConns). Guarded by mu.
 	muxConns    int
 	maxMuxConns int
+
+	// inner reaches the middleware's inner handler for version 2 WebSockets.
+	// Set by Middleware.
+	inner *innerServer
 }
 
 type rebindWindow struct {
@@ -235,6 +239,11 @@ type Session struct {
 	// user's sealed traffic for one app, with that user's Sub, to another
 	// app on the same enclave.
 	Host string
+	// v2 is set when the session can speak wire version 2 (servev2.go).
+	v2 *v2Session
+	// wire is the version of the first envelope the session opened; the other
+	// one is refused from then on. Guarded by Manager.mu.
+	wire uint64
 }
 
 // sameHost reports whether host is the session's bootstrap host.
@@ -413,6 +422,7 @@ func (m *Manager) SetRequireSealed(f func(*http.Request) bool) {
 //   - all other requests pass through unchanged (so the enclave's existing
 //     splice-mode RA-TLS clients keep working).
 func (m *Manager) Middleware(next http.Handler) http.Handler {
+	m.inner = &innerServer{handler: next}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// X-Privasys-Sub is a relay-asserted identity: only this middleware
 		// may set it (from an EncAuth-authenticated session). Strip any
@@ -543,6 +553,7 @@ func (m *Manager) handleInit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var sub, rejectReason string
+	var voucherPayload []byte // of the voucher that was accepted
 
 	if req.EncAuth != nil && verifier != nil {
 		// Rate-limit voucher-backed bootstraps per sid BEFORE the
@@ -583,6 +594,7 @@ func (m *Manager) handleInit(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Privasys-Reason", rejectReason)
 		} else {
 			sub = payload.Sub
+			voucherPayload, _ = base64.RawURLEncoding.DecodeString(req.EncAuth.Payload) // Verify decoded it
 			// Note: the enclave session_id stays random even when an
 			// EncAuth voucher authenticates the bootstrap — it's a
 			// transport handle, not an identity. The persistent
@@ -603,6 +615,12 @@ func (m *Manager) handleInit(w http.ResponseWriter, r *http.Request) {
 	}
 	sess.Sub = sub
 	sess.Host = hostKey(r.Host)
+	if len(voucherPayload) > 0 {
+		if err := sess.enableV2(sessionIDRaw, shared, voucherPayload); err != nil {
+			http.Error(w, "session derive: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
 
 	if !m.admit(sessionID, sess) {
 		w.Header().Set("Retry-After", "30")
@@ -691,6 +709,10 @@ func (m *Manager) handleSealed(w http.ResponseWriter, r *http.Request, next http
 		http.Error(w, "decode sealed: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	if env.V == wireV2 {
+		m.serveV2(w, r, next, sess, body)
+		return
+	}
 	ad := []byte(strings.ToUpper(r.Method) + ":" + r.URL.RequestURI() + ":" + sess.ID)
 	nonce := makeNonce(sess.C2SPrefix[:], env.Ctr)
 	pt, err := sess.Aead.Open(nil, nonce, env.Ct, ad)
@@ -703,18 +725,10 @@ func (m *Manager) handleSealed(w http.ResponseWriter, r *http.Request, next http
 	// also rejects a byte-exact replay of the most recent frame (same
 	// nonce/AAD/ct would otherwise pass AEAD). Out-of-order requests
 	// across parallel fetches will fail; that's a deliberate trade-off.
-	m.mu.Lock()
-	if env.Ctr < sess.C2SNext {
-		m.mu.Unlock()
+	if !m.acceptRequest(sess, 1, env.Ctr) {
 		http.Error(w, "replay", http.StatusUnauthorized)
 		return
 	}
-	sess.C2SNext = env.Ctr + 1
-	// Sliding inactivity TTL: an authenticated, non-replayed frame keeps
-	// the session alive. Touched only after AEAD open + counter accept so
-	// replays cannot extend a session's life.
-	sess.ExpiresAt = m.now().Add(m.ttl)
-	m.mu.Unlock()
 
 	// Replace request body with plaintext and call inner handler with a
 	// streaming sealed writer. The writer decides at first Write/Flush

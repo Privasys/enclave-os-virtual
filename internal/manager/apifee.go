@@ -12,6 +12,8 @@
 package manager
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -24,6 +26,7 @@ import (
 	"github.com/Privasys/enclave-os-virtual/internal/apifees"
 	"github.com/Privasys/enclave-os-virtual/internal/auth"
 	"github.com/Privasys/enclave-os-virtual/internal/edge"
+	"github.com/Privasys/enclave-os-virtual/internal/sessionrelay"
 )
 
 const (
@@ -205,7 +208,7 @@ func (s *Server) serveAppBilled(w http.ResponseWriter, r *http.Request, containe
 
 	// Charge only on delivery: a failed call costs nothing. status 0 means
 	// the handler wrote a body with no explicit status — an implicit 200.
-	if bw.status == 0 || (bw.status >= 200 && bw.status < 300) {
+	if !answerRefused(r) && (bw.status == 0 || (bw.status >= 200 && bw.status < 300)) {
 		ev := s.apiFees.RecordLedger(containerName, pt.Tool, sub,
 			strings.TrimSpace(r.Header.Get(spend.HeaderPayerLedger)),
 			strings.TrimSpace(r.Header.Get(spend.HeaderPayerApp)), rule.Credits)
@@ -216,6 +219,12 @@ func (s *Server) serveAppBilled(w http.ResponseWriter, r *http.Request, containe
 			zap.Uint64("credits", rule.Credits),
 			zap.Uint64("seq", ev.Seq))
 	}
+}
+
+// answerRefused reports that the session relay sent a refusal in place of the
+// app's answer, whatever status the app gave it.
+func answerRefused(r *http.Request) bool {
+	return errors.Is(context.Cause(r.Context()), sessionrelay.ErrAnswerRefused)
 }
 
 // stripWalletProof removes the wallet-call proof headers before the app

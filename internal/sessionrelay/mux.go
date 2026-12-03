@@ -47,6 +47,7 @@ package sessionrelay
 import (
 	"bufio"
 	"context"
+	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -251,6 +252,11 @@ type muxStream struct {
 	host      string
 	path      string
 
+	// The stream's wire version, keys and AAD, set by its open. Version 1
+	// uses the session's key both ways, with a nonce prefix per direction;
+	// version 2 has a key per direction and no prefix.
+	wire      uint64
+	c2s, s2c  cipher.AEAD
 	c2sPrefix [4]byte
 	s2cPrefix [4]byte
 	ad        []byte
@@ -402,19 +408,37 @@ func (mc *muxConn) handleOpen(sid string, stream uint64, payload []byte) {
 // the SDK's sealed open, dial the app WebSocket, ack, then pump both ways.
 func (st *muxStream) run(openEnv []byte) {
 	defer st.recoverStream()
-	st.c2sPrefix, st.s2cPrefix = st.sess.wsStreamPrefixes(st.streamHex)
-	st.ad = []byte("WS:" + st.path + ":" + st.sess.ID + ":" + st.streamHex)
-
-	// The sealed open (c2s ctr 0, plaintext "open") authenticates the
-	// gateway's routing header: it only unseals if the SDK derived the same
-	// (path, session, stream) tuple into the AAD and keystream.
+	// The sealed open (c2s ctr 0) authenticates the gateway's routing header:
+	// it only unseals if the SDK derived the same (path, session, stream)
+	// tuple into the AAD and keystream. Its version is the stream's.
 	env, err := decodeSealed(openEnv)
 	if err != nil || env.Ctr != 0 {
 		st.shutdown(websocket.StatusProtocolError, "malformed stream open", true)
 		return
 	}
-	pt, err := st.sess.Aead.Open(nil, makeNonce(st.c2sPrefix[:], 0), env.Ct, st.ad)
-	if err != nil || string(pt) != "open" {
+	if err := st.deriveKeys(env.V); err != nil {
+		st.shutdown(websocket.StatusPolicyViolation, "stream open rejected", true)
+		return
+	}
+	pt, err := st.open(openEnv, 0)
+	var openV2 *v2WSOpen
+	if err == nil && st.wire == wireV2 {
+		if len(openEnv) > maxWSOpenBytes {
+			err = errors.New("open too large")
+		} else {
+			openV2, err = parseV2WSOpen(pt, st.path)
+		}
+	} else if err == nil && string(pt) != "open" {
+		err = errors.New("not an open")
+	}
+	if err == nil {
+		st.mc.m.mu.Lock()
+		if !st.sess.useWire(st.wire) {
+			err = errors.New("the session uses the other version")
+		}
+		st.mc.m.mu.Unlock()
+	}
+	if err != nil {
 		st.shutdown(websocket.StatusPolicyViolation, "stream open rejected", true)
 		return
 	}
@@ -426,11 +450,16 @@ func (st *muxStream) run(openEnv []byte) {
 	}
 	dialCtx, cancelDial := context.WithTimeout(st.ctx, 10*time.Second)
 	defer cancelDial()
-	hdr := http.Header{}
-	if st.sess.Sub != "" {
-		hdr.Set(edge.SubHeader, st.sess.Sub)
+	var appWS *websocket.Conn
+	if openV2 != nil {
+		appWS, err = st.dialAppV2(dialCtx, openV2)
+	} else {
+		hdr := http.Header{}
+		if st.sess.Sub != "" {
+			hdr.Set(edge.SubHeader, st.sess.Sub)
+		}
+		appWS, _, err = websocket.Dial(dialCtx, "ws://"+upstream+st.path, &websocket.DialOptions{HTTPHeader: hdr})
 	}
-	appWS, _, err := websocket.Dial(dialCtx, "ws://"+upstream+st.path, &websocket.DialOptions{HTTPHeader: hdr})
 	if err != nil {
 		st.shutdown(websocket.StatusBadGateway, "upstream websocket unreachable", true)
 		return
@@ -458,11 +487,12 @@ func (st *muxStream) run(openEnv []byte) {
 			}
 			st.queued.Add(-int64(len(sealed)))
 			env, err := decodeSealed(sealed)
-			if err != nil || env.Ctr < next {
+			// Version 2 has no gap: a missing frame is a dropped one.
+			if err != nil || env.Ctr < next || (st.wire == wireV2 && env.Ctr != next) {
 				st.shutdown(websocket.StatusProtocolError, "replayed or malformed frame", true)
 				return
 			}
-			pt, err := st.sess.Aead.Open(nil, makeNonce(st.c2sPrefix[:], env.Ctr), env.Ct, st.ad)
+			pt, err := st.open(sealed, env.Ctr)
 			if err != nil {
 				st.shutdown(websocket.StatusPolicyViolation, "decrypt failed", true)
 				return
@@ -507,14 +537,49 @@ func (st *muxStream) enqueue(payload []byte) bool {
 	return true
 }
 
+// deriveKeys sets the stream's keys and AAD for the wire version of its open.
+func (st *muxStream) deriveKeys(wire uint64) (err error) {
+	if wire != wireV2 {
+		st.wire = 1
+		st.c2s, st.s2c = st.sess.Aead, st.sess.Aead
+		st.c2sPrefix, st.s2cPrefix = st.sess.wsStreamPrefixes(st.streamHex)
+		st.ad = []byte("WS:" + st.path + ":" + st.sess.ID + ":" + st.streamHex)
+		return nil
+	}
+	if st.sess.v2 == nil {
+		return errors.New("the session has no version 2 keys")
+	}
+	st.wire = wireV2
+	path, _, _ := strings.Cut(st.path, "?")
+	st.ad = aadV2WS(path, st.sess.ID, st.streamHex)
+	if st.c2s, err = st.sess.v2.keys.aead(infoV2WSC2S + st.streamHex); err != nil {
+		return err
+	}
+	st.s2c, err = st.sess.v2.keys.aead(infoV2WSS2C + st.streamHex)
+	return err
+}
+
+// open opens a client frame, whose counter the caller has checked.
+func (st *muxStream) open(sealed []byte, ctr uint64) ([]byte, error) {
+	decode := decodeSealed
+	if st.wire == wireV2 {
+		decode = decodeEnvelopeV2
+	}
+	env, err := decode(sealed)
+	if err != nil {
+		return nil, err
+	}
+	return st.c2s.Open(nil, makeNonce(st.c2sPrefix[:], ctr), env.Ct, st.ad)
+}
+
 // appWSAck is the plaintext of the sealed stream ack (s2c ctr 0).
 var appWSAck = []byte("ack")
 
 func (st *muxStream) sealAndSend(pt []byte, s2c *uint64) error {
 	ctr := *s2c
 	*s2c = ctr + 1
-	ct := st.sess.Aead.Seal(nil, makeNonce(st.s2cPrefix[:], ctr), pt, st.ad)
-	frame := encodeSealed(sealedEnvelope{V: 1, Ctr: ctr, Ct: ct})
+	ct := st.s2c.Seal(nil, makeNonce(st.s2cPrefix[:], ctr), pt, st.ad)
+	frame := encodeSealed(sealedEnvelope{V: st.wire, Ctr: ctr, Ct: ct})
 	return st.mc.writeFrame(muxTypeData, st.key.sid, st.key.stream, frame)
 }
 
