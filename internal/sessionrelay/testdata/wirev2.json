@@ -1,0 +1,435 @@
+{
+  "note": "Vectors of the sealed session, wire version 2. Binary values are hex; aad is UTF-8 text.",
+  "shared_secret": "c8ea8e6c84d602681a335ae3a8d18d850709405564daf0cf88dbfc5b91fe4603",
+  "session_id_raw": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+  "session_id": "oKGio6SlpqeoqaqrrK2urw",
+  "voucher_payload": "aa010102686b61742d7573657203676b61742d736964045820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1055820e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e106584104dd511dcde3875568de732fde5634d8940b5bcfef668ace46f28bd813a27eb6af695e2fe52acb03f4d158a46335e0a726765540290c28614379953e1ab483d924075820b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2081a6553f100091aee6b28000a584104db917ba33058f287bd9c8df0923cd4c0773b9569b145cb1e4f8deff457cdf221ed6c07e0712410b2e1a375892fde29e348058d49b9a4035f1350b9f2cc907436",
+  "salt": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaff522bb6b14dbe2a5beadc2903db3df25e9950c75751055300ae8a55fc003d3d7",
+  "stream": "00000000000000a7",
+  "keys": [
+    {
+      "name": "c2s",
+      "info": "privasys-session/v2/c2s",
+      "key": "aef7d87d8930f4d4ce34ffea371bc136a09d24a79f1cfa3c11195474f8ac4e2d"
+    },
+    {
+      "name": "s2c",
+      "info": "privasys-session/v2/s2c",
+      "key": "a0cd83ea2a9385358b260786d5bd5c6f22f2e7f194d4d09a564ed63c0342ae16"
+    },
+    {
+      "name": "ws_c2s",
+      "info": "privasys-session/v2/ws-c2s/00000000000000a7",
+      "key": "059d04b5313e395269fc9e65efdcb1aaf3562df93d01961e13aa988557477e17"
+    },
+    {
+      "name": "ws_s2c",
+      "info": "privasys-session/v2/ws-s2c/00000000000000a7",
+      "key": "7f1dec31394ef61a50c4ef9517fd0c8a6ab59df453c3685c6607443baff1b0e5"
+    }
+  ],
+  "caller_paths": [
+    {
+      "caller": "/a|b",
+      "sent": "/a%7Cb"
+    },
+    {
+      "caller": "/a^b",
+      "sent": "/a%5Eb"
+    },
+    {
+      "caller": "/a%zz",
+      "sent": "/a%25zz"
+    },
+    {
+      "caller": "/a%",
+      "sent": "/a%25"
+    },
+    {
+      "caller": "/é",
+      "sent": "/%C3%A9"
+    },
+    {
+      "caller": "/%c3%a9",
+      "sent": "/%c3%a9"
+    },
+    {
+      "caller": "//a%2Fb/[c]",
+      "sent": "//a%2Fb/[c]"
+    }
+  ],
+  "sealed": [
+    {
+      "name": "request_post",
+      "key": "c2s",
+      "ctr": 0,
+      "aad": "privasys-sealed/v2:req:/v1/chat/completions:oKGio6SlpqeoqaqrrK2urw",
+      "plaintext": "a40164504f53540278272f76312f636861742f636f6d706c6574696f6e733f73747265616d3d3126713d617c62253230630383826c636f6e74656e742d74797065706170706c69636174696f6e2f6a736f6e826d617574686f72697a6174696f6e70426561726572206b61742d746f6b656e8265782d6170706974776f20776f7264730458207b226b6174223a2270726976617379732d73657373696f6e2d72656c6179227d",
+      "envelope": "a3617602636374720062637458b68786500b967fd964036f9692877337c55f23d91c3007b470256335ea4f94e7c14bf0c1b736e9b1ad650b3488c0bd8865217d6850b2c6e2f62051b01d7aea811c873f39f93e86e698f0fac175ac7b8f2a6ebccbe7554d58b5694b9723a06ee51c304db1437585945a340562cd8252bfd18c49b057899806c14e9f8d8798c9ab5a4674bd63372cac121723edf554e7487fd6ca964b33cfebf7b713bb8d721db85907042d68768b24a67584b68679210a46726fb99db683"
+    },
+    {
+      "name": "request_get_without_body",
+      "key": "c2s",
+      "ctr": 1,
+      "aad": "privasys-sealed/v2:req:/healthz:oKGio6SlpqeoqaqrrK2urw",
+      "plaintext": "a4016347455402682f6865616c74687a03800440",
+      "envelope": "a361760263637472016263745824ec4cdf308e23e1b56231ea0da7b6fd44f64171ea384e8f459a4b8dbda30ea74d86cc4910"
+    },
+    {
+      "name": "request_percent_encoded_path",
+      "key": "c2s",
+      "ctr": 2,
+      "aad": "privasys-sealed/v2:req://a%2Fb/%c3%a9/a%7Cb:oKGio6SlpqeoqaqrrK2urw",
+      "plaintext": "a4016644454c45544502742f2f61253246622f2563332561392f612537436203800440",
+      "envelope": "a361760263637472026263745833652f865766c3ab84b744662ac8cab76edc9373af8dcc74caa3b4f6305e2847802a5f6446d122b86faf3874d94caff6bf27944e"
+    },
+    {
+      "name": "request_caller_privasys_names",
+      "key": "c2s",
+      "ctr": 300,
+      "aad": "privasys-sealed/v2:req:/v1/chat/completions:oKGio6SlpqeoqaqrrK2urw",
+      "plaintext": "a40164504f535402742f76312f636861742f636f6d706c6574696f6e7303828270782d70726976617379732d7370656e64696b61742d7370656e648270782d70726976617379732d746f6f6c73696b61742d746f6f6c7304427b7d",
+      "envelope": "a36176026363747219012c626374586b79c86716bffdfc2091a776e550439a6f092d7b54d811cede7214f91b3e3fa496ece813277da8dace6ae92aaf9f8c0363a5209f689d29c10c06533da5705c77243d3aa0f9d776bf0fbecb322c088cdb4080d01b02b14f2be51cc0f5b65b5b30f01c701f20bd4ba3b5bd2b8e"
+    },
+    {
+      "name": "response_single",
+      "key": "s2c",
+      "ctr": 0,
+      "aad": "privasys-sealed/v2:res:/v1/chat/completions:oKGio6SlpqeoqaqrrK2urw:0",
+      "plaintext": "a30118c90283826c636f6e74656e742d74797065706170706c69636174696f6e2f6a736f6e82646c696e6b643c2f613e82646c696e6b643c2f623e034b7b226f6b223a747275657d",
+      "envelope": "a361760263637472006263745858abbe15ad64e3ef67221ce62ba6e0bc38999f64a6f7a92489f05f6ade24aad22dc257eeeaa1b904e017b639c70d30cb044c4cb4a4030bf293bdce6e823c8036124ae720f6591f7667e42eb0acb00df2947928ed9a25859a2d"
+    },
+    {
+      "name": "response_relay_error_431",
+      "key": "s2c",
+      "ctr": 1,
+      "aad": "privasys-sealed/v2:res:/v1/chat/completions:oKGio6SlpqeoqaqrrK2urw:1",
+      "plaintext": "a3011901af0281826c636f6e74656e742d747970657819746578742f706c61696e3b20636861727365743d7574662d380358197365616c6564206865616465727320746f6f206c617267650a",
+      "envelope": "a36176026363747201626374585ca7baa5c585d6199c9d313e563b9dad8b236940780f18ea73baffa3f7821f6703a4838de6e73437dc5a1d12a9fd15ed71874a117464d1c180a4fa8702f170d6c75de0a684bff1b16580fa18fdb9c8b18b4e9e294dbdf065260990e33f"
+    },
+    {
+      "name": "ws_open",
+      "key": "ws_c2s",
+      "ctr": 0,
+      "aad": "privasys-sealed/v2:ws:/ws:oKGio6SlpqeoqaqrrK2urw:00000000000000a7",
+      "plaintext": "a2026a2f77733f726f6f6d3d310381826d617574686f72697a6174696f6e70426561726572206b61742d746f6b656e",
+      "envelope": "a36176026363747200626374583f1779a40d9bd504736066098df134a36b7deaf7847149421057a9103584a102edb34dd6714bccfadf8d06ee033b392c52be3b1173a90aa2f39196f1af377c9f"
+    },
+    {
+      "name": "ws_ack",
+      "key": "ws_s2c",
+      "ctr": 0,
+      "aad": "privasys-sealed/v2:ws:/ws:oKGio6SlpqeoqaqrrK2urw:00000000000000a7",
+      "plaintext": "61636b",
+      "envelope": "a36176026363747200626374539683c3bd8ca0ae601af266f6055c1bc895b837"
+    },
+    {
+      "name": "ws_message",
+      "key": "ws_c2s",
+      "ctr": 1,
+      "aad": "privasys-sealed/v2:ws:/ws:oKGio6SlpqeoqaqrrK2urw:00000000000000a7",
+      "plaintext": "68656c6c6f",
+      "envelope": "a3617602636374720162637455b2c408b34d2ac7ae0743cfc8ab3566fb59eeb4162c"
+    }
+  ],
+  "streams": [
+    {
+      "name": "head_two_chunks_end",
+      "path": "/v1/chat/completions",
+      "request_ctr": 2,
+      "first_ctr": 2,
+      "bytes": "00000044a361760263637472026263745836fa90b92a490b11d5ee7e57d61160e8a6335cea3b5288587ed30bd0338e120ad95dd6bc64a427a43d38c8b60e4351bd0212fb35656c9e00000027a361760263637472036263745819eba97ba106fe8257dae80239caf74a3d54a0516914ef5b2f5a00000027a36176026363747204626374581987f53218790ce601a91cb21645af27ed5647563c52e8ed6d450000001da361760263637472056263745012d1a127d64f708c0427e3018b641f2500000000",
+      "valid": true
+    },
+    {
+      "name": "no_end",
+      "path": "/v1/chat/completions",
+      "request_ctr": 2,
+      "first_ctr": 2,
+      "bytes": "00000044a361760263637472026263745836fa90b92a490b11d5ee7e57d61160e8a6335cea3b5288587ed30bd0338e120ad95dd6bc64a427a43d38c8b60e4351bd0212fb35656c9e00000027a361760263637472036263745819eba97ba106fe8257dae80239caf74a3d54a0516914ef5b2f5a00000027a36176026363747204626374581987f53218790ce601a91cb21645af27ed5647563c52e8ed6d4500000000",
+      "valid": false
+    },
+    {
+      "name": "no_terminator",
+      "path": "/v1/chat/completions",
+      "request_ctr": 2,
+      "first_ctr": 2,
+      "bytes": "00000044a361760263637472026263745836fa90b92a490b11d5ee7e57d61160e8a6335cea3b5288587ed30bd0338e120ad95dd6bc64a427a43d38c8b60e4351bd0212fb35656c9e00000027a361760263637472036263745819eba97ba106fe8257dae80239caf74a3d54a0516914ef5b2f5a00000027a36176026363747204626374581987f53218790ce601a91cb21645af27ed5647563c52e8ed6d450000001da361760263637472056263745012d1a127d64f708c0427e3018b641f25",
+      "valid": false
+    },
+    {
+      "name": "end_with_wrong_index",
+      "path": "/v1/chat/completions",
+      "request_ctr": 2,
+      "first_ctr": 2,
+      "bytes": "00000044a361760263637472026263745836fa90b92a490b11d5ee7e57d61160e8a6335cea3b5288587ed30bd0338e120ad95dd6bc64a427a43d38c8b60e4351bd0212fb35656c9e00000027a361760263637472036263745819eba97ba106fe8257dae80239caf74a3d54a0516914ef5b2f5a00000027a36176026363747204626374581987f53218790ce601a91cb21645af27ed5647563c52e8ed6d450000001da36176026363747205626374504ded72937920e617e7cbd9a7f553e13100000000",
+      "valid": false
+    },
+    {
+      "name": "empty_frame_is_not_the_end",
+      "path": "/v1/chat/completions",
+      "request_ctr": 2,
+      "first_ctr": 2,
+      "bytes": "00000044a361760263637472026263745836fa90b92a490b11d5ee7e57d61160e8a6335cea3b5288587ed30bd0338e120ad95dd6bc64a427a43d38c8b60e4351bd0212fb35656c9e00000027a361760263637472036263745819eba97ba106fe8257dae80239caf74a3d54a0516914ef5b2f5a00000027a36176026363747204626374581987f53218790ce601a91cb21645af27ed5647563c52e8ed6d450000001da36176026363747205626374504f8da649c57b71135c590105f85f3c2800000000",
+      "valid": false
+    },
+    {
+      "name": "missing_chunk",
+      "path": "/v1/chat/completions",
+      "request_ctr": 2,
+      "first_ctr": 2,
+      "bytes": "00000044a361760263637472026263745836fa90b92a490b11d5ee7e57d61160e8a6335cea3b5288587ed30bd0338e120ad95dd6bc64a427a43d38c8b60e4351bd0212fb35656c9e00000027a36176026363747204626374581987f53218790ce601a91cb21645af27ed5647563c52e8ed6d450000001da361760263637472056263745012d1a127d64f708c0427e3018b641f2500000000",
+      "valid": false
+    }
+  ],
+  "refused_requests": [
+    {
+      "name": "path_differs",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f6203800440",
+      "status": 400
+    },
+    {
+      "name": "path_differs_in_encoding_only",
+      "outer_path": "/%41",
+      "plaintext": "a4016347455402622f4103800440",
+      "status": 400
+    },
+    {
+      "name": "raw_pipe_in_path",
+      "outer_path": "/a|b",
+      "plaintext": "a4016347455402642f617c6203800440",
+      "status": 400
+    },
+    {
+      "name": "invalid_escape_in_path",
+      "outer_path": "/a%zz",
+      "plaintext": "a4016347455402652f61257a7a03800440",
+      "status": 400
+    },
+    {
+      "name": "fragment",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402662f613f78237903800440",
+      "status": 400
+    },
+    {
+      "name": "space_in_query",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402662f613f78207903800440",
+      "status": 400
+    },
+    {
+      "name": "absolute_url",
+      "outer_path": "https://h/a",
+      "plaintext": "a40163474554026b68747470733a2f2f682f6103800440",
+      "status": 400
+    },
+    {
+      "name": "outer_query",
+      "outer_path": "/a?x=1",
+      "plaintext": "a4016347455402662f613f783d3103800440",
+      "status": 400
+    },
+    {
+      "name": "method_connect",
+      "outer_path": "/a",
+      "plaintext": "a40167434f4e4e45435402622f6103800440",
+      "status": 400
+    },
+    {
+      "name": "method_not_a_token",
+      "outer_path": "/a",
+      "plaintext": "a40165474554202f02622f6103800440",
+      "status": 400
+    },
+    {
+      "name": "asserted_name",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f610381826e782d70726976617379732d73756267736f6d656f6e650440",
+      "status": 400
+    },
+    {
+      "name": "unknown_privasys_name",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f610381826e782d70726976617379732d6e657761310440",
+      "status": 400
+    },
+    {
+      "name": "repeated_name",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f6103828265782d61707061318265782d61707061320440",
+      "status": 400
+    },
+    {
+      "name": "underscore",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f6103818265785f61707061310440",
+      "status": 400
+    },
+    {
+      "name": "uppercase_name",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f6103818265582d41707061310440",
+      "status": 400
+    },
+    {
+      "name": "session_scheme",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f610381826d617574686f72697a6174696f6e73707269766173797373657373696f6e206162630440",
+      "status": 400
+    },
+    {
+      "name": "cookie",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f6103818266636f6f6b696563613d620440",
+      "status": 400
+    },
+    {
+      "name": "forwarded_for",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f610381826f782d666f727761726465642d666f72693139322e302e322e310440",
+      "status": 400
+    },
+    {
+      "name": "line_break_in_value",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f6103818265782d6170706d310d0a782d6f746865723a20320440",
+      "status": 400
+    },
+    {
+      "name": "space_at_the_end_of_a_value",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f6103818265782d6170706231200440",
+      "status": 400
+    },
+    {
+      "name": "non_ascii_value",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f6103818265782d61707062c3a90440",
+      "status": 400
+    },
+    {
+      "name": "too_many_headers",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f610398658264782d6161608264782d6162608264782d6163608264782d6164608264782d6165608264782d6166608264782d6167608264782d6168608264782d6169608264782d616a608264782d616b608264782d616c608264782d616d608264782d616e608264782d616f608264782d6170608264782d6171608264782d6172608264782d6173608264782d6174608264782d6175608264782d6176608264782d6177608264782d6178608264782d6179608264782d617a608264782d6261608264782d6262608264782d6263608264782d6264608264782d6265608264782d6266608264782d6267608264782d6268608264782d6269608264782d626a608264782d626b608264782d626c608264782d626d608264782d626e608264782d626f608264782d6270608264782d6271608264782d6272608264782d6273608264782d6274608264782d6275608264782d6276608264782d6277608264782d6278608264782d6279608264782d627a608264782d6361608264782d6362608264782d6363608264782d6364608264782d6365608264782d6366608264782d6367608264782d6368608264782d6369608264782d636a608264782d636b608264782d636c608264782d636d608264782d636e608264782d636f608264782d6370608264782d6371608264782d6372608264782d6373608264782d6374608264782d6375608264782d6376608264782d6377608264782d6378608264782d6379608264782d637a608264782d6461608264782d6462608264782d6463608264782d6464608264782d6465608264782d6466608264782d6467608264782d6468608264782d6469608264782d646a608264782d646b608264782d646c608264782d646d608264782d646e608264782d646f608264782d6470608264782d6471608264782d6472608264782d6473608264782d6474608264782d6475608264782d6476608264782d6477600440",
+      "status": 431
+    },
+    {
+      "name": "long_integer_key",
+      "outer_path": "/a",
+      "plaintext": "a418016347455402622f6103800440",
+      "status": 400
+    },
+    {
+      "name": "long_length",
+      "outer_path": "/a",
+      "plaintext": "a401780347455402622f6103800440",
+      "status": 400
+    },
+    {
+      "name": "keys_out_of_order",
+      "outer_path": "/a",
+      "plaintext": "a402622f61016347455403800440",
+      "status": 400
+    },
+    {
+      "name": "trailing_byte",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f610380044000",
+      "status": 400
+    },
+    {
+      "name": "missing_body",
+      "outer_path": "/a",
+      "plaintext": "a3016347455402622f610380",
+      "status": 400
+    },
+    {
+      "name": "null_body",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f61038004f6",
+      "status": 400
+    },
+    {
+      "name": "unknown_key",
+      "outer_path": "/a",
+      "plaintext": "a5016347455402622f61038004400500",
+      "status": 400
+    },
+    {
+      "name": "repeated_key",
+      "outer_path": "/a",
+      "plaintext": "a5016347455402622f61038004400440",
+      "status": 400
+    },
+    {
+      "name": "indefinite_map",
+      "outer_path": "/a",
+      "plaintext": "bf016347455402622f6103800440ff",
+      "status": 400
+    },
+    {
+      "name": "header_of_three",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f610381836161616261630440",
+      "status": 400
+    },
+    {
+      "name": "header_of_one",
+      "outer_path": "/a",
+      "plaintext": "a4016347455402622f6103818161610440",
+      "status": 400
+    }
+  ],
+  "refused_envelopes": [
+    {
+      "name": "response_to_another_request",
+      "key": "s2c",
+      "ctr": 0,
+      "aad": "privasys-sealed/v2:res:/a:oKGio6SlpqeoqaqrrK2urw:1",
+      "envelope": "a361760263637472006263745818abbe15ac64e06e4bb7d7b6e88f2acea4360cc63dc255d981"
+    },
+    {
+      "name": "session_of_another_voucher",
+      "key": "c2s",
+      "ctr": 0,
+      "aad": "privasys-sealed/v2:req:/a:oKGio6SlpqeoqaqrrK2urw",
+      "envelope": "a36176026363747200626374581ea12f80dbb3f8070de1e80bd16b61f3b0d37f903b4a4751f26a3176df868d"
+    },
+    {
+      "name": "v1_envelope",
+      "key": "c2s",
+      "ctr": 0,
+      "aad": "privasys-sealed/v2:req:/a:oKGio6SlpqeoqaqrrK2urw",
+      "envelope": "a36176016363747200626374581e8786571c9c788f045429ba64b21c615283e2fc839e70601fddd649a9363e"
+    },
+    {
+      "name": "envelope_with_a_trailing_byte",
+      "key": "c2s",
+      "ctr": 0,
+      "aad": "privasys-sealed/v2:req:/a:oKGio6SlpqeoqaqrrK2urw",
+      "envelope": "a36176026363747200626374581e8786571c9c788f045429ba64b21c615283e2fc839e70601fddd649a9363e00"
+    },
+    {
+      "name": "envelope_with_a_long_integer",
+      "key": "c2s",
+      "ctr": 0,
+      "aad": "privasys-sealed/v2:req:/a:oKGio6SlpqeoqaqrrK2urw",
+      "envelope": "a3617602636374721800626374581e8786571c9c788f045429ba64b21c615283e2fc839e70601fddd649a9363e"
+    }
+  ],
+  "refused_session_ids_raw": [
+    "a0a1a2a3a4a5a6a7a8a9aaabacadae",
+    "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0"
+  ],
+  "workload_digest_no_image_ref": {
+    "fields": {
+      "workload_code_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+      "workload_config_merkle_root": "1111111111111111111111111111111111111111111111111111111111111111",
+      "workload_image_ref": "",
+      "workload_key_source": "generated"
+    },
+    "digest": "59974accb04c222361bb6a46cb80826fb334276652607180e5bd53e3d267235e"
+  }
+}
