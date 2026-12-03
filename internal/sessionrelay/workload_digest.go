@@ -25,6 +25,9 @@ const (
 // "null" in its place. The certificate omits an empty value (an app without a
 // volume has no key source), and a wallet reads the omission as null, which
 // the released ones write into the digest. No genuine value is "null".
+//
+// The second form goes 90 days, the life of a voucher, after the wallet that
+// leaves the line out is the minimum version on both phones.
 func WorkloadDigests(fields map[string]string) [][32]byte {
 	out := [][32]byte{WorkloadDigest(fields)}
 	withNull := make(map[string]string, len(fields))
