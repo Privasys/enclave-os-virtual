@@ -219,6 +219,8 @@ type Session struct {
 	// first. Guarded by Manager.mu.
 	window    *counterWindow
 	ExpiresAt time.Time
+	// created is when the session was made (resend.go).
+	created time.Time
 	// Sub is the wallet-authenticated subject when the session was
 	// bootstrapped from an EncAuth voucher (silent rebind / cold resume).
 	// Empty for FIDO2-ceremony bootstraps (the enclave never learns the
@@ -664,6 +666,7 @@ func buildSession(id string, salt, shared []byte, ttl time.Duration, now func() 
 		IKM:       append([]byte(nil), shared...),
 		Salt:      append([]byte(nil), salt...),
 		ExpiresAt: now().Add(ttl),
+		created:   now(),
 	}
 	copy(s.C2SPrefix[:], c2s)
 	copy(s.S2CPrefix[:], s2c)

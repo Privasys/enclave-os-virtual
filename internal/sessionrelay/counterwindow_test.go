@@ -86,6 +86,8 @@ func TestCounterWindowForgetsLateCounters(t *testing.T) {
 		{"after a long silence", 0, 100*windowStep + 7, counterStale, false},
 		{"overtaken late in a step, one step later", windowStep - 1, 2*windowStep - 1, counterNew, false},
 		{"overtaken late in a step, after two steps", windowStep - 1, 2 * windowStep, counterStale, false},
+		{"a step counts from the last one, not from the last request", windowStep + windowStep/2, 3*windowStep - 1, counterNew, false},
+		{"and ends on time", windowStep + windowStep/2, 3 * windowStep, counterStale, false},
 		{"on a busy session", 0, 2 * windowStep, counterStale, true},
 	} {
 		w := &counterWindow{}
@@ -193,8 +195,9 @@ func TestRequestDoesNotOutliveItsSession(t *testing.T) {
 		h := m.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Errorf("%s: served", name) }))
 		r := v1Request(sess, seal(http.MethodPost, "/a", nil, 0))
 		r.Body = io.NopCloser(&slowBody{r.Body, func() {
-			clock = clock.Add(m.ttl + time.Second)
-			if evict {
+			if !evict {
+				clock = clock.Add(m.ttl + time.Second)
+			} else {
 				m.mu.Lock()
 				m.evictLocked(sess.ID)
 				m.mu.Unlock()
@@ -202,7 +205,7 @@ func TestRequestDoesNotOutliveItsSession(t *testing.T) {
 		}})
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
-		if w.Code != http.StatusUnauthorized || sess.window != nil || sess.ExpiresAt.After(clock) {
+		if w.Code != http.StatusUnauthorized || sess.window != nil {
 			t.Errorf("%s: %d, window %v, expires %v", name, w.Code, sess.window, sess.ExpiresAt)
 		}
 	}

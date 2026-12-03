@@ -4,6 +4,7 @@
 package sessionrelay
 
 import (
+	"container/list"
 	"encoding/base64"
 	"time"
 )
@@ -12,9 +13,14 @@ import (
 // Whoever carries the traffic can invent that 401, keep the first copy, and
 // deliver both. So the second copy names the first, and the relay runs one.
 
-// endedSessionKeep is how long an expired session's record is kept: without
-// it, a resend held until the first session expired would find nothing.
-const endedSessionKeep = 30 * time.Minute
+const (
+	// endedSessionKeep is how long an expired session's record is kept: without
+	// it, a resend held until the first session expired would find nothing.
+	endedSessionKeep = 30 * time.Minute
+	// maxEndedPerOwner caps one person's records for one app, so that one person
+	// cannot push out everyone's.
+	maxEndedPerOwner = 256
+)
 
 // sessionOwner is who a session is for: the app host and the subject.
 type sessionOwner struct{ host, sub string }
@@ -33,29 +39,53 @@ type endedSession struct {
 // endedSessions keeps the records, oldest first. Only a session with a subject
 // leaves one, so a stranger's anonymous sessions cannot push records out.
 type endedSessions struct {
-	byID  map[string]*endedSession
-	order []*endedSession
+	byID    map[string]*list.Element // of *endedSession, in all
+	byOwner map[sessionOwner][]*list.Element
+	all     list.List
+}
+
+func (e *endedSessions) get(id string) *endedSession {
+	if el := e.byID[id]; el != nil {
+		return el.Value.(*endedSession)
+	}
+	return nil
 }
 
 func (e *endedSessions) add(id string, s *Session, now time.Time, limit int) {
 	if e.byID == nil {
-		e.byID = make(map[string]*endedSession)
+		e.byID = make(map[string]*list.Element)
+		e.byOwner = make(map[sessionOwner][]*list.Element)
 	}
 	e.drop(now, limit-1)
-	rec := &endedSession{id: id, owner: s.owner(), window: s.window, until: now.Add(endedSessionKeep)}
-	e.byID[id] = rec
-	e.order = append(e.order, rec)
+	owner := s.owner()
+	if own := e.byOwner[owner]; len(own) >= maxEndedPerOwner {
+		e.remove(own[0])
+	}
+	el := e.all.PushBack(&endedSession{id: id, owner: owner, window: s.window, until: now.Add(endedSessionKeep)})
+	e.byID[id] = el
+	e.byOwner[owner] = append(e.byOwner[owner], el)
 }
 
 // drop removes the records whose time is over, and the oldest above limit.
 func (e *endedSessions) drop(now time.Time, limit int) {
-	for len(e.order) > 0 && (len(e.order) > limit || now.After(e.order[0].until)) {
-		old := e.order[0]
-		e.order[0] = nil
-		e.order = e.order[1:]
-		if e.byID[old.id] == old {
-			delete(e.byID, old.id)
+	for el := e.all.Front(); el != nil; el = e.all.Front() {
+		if e.all.Len() <= limit && !now.After(el.Value.(*endedSession).until) {
+			return
 		}
+		e.remove(el)
+	}
+}
+
+// remove drops a record that is its owner's oldest.
+func (e *endedSessions) remove(el *list.Element) {
+	rec := e.all.Remove(el).(*endedSession)
+	delete(e.byID, rec.id)
+	own := e.byOwner[rec.owner]
+	own[0] = nil
+	if own = own[1:]; len(own) == 0 {
+		delete(e.byOwner, rec.owner)
+	} else {
+		e.byOwner[rec.owner] = own
 	}
 }
 
@@ -68,11 +98,25 @@ func (m *Manager) claimResendLocked(sess *Session, resend *v2Resend, now time.Ti
 		return requestResendInvalid
 	}
 	m.ended.drop(now, m.maxSessions)
-	old, rec := m.sessions[id], m.ended.byID[id]
+	old, rec := m.sessions[id], m.ended.get(id)
+	if old != nil && old.Sub == "" {
+		// It leaves no record, so once it expired it counts as unknown, swept or
+		// not. Before that, its copy may have run or may still run.
+		if !now.After(old.ExpiresAt) {
+			return requestResendUnknown
+		}
+		old = nil
+	}
 	var window *counterWindow
 	switch {
 	case old == nil && rec == nil:
-		return requestAccepted // a restart, or a record dropped under pressure
+		// A restart, a record dropped under pressure, or a session that ended
+		// long ago. A resend comes soon after its session was made; one held for
+		// longer than a record lives may have outlived the first copy's.
+		if now.Sub(sess.created) > endedSessionKeep {
+			return requestResendUnknown
+		}
+		return requestAccepted
 	case old != nil && old.owner() == sess.owner():
 		if old.window == nil {
 			old.window = &counterWindow{}

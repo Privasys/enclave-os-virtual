@@ -243,23 +243,25 @@ func decodeV2(in []byte, v any) error {
 }
 
 // parseV2Request decodes and checks a request's plaintext. outerPath is the
-// raw target of the outer request, which carries no query.
+// raw target of the outer request, which carries no query. A request that
+// decodes and breaks a rule is returned with the error: the copy its marker
+// names must still be claimed.
 func parseV2Request(pt []byte, outerPath string) (*v2Request, error) {
 	var r v2Request
 	if err := decodeV2(pt, &r); err != nil {
 		return nil, err
 	}
-	if !isToken(r.Method) || strings.EqualFold(r.Method, http.MethodConnect) {
-		return nil, refuse(http.StatusBadRequest, "method %q", r.Method)
-	}
-	if err := checkTarget(r.Target, outerPath); err != nil {
-		return nil, err
-	}
-	if err := checkRequestHeaders(r.Headers); err != nil {
-		return nil, err
-	}
 	if r.Resend != nil && len(r.Resend.Session) != sessionIDLen {
 		return nil, refuse(http.StatusBadRequest, "the resend names no session id")
+	}
+	if !isToken(r.Method) || strings.EqualFold(r.Method, http.MethodConnect) {
+		return &r, refuse(http.StatusBadRequest, "method %q", r.Method)
+	}
+	if err := checkTarget(r.Target, outerPath); err != nil {
+		return &r, err
+	}
+	if err := checkRequestHeaders(r.Headers); err != nil {
+		return &r, err
 	}
 	return &r, nil
 }

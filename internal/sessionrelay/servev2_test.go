@@ -217,8 +217,8 @@ func TestServeV2SealsItsOwnRefusals(t *testing.T) {
 	}
 	r, ctr = c.outer(v2Request{Method: "GET", Target: "/a"})
 	r.RequestURI = "/a?outer=1"
-	if res := c.single(c.serve(r), "/a", ctr); res.Status != 400 {
-		t.Errorf("an outer query: %d %s", res.Status, res.Body)
+	if w := c.serve(r); w.Code != 400 || w.Header().Get("Content-Type") == sealedContentType {
+		t.Errorf("an outer query: %d %s", w.Code, w.Body)
 	}
 	r, ctr = c.outer(v2Request{Method: "GET", Target: "/large"})
 	if res := c.single(c.serve(r), "/large", ctr); res.Status != 502 || refusedCode(res) != "response-too-large" {

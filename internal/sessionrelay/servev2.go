@@ -140,8 +140,15 @@ func (m *Manager) serveV2(w http.ResponseWriter, r *http.Request, next http.Hand
 		http.Error(w, "this session does not accept the envelope", http.StatusBadRequest)
 		return
 	}
-	// The raw target, as the gateway and Caddy passed it on: never decoded.
-	path, _, _ := strings.Cut(r.RequestURI, "?")
+	// The raw target, as the gateway and Caddy passed it on: never decoded. A
+	// query is outside the seal, so whoever carries the request can add one. It
+	// is refused before the envelope opens: a sealed refusal would tell the
+	// caller that nothing ran, and spend the counter.
+	path := r.RequestURI
+	if strings.Contains(path, "?") {
+		http.Error(w, "a sealed request has no outer query", http.StatusBadRequest)
+		return
+	}
 	pt, err := openV2(sess.v2.c2s, env, aadV2Request(path, sess.ID))
 	if err != nil {
 		http.Error(w, "aead open", http.StatusUnauthorized)
@@ -149,7 +156,7 @@ func (m *Manager) serveV2(w http.ResponseWriter, r *http.Request, next http.Hand
 	}
 	req, err := parseV2Request(pt, r.RequestURI)
 	var resend *v2Resend
-	if err == nil {
+	if req != nil {
 		resend = req.Resend
 	}
 	verdict := m.acceptRequest(sess, wireV2, env.Ctr, resend)
