@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"strings"
 	"testing"
@@ -44,14 +45,12 @@ func startEchoApp(t *testing.T) string {
 	return u.Host
 }
 
-// startRelay runs the Middleware-wrapped relay with the echo app installed
-// as every host's upstream and returns the relay's host:port.
+// startRelay runs the Middleware-wrapped relay, whose inner handler proxies
+// every host to the app, and returns the relay's host:port.
 func startRelay(t *testing.T, m *Manager, appHost string) string {
 	t.Helper()
 	m.SetWSUpstream(func(string) (string, bool) { return appHost, true })
-	srv := httptest.NewServer(m.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "not sealed", http.StatusTeapot)
-	})))
+	srv := httptest.NewServer(m.Middleware(httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: appHost})))
 	t.Cleanup(srv.Close)
 	u, _ := url.Parse(srv.URL)
 	return u.Host

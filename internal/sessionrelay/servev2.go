@@ -361,14 +361,13 @@ func readCloser(b []byte) bytesBody { return bytesBody{bytes.NewReader(b)} }
 
 // ── WebSockets ──────────────────────────────────────────────────────
 
-// dialAppV2 opens the app's WebSocket for a version 2 stream through the same
-// handler as a sealed request. The open carries the caller's headers, so it
-// must pass every gate, and lose every credential the app may not have,
-// exactly where a request does.
-func (st *muxStream) dialAppV2(ctx context.Context, open *v2WSOpen) (*websocket.Conn, error) {
-	h := sealedRequestHeader(open.Headers, st.sess)
+// dialApp opens the app's WebSocket through the same handler as a sealed
+// request, on both versions: it must pass every gate, and lose every
+// credential the app may not have, exactly where a request does.
+func (st *muxStream) dialApp(ctx context.Context, target string, headers []sealedHeader) (*websocket.Conn, error) {
+	h := sealedRequestHeader(headers, st.sess)
 	h.Set(edge.Header, "terminate") // the mux is the gateway's
-	conn, _, err := websocket.Dial(ctx, "ws://"+st.sess.Host+open.Target, &websocket.DialOptions{
+	conn, _, err := websocket.Dial(ctx, "ws://"+st.sess.Host+target, &websocket.DialOptions{
 		HTTPClient: st.mc.m.inner.client(),
 		HTTPHeader: h,
 	})

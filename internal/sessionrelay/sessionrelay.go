@@ -187,7 +187,7 @@ type Manager struct {
 	muxConns    int
 	maxMuxConns int
 
-	// inner reaches the middleware's inner handler for version 2 WebSockets.
+	// inner reaches the middleware's inner handler for sealed WebSockets.
 	// Set by Middleware.
 	inner *innerServer
 }

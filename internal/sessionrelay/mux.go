@@ -59,7 +59,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Privasys/enclave-os-virtual/internal/edge"
 	"github.com/coder/websocket"
 )
 
@@ -450,16 +449,9 @@ func (st *muxStream) run(openEnv []byte) {
 	defer cancelDial()
 	var appWS *websocket.Conn
 	if openV2 != nil {
-		appWS, err = st.dialAppV2(dialCtx, openV2)
+		appWS, err = st.dialApp(dialCtx, openV2.Target, openV2.Headers)
 	} else {
-		hdr := http.Header{}
-		if st.sess.Sub != "" {
-			hdr.Set(edge.SubHeader, st.sess.Sub)
-		}
-		appWS, _, err = websocket.Dial(dialCtx, "ws://"+upstream+st.path, &websocket.DialOptions{
-			HTTPClient: &http.Client{CheckRedirect: noRedirect},
-			HTTPHeader: hdr,
-		})
+		appWS, err = st.dialApp(dialCtx, st.path, nil) // version 1 carries no caller header
 	}
 	if err != nil {
 		st.shutdown(websocket.StatusBadGateway, "upstream websocket unreachable", true)

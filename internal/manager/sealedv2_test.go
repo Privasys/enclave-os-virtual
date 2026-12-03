@@ -52,16 +52,23 @@ type sealedClient struct {
 
 func newSealedClient(t *testing.T, base, host string) *sealedClient {
 	t.Helper()
+	return bootstrapClient(t, base, host, true)
+}
+
+// bootstrapClient makes a session, with a voucher or an anonymous one.
+func bootstrapClient(t *testing.T, base, host string, withVoucher bool) *sealedClient {
+	t.Helper()
 	b64 := base64.RawURLEncoding
 	priv, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	voucher := []byte("the payload of a voucher")
-	body, _ := json.Marshal(map[string]any{
-		"sdk_pub": b64.EncodeToString(priv.PublicKey().Bytes()),
-		"encauth": map[string]any{"v": 1, "payload": b64.EncodeToString(voucher)},
-	})
+	init := map[string]any{"sdk_pub": b64.EncodeToString(priv.PublicKey().Bytes())}
+	if withVoucher {
+		init["encauth"] = map[string]any{"v": 1, "payload": b64.EncodeToString(voucher)}
+	}
+	body, _ := json.Marshal(init)
 	c := &sealedClient{t: t, base: base, host: host}
 	res := c.do(http.MethodPost, "/__privasys/session-bootstrap", "application/json", "", body)
 	defer res.Body.Close()
@@ -70,7 +77,7 @@ func newSealedClient(t *testing.T, base, host string) *sealedClient {
 		EncPub    string `json:"enc_pub"`
 		Sub       string `json:"sub"`
 	}
-	if err := json.NewDecoder(res.Body).Decode(&r); err != nil || r.Sub == "" {
+	if err := json.NewDecoder(res.Body).Decode(&r); err != nil || (r.Sub != "") != withVoucher {
 		t.Fatalf("bootstrap: %d %+v %v", res.StatusCode, r, err)
 	}
 	raw, _ := b64.DecodeString(r.EncPub)
@@ -190,6 +197,52 @@ func (c *sealedClient) call(method, target string, headers [][2]string, body str
 // and reports whether the app was reached.
 func (c *sealedClient) ws(path string, headers [][2]string) bool {
 	c.t.Helper()
+	aad := "privasys-sealed/v2:ws:" + path + ":" + c.sid + ":" + wsStream
+	pt, err := cbor.Marshal(struct {
+		T string      `cbor:"2,keyasint"`
+		H [][2]string `cbor:"3,keyasint"`
+	}{path, headers})
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	answer, ok := c.muxOpen(path, c.seal("ws-c2s/"+wsStream, 0, aad, pt))
+	return ok && string(c.open("ws-s2c/"+wsStream, aad, answer)) == "ack"
+}
+
+// wsV1 opens a version 1 WebSocket, which carries no header.
+func (c *sealedClient) wsV1(path string) bool {
+	c.t.Helper()
+	derive := func(info string, n int) []byte {
+		b, err := hkdf.Key(sha256.New, c.shared, c.salt[:16], info, n)
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		return b
+	}
+	b, _ := aes.NewCipher(derive("privasys-session/v1", 32))
+	g, _ := cipher.NewGCM(b)
+	aad := []byte("WS:" + path + ":" + c.sid + ":" + wsStream)
+	ct, _ := cbor.Marshal(g.Seal(nil, append(derive("privasys-dir/ws-c2s/"+wsStream, 4), make([]byte, 8)...), []byte("open"), aad))
+	answer, ok := c.muxOpen(path, append([]byte{0xa3, 0x61, 'v', 1, 0x63, 'c', 't', 'r', 0, 0x62, 'c', 't'}, ct...))
+	if !ok {
+		return false
+	}
+	var env struct {
+		Ct []byte `cbor:"ct"`
+	}
+	if err := cbor.Unmarshal(answer, &env); err != nil {
+		c.t.Fatal(err)
+	}
+	pt, err := g.Open(nil, append(derive("privasys-dir/ws-s2c/"+wsStream, 4), make([]byte, 8)...), env.Ct, aad)
+	return err == nil && string(pt) == "ack"
+}
+
+const wsStream = "0000000000000001"
+
+// muxOpen sends a stream open and returns the first frame that answers it; ok
+// is false when the stream was closed.
+func (c *sealedClient) muxOpen(path string, env []byte) (answer []byte, ok bool) {
+	c.t.Helper()
 	conn, err := net.Dial("tcp", strings.TrimPrefix(c.base, "http://"))
 	if err != nil {
 		c.t.Fatal(err)
@@ -201,18 +254,9 @@ func (c *sealedClient) ws(path string, headers [][2]string) bool {
 	if res, err := http.ReadResponse(br, nil); err != nil || res.StatusCode != http.StatusSwitchingProtocols {
 		c.t.Fatalf("mux: %v %v", res, err)
 	}
-	const stream = "0000000000000001"
-	aad := "privasys-sealed/v2:ws:" + path + ":" + c.sid + ":" + stream
-	pt, err := cbor.Marshal(struct {
-		T string      `cbor:"2,keyasint"`
-		H [][2]string `cbor:"3,keyasint"`
-	}{path, headers})
-	if err != nil {
-		c.t.Fatal(err)
-	}
 	p := binary.BigEndian.AppendUint16(nil, uint16(len(c.host)))
 	p = binary.BigEndian.AppendUint16(append(p, c.host...), uint16(len(path)))
-	p = append(append(p, path...), c.seal("ws-c2s/"+stream, 0, aad, pt)...)
+	p = append(append(p, path...), env...)
 	f := append([]byte{1 /* OPEN */, byte(len(c.sid))}, c.sid...)
 	f = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(f, 1), uint32(len(p)))
 	if _, err := conn.Write(append(f, p...)); err != nil {
@@ -222,14 +266,14 @@ func (c *sealedClient) ws(path string, headers [][2]string) bool {
 	if _, err := io.ReadFull(br, hdr); err != nil {
 		c.t.Fatal(err)
 	}
-	answer := make([]byte, binary.BigEndian.Uint32(hdr[len(hdr)-4:]))
+	answer = make([]byte, binary.BigEndian.Uint32(hdr[len(hdr)-4:]))
 	if _, err := io.ReadFull(br, answer); err != nil {
 		c.t.Fatal(err)
 	}
 	if hdr[0] != 2 { // not DATA: the stream was closed
-		return false
+		return nil, false
 	}
-	return string(c.open("ws-s2c/"+stream, aad, answer)) == "ack"
+	return answer, true
 }
 
 // TestSealedV2FromEnvelopeToContainer drives the manager's whole handler with
