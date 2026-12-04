@@ -241,8 +241,9 @@ type Server struct {
 	// listeners on GET /api/v1/resources/events.
 	holdersOpen *holderState
 	events      *eventHub
-	// holderKeys is held shared by a mint and alone while a volume key
-	// rotation re-wraps the holders' keys (holderrewrap.go).
+	// holderKeys is held shared while a holder's outcome is recorded (a mint,
+	// a refusal) and alone while a volume key rotation re-wraps the holders'
+	// keys (holderrewrap.go).
 	holderKeys sync.RWMutex
 
 	// surfaces maps lowercased Hostname → *surfaces.Surfaces: what the app

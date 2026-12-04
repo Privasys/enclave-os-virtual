@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -183,4 +184,82 @@ func TestRewrapLeavesLockedAndRevokedRecords(t *testing.T) {
 		t.Fatal("a failed write must keep the old copies")
 	}
 	r.opens("after a failed write", "alice", 1, true)
+}
+
+// A refusal that lands between the listing of the records and the write of
+// the holder's is never written over.
+func TestRewrapNeverUndoesARefusal(t *testing.T) {
+	r := &rewrapRig{t: t, dir: t.TempDir()}
+	r.load(rewrapV1)
+	r.mint("alice", 1)
+	if err := launcher.RotateHolderKeyForTest(r.s.launcher, "ctr-a", rewrapV1, rewrapV2, false); err != nil {
+		t.Fatal(err)
+	}
+	hf, err := r.s.launcher.HolderFolders("ctr-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := r.s.caps.grantsFor(r.appID())
+	decl, _ := r.s.resourceDecl("ctr-a", "workspace")
+	p, err := r.s.caps.create("ctr-a", r.appID(), resourceAppSelf, "alice", decl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.s.caps.resolve(p.Nonce, "denied", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 {
+		t.Fatalf("listed %d records", len(listed))
+	}
+	if moved, err := r.s.rewrapHolderKey(hf, r.appID(), grantKey(r.appID(), "workspace", "alice"), listed[0]); moved || err != nil {
+		t.Fatalf("a replaced record: moved %v, %v", moved, err)
+	}
+	r.load(rewrapV1)
+	if g := r.s.caps.granted(r.appID(), "workspace", "alice"); !g.denied() || g.WrappedKey != "" || g.NextWrappedKey != "" {
+		t.Fatalf("the refusal is gone from the volume: %s", g.Status)
+	}
+}
+
+// The refusal route waits for a re-wrap under way.
+func TestARefusalWaitsForTheRewrap(t *testing.T) {
+	r := &rewrapRig{t: t, dir: t.TempDir()}
+	r.load(rewrapV1)
+	decl, _ := r.s.resourceDecl("ctr-a", "workspace")
+	p, err := r.s.caps.create("ctr-a", r.appID(), resourceAppSelf, "alice", decl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.s.holderKeys.Lock()
+	done := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		r.s.serveCapabilityWellKnown(rec, httptest.NewRequest("POST", capabilityResultPath, strings.NewReader(`{"nonce":"`+p.Nonce+`","status":"denied"}`)), "ctr-a")
+		done <- rec.Code
+	}()
+	select {
+	case code := <-done:
+		t.Fatalf("a refusal was recorded (%d) during the re-wrap", code)
+	case <-time.After(100 * time.Millisecond):
+	}
+	r.s.holderKeys.Unlock()
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("refusal %d", code)
+	}
+	if g := r.s.caps.granted(r.appID(), "workspace", "alice"); !g.denied() {
+		t.Fatal("refusal not recorded")
+	}
+}
+
+// A retire phase that reaches a load with the old key keeps the copy for the
+// new one, which is all the next load has.
+func TestRetireInALoadWithTheOldKey(t *testing.T) {
+	r := &rewrapRig{t: t, dir: t.TempDir()}
+	r.load(rewrapV1)
+	r.mint("alice", 1)
+	r.rotate(rewrapV1, rewrapV2, false)
+	r.load(rewrapV1)
+	r.rotate("", "", true)
+	r.opens("retired, still loaded with the old key", "alice", 1, true)
+	r.load(rewrapV2)
+	r.opens("retired, loaded with the new key", "alice", 1, true)
 }

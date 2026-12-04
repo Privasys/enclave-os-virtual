@@ -766,7 +766,11 @@ func (s *Server) serveCapabilityWellKnown(w http.ResponseWriter, r *http.Request
 			s.jsonError(w, http.StatusConflict, "a holder folder is approved by minting at "+holderCapabilitiesPath+", with the holder's key")
 			return
 		}
+		// A refusal replaces a record that may hold a key: never while a
+		// rotation writes the records again (holderrewrap.go).
+		s.holderKeys.RLock()
 		p, g, err := s.caps.resolve(body.Nonce, body.Status, body.CapabilityID, body.ServiceResult)
+		s.holderKeys.RUnlock()
 		if err != nil {
 			s.jsonError(w, http.StatusNotFound, err.Error())
 			return

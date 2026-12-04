@@ -7,8 +7,13 @@ package manager
 //
 //   - add: both volume keys open the volume and either may be the one the next
 //     load gets, so every record is written under both;
-//   - retire: every record is written under the new key alone.
+//   - retire: the old copies are dropped, where the running load has the new
+//     key. One that still has the old key (loaded between the two phases)
+//     leaves the records alone: the new copy is the one that will open.
 //
+// A record keeps both copies when the retire phase never runs, or removes the
+// old slot and then fails here: the old copy then stays until the next
+// rotation.
 // A renewal keeps the value and needs none of this.
 
 import (
@@ -48,9 +53,9 @@ func openStoredKey(hf launcher.HolderFolders, g *capabilityGrant) ([]byte, error
 	return raw, err
 }
 
-// rewrapHolderKeys writes every stored holder key of container's app under
-// the wrap keys the launcher has now. A record that does not open is left as
-// it is: it was locked before the rotation and its holder's wallet mends it.
+// rewrapHolderKeys brings every stored holder key of container's app to the
+// wrap keys the launcher has now. A record that does not open is left as it
+// is: in the add phase it was locked before, and its holder's wallet mends it.
 func (s *Server) rewrapHolderKeys(container string) error {
 	if _, _, ok := s.holderResource(container); !ok {
 		return nil
@@ -71,7 +76,7 @@ func (s *Server) rewrapHolderKeys(container string) error {
 		switch done, err := s.rewrapHolderKey(hf, appID, grantKey(appID, g.Resource, g.Subject), g); {
 		case errors.Is(err, errHolderLocked):
 			locked++
-			s.log.Warn("holder key does not open; left for the holder's wallet",
+			s.log.Warn("holder key does not open with the app's current key; its record is left as it is",
 				zap.String("container", container), zap.String("holder", g.HolderKey))
 		case err != nil:
 			errs = append(errs, fmt.Errorf("holder %s: %w", g.HolderKey, err))
@@ -93,6 +98,19 @@ func (s *Server) rewrapHolderKey(hf launcher.HolderFolders, appID, key string, g
 	if !g.usable() || g.HolderKey == "" || g.WrappedKey == "" {
 		return false, nil
 	}
+	if len(hf.NextWrapKey) == 0 {
+		// No rotation under way in this load: what is left of one is the copy
+		// for the key it moved to, which becomes the only one if it is ours.
+		if g.NextWrappedKey == "" {
+			return false, nil
+		}
+		raw, err := unwrapKey(hf.WrapKey, g.NextWrappedKey, g.HolderKey+"|"+g.CapabilityID)
+		if err != nil {
+			return false, errHolderLocked
+		}
+		zeroBytes(raw)
+		return s.caps.setStoredKey(appID, key, g, g.NextWrappedKey, "")
+	}
 	raw, err := openStoredKey(hf, g)
 	if err != nil {
 		return false, errHolderLocked
@@ -102,19 +120,24 @@ func (s *Server) rewrapHolderKey(hf launcher.HolderFolders, appID, key string, g
 	if err != nil {
 		return false, err
 	}
-	return true, s.caps.setStoredKey(appID, key, g, wrapped, next)
+	return s.caps.setStoredKey(appID, key, g, wrapped, next)
 }
 
-// setStoredKey replaces a record's wrapped copies. The change holds only once
-// it is on the volume: a record that cannot be written keeps its old copies.
-func (b *capabilityBroker) setStoredKey(appID, key string, g *capabilityGrant, wrapped, next string) error {
+// setStoredKey replaces a record's wrapped copies and reports whether it did:
+// a record that is no longer the holder's outcome is not written back. The
+// change holds only once it is on the volume: a record that cannot be written
+// keeps its old copies.
+func (b *capabilityBroker) setStoredKey(appID, key string, g *capabilityGrant, wrapped, next string) (bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.grants[key] != g {
+		return false, nil
+	}
 	oldWrapped, oldNext := g.WrappedKey, g.NextWrappedKey
 	g.WrappedKey, g.NextWrappedKey = wrapped, next
 	if err := b.persist(appID, key, g); err != nil {
 		g.WrappedKey, g.NextWrappedKey = oldWrapped, oldNext
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
