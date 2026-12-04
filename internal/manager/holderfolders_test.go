@@ -53,7 +53,7 @@ func TestBrokerRecordsHolderOutcomeAndRevokesIt(t *testing.T) {
 	if p.Capability.Kind != "app_storage" {
 		t.Fatalf("kind: %q", p.Capability.Kind)
 	}
-	_, g, err := b.resolveHolder(p.Nonce, "hf_1", map[string]string{"path": "/data/holders/x"}, "0123456789abcdef0123456789abcdef", "keyid", "wrapped", true)
+	_, g, err := b.resolveHolder(p.Nonce, "hf_1", map[string]string{"path": "/data/holders/x"}, "0123456789abcdef0123456789abcdef", "keyid", "wrapped", "", true)
 	if err != nil {
 		t.Fatal(err)
 	}

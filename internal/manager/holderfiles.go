@@ -115,7 +115,7 @@ func (s *Server) ensureHolderOpen(container, appID, resource, sub string, g *cap
 	if g.WrappedKey == "" {
 		return errors.New("the folder is closed and its key is not kept here; open the app first")
 	}
-	raw, err := unwrapKey(hf.WrapKey, g.WrappedKey, g.HolderKey+"|"+g.CapabilityID)
+	raw, err := openStoredKey(hf, g)
 	if err != nil {
 		return errors.New("the stored key could not be unwrapped")
 	}

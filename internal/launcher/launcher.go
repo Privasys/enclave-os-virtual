@@ -641,6 +641,10 @@ type Launcher struct {
 	// the same DEK. Same rule: vault-backed volumes only.
 	holderWrapKeys map[string][]byte
 
+	// holderNextWrapKeys is the same key of the volume key a rotation is
+	// moving to, between its add and retire phases (HolderFolders.NextWrapKey).
+	holderNextWrapKeys map[string][]byte
+
 	// storageFacts is the attested storage statement per container (OID
 	// 6.2, oids.WorkloadStorage): what the manager attached, never what the
 	// app claims. Empty for a plain volume.
@@ -805,6 +809,7 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 		attestationTokens:  make(map[string]string),
 		sovereignBranches:  make(map[string][]byte),
 		holderWrapKeys:     make(map[string][]byte),
+		holderNextWrapKeys: make(map[string][]byte),
 		directBranches:     make(map[string][]byte),
 		directDomains:      make(map[string][]string),
 		storageFacts:       make(map[string]string),
@@ -2274,6 +2279,7 @@ func (l *Launcher) Unload(ctx context.Context, name string) error {
 	delete(l.oidExts, name)
 	delete(l.sovereignBranches, name)
 	delete(l.holderWrapKeys, name)
+	delete(l.holderNextWrapKeys, name)
 	delete(l.storageFacts, name)
 	l.freezeMu.Lock()
 	delete(l.configAPI, name)
@@ -2507,6 +2513,11 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 				return fmt.Errorf("launcher: rotate add: backup repository password: %w", err)
 			}
 		}
+		// Holders' keys are wrapped under a key of the app key too: the manager
+		// wraps them under the new one before the platform moves to it.
+		if err := l.addHolderWrapKey(req.Name, oldDEK, newDEK); err != nil {
+			return fmt.Errorf("launcher: rotate add: %w", err)
+		}
 		// The new handle is now a live keyslot; reflect it as the volume's
 		// attested key origin (OID 3.4) for the running app.
 		l.volumeEncryption[req.Name] = newOrigin
@@ -2529,6 +2540,7 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		if err := l.volMgr.RemoveKey(req.Name, oldDEK); err != nil {
 			return fmt.Errorf("launcher: rotate retire: %w", err)
 		}
+		l.retireHolderWrapKey(req.Name)
 		l.log.Info("volume key rotation: old slot retired", zap.String("name", req.Name), zap.String("old_handle", req.OldHandle))
 		return nil
 

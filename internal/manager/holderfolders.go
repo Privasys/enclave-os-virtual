@@ -387,6 +387,11 @@ func (s *Server) mintHolderCapability(w http.ResponseWriter, r *http.Request, co
 		s.jsonError(w, http.StatusForbidden, "this request was made for another holder")
 		return
 	}
+	// A key rotation waits for the mints under way and a mint sees either
+	// none or all of it (holderrewrap.go). Taken before the folder lock, as
+	// the rotation does.
+	s.holderKeys.RLock()
+	defer s.holderKeys.RUnlock()
 	// A writable open cannot become read-only in place, here as on the open
 	// path: a writable fd the app already holds would survive the read-only
 	// bind. The folder must be closed (which ends whatever holds its files)
@@ -447,9 +452,9 @@ func (s *Server) mintHolderCapability(w http.ResponseWriter, r *http.Request, co
 		s.releaseHolderBind(hf, holderKey)
 	}
 	capID := newCapabilityID()
-	wrapped := ""
+	wrapped, nextWrapped := "", ""
 	if unattended {
-		wrapped, err = wrapKey(hf.WrapKey, raw, holderKey+"|"+capID)
+		wrapped, nextWrapped, err = wrapStoredKey(hf, raw, holderKey, capID)
 		if err != nil {
 			relock()
 			s.jsonError(w, http.StatusInternalServerError, "the key could not be wrapped")
@@ -457,7 +462,7 @@ func (s *Server) mintHolderCapability(w http.ResponseWriter, r *http.Request, co
 		}
 	}
 	containerPath := path.Join(holderContainerMount, holders.Dir, holderKey)
-	_, g, err := s.caps.resolveHolder(body.Nonce, capID, map[string]string{"path": containerPath}, holderKey, keyID, wrapped, unattended)
+	_, g, err := s.caps.resolveHolder(body.Nonce, capID, map[string]string{"path": containerPath}, holderKey, keyID, wrapped, nextWrapped, unattended)
 	if err != nil {
 		relock()
 		s.jsonError(w, http.StatusNotFound, err.Error())
@@ -701,7 +706,7 @@ func (s *Server) handleResourceOpen(w http.ResponseWriter, r *http.Request) {
 		s.askHolder(w, name, appID, resource, body.Subject, decl)
 		return
 	}
-	raw, err := unwrapKey(hf.WrapKey, g.WrappedKey, g.HolderKey+"|"+g.CapabilityID)
+	raw, err := openStoredKey(hf, g)
 	if err != nil {
 		s.log.Error("holder key unwrap", zap.String("container", name), zap.String("holder", g.HolderKey), zap.Error(err))
 		s.jsonError(w, http.StatusInternalServerError, "the stored key could not be unwrapped")

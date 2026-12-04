@@ -117,6 +117,9 @@ type capabilityGrant struct {
 	KeyID      string `json:"key_id,omitempty"`
 	Unattended bool   `json:"unattended,omitempty"`
 	WrappedKey string `json:"wrapped_key,omitempty"`
+	// NextWrappedKey is the same key under the volume key a rotation is
+	// moving to (holderrewrap.go), until that rotation is retired.
+	NextWrappedKey string `json:"next_wrapped_key,omitempty"`
 }
 
 func (g *capabilityGrant) usable() bool {
@@ -889,7 +892,7 @@ const resourceAppSelf = "self"
 // resolveHolder records an app_storage approval: the outcome plus the
 // holder folder's name, the kernel's key identifier and, when the app works
 // unattended, the holder's key wrapped under the app's DEK branch.
-func (b *capabilityBroker) resolveHolder(nonce, capabilityID string, result map[string]string, holderKey, keyID, wrapped string, unattended bool) (*capabilityPending, *capabilityGrant, error) {
+func (b *capabilityBroker) resolveHolder(nonce, capabilityID string, result map[string]string, holderKey, keyID, wrapped, nextWrapped string, unattended bool) (*capabilityPending, *capabilityGrant, error) {
 	p, g, err := b.resolve(nonce, "approved", capabilityID, result)
 	if err != nil {
 		return nil, nil, err
@@ -898,6 +901,7 @@ func (b *capabilityBroker) resolveHolder(nonce, capabilityID string, result map[
 	g.HolderKey = holderKey
 	g.KeyID = keyID
 	g.WrappedKey = wrapped
+	g.NextWrappedKey = nextWrapped
 	g.Unattended = unattended
 	key := grantKey(p.appID, p.resource, p.subject)
 	b.mu.Unlock()
@@ -977,6 +981,7 @@ func (b *capabilityBroker) revoke(appID, key string) {
 	}
 	g.Status = "revoked"
 	g.WrappedKey = ""
+	g.NextWrappedKey = ""
 	g.KeyID = ""
 	g.At = time.Now().UTC()
 	b.mu.Unlock()

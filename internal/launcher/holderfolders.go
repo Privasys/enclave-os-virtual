@@ -65,6 +65,11 @@ type HolderFolders struct {
 	// WrapKey is the key that wraps holder keys for this app (32 bytes),
 	// derived from the DEK branch. Never the DEK.
 	WrapKey []byte
+	// NextWrapKey is the one of the volume key a rotation is moving to, from
+	// its add phase until it is retired or the app is loaded again; nil
+	// otherwise. Until then either key may be the one the next load gets, so
+	// a holder's key is kept under both.
+	NextWrapKey []byte
 }
 
 // declaresAppStorage reports whether a manifest declares holder folders.
@@ -89,7 +94,7 @@ func HolderPaths(name string) (mount, exposed string) {
 // vault-backed encrypted volume.
 func (l *Launcher) HolderFolders(name string) (HolderFolders, error) {
 	l.mu.RLock()
-	wrap := l.holderWrapKeys[name]
+	wrap, next := l.holderWrapKeys[name], l.holderNextWrapKeys[name]
 	decls := l.resourceDecls[name]
 	l.mu.RUnlock()
 	if !declaresAppStorage(decls) {
@@ -99,7 +104,50 @@ func (l *Launcher) HolderFolders(name string) (HolderFolders, error) {
 		return HolderFolders{}, fmt.Errorf("launcher: container %q has no vault-backed encrypted volume; holder folders require one", name)
 	}
 	mount, exposed := HolderPaths(name)
-	return HolderFolders{Mount: mount, Exposed: exposed, WrapKey: append([]byte(nil), wrap...)}, nil
+	return HolderFolders{Mount: mount, Exposed: exposed, WrapKey: append([]byte(nil), wrap...), NextWrapKey: append([]byte(nil), next...)}, nil
+}
+
+// holderWrapKey derives the key that wraps an app's holder keys from the
+// holder branch of its volume key.
+func holderWrapKey(branch []byte, appIDHex string) ([]byte, error) {
+	wrap, err := hkdf.Key(sha256.New, branch, nil, holderFolderInfo+"|wrap|"+appIDHex, 32)
+	if err != nil {
+		return nil, fmt.Errorf("launcher: derive wrap key: %w", err)
+	}
+	return wrap, nil
+}
+
+// addHolderWrapKey records, in a rotation's add phase, the wrap keys of the
+// volume key being left and of the one being moved to. Nothing for an app
+// without holder folders. Must be called with l.mu held.
+func (l *Launcher) addHolderWrapKey(name, oldKeyHex, newKeyHex string) error {
+	if len(l.holderWrapKeys[name]) == 0 {
+		return nil
+	}
+	oldBranch, newBranch := deriveHolderBranch(oldKeyHex), deriveHolderBranch(newKeyHex)
+	if oldBranch == nil || newBranch == nil {
+		return fmt.Errorf("launcher: no holder branch from the volume key of %q", name)
+	}
+	appIDHex := hex.EncodeToString(l.appIDs[name])
+	oldWrap, err := holderWrapKey(oldBranch, appIDHex)
+	if err != nil {
+		return err
+	}
+	newWrap, err := holderWrapKey(newBranch, appIDHex)
+	if err != nil {
+		return err
+	}
+	l.holderWrapKeys[name], l.holderNextWrapKeys[name] = oldWrap, newWrap
+	return nil
+}
+
+// retireHolderWrapKey drops the wrap key of the volume key a rotation has
+// left. Must be called with l.mu held.
+func (l *Launcher) retireHolderWrapKey(name string) {
+	if next := l.holderNextWrapKeys[name]; len(next) > 0 {
+		l.holderWrapKeys[name] = next
+		delete(l.holderNextWrapKeys, name)
+	}
 }
 
 // HostUID maps a uid inside the container to the host uid that owns its
@@ -131,11 +179,7 @@ func (l *Launcher) enableHolderFolders(name string, decls []ResourceDecl, branch
 	if err := holders.EnsureView(exposed, mount); err != nil {
 		return nil, fmt.Errorf("launcher: holder view for %q: %w", name, err)
 	}
-	wrap, err := hkdf.Key(sha256.New, branch, nil, holderFolderInfo+"|wrap|"+appIDHex, 32)
-	if err != nil {
-		return nil, fmt.Errorf("launcher: derive wrap key: %w", err)
-	}
-	return wrap, nil
+	return holderWrapKey(branch, appIDHex)
 }
 
 // storageFact is the value of oids.WorkloadStorage for a container: empty

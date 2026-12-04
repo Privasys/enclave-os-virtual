@@ -57,6 +57,27 @@ func SetHolderFoldersForTest(l *Launcher, name string, decls []ResourceDecl, wra
 	l.holderWrapKeys[name] = wrap
 }
 
+// RotateHolderKeyForTest does to name's holder wrap keys what the add phase
+// of a rotation from oldKeyHex to newKeyHex does, and, with retire, what its
+// retire phase does after it.
+func RotateHolderKeyForTest(l *Launcher, name, oldKeyHex, newKeyHex string, retire bool) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if retire {
+		l.retireHolderWrapKey(name)
+		return nil
+	}
+	return l.addHolderWrapKey(name, oldKeyHex, newKeyHex)
+}
+
+// HolderWrapKeyForTest is the wrap key a load of name with the volume key
+// keyHex derives.
+func HolderWrapKeyForTest(l *Launcher, name, keyHex string) ([]byte, error) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return holderWrapKey(deriveHolderBranch(keyHex), hex.EncodeToString(l.appIDs[name]))
+}
+
 // RegisterContainerIdentityForTest gives name an image digest, an app id and
 // a container token, as a load leaves them, so identity minting and the
 // container-token routes work without a task.

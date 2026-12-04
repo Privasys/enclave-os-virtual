@@ -123,7 +123,7 @@ func TestCapabilityResultAfterHolderMintAndWithoutIt(t *testing.T) {
 	p, _ := s.caps.create("ctr-a", "app1", resourceAppSelf, "sub", decl)
 
 	// The mint settles it (what mintHolderCapability records, in short).
-	if _, _, err := s.caps.resolveHolder(p.Nonce, "cap-7", map[string]string{"path": "/data/holders/x"}, "x", "k", "", true); err != nil {
+	if _, _, err := s.caps.resolveHolder(p.Nonce, "cap-7", map[string]string{"path": "/data/holders/x"}, "x", "k", "", "", true); err != nil {
 		t.Fatal(err)
 	}
 	post := func(body, container string) int {

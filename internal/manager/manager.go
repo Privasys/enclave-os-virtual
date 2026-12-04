@@ -241,6 +241,9 @@ type Server struct {
 	// listeners on GET /api/v1/resources/events.
 	holdersOpen *holderState
 	events      *eventHub
+	// holderKeys is held shared by a mint and alone while a volume key
+	// rotation re-wraps the holders' keys (holderrewrap.go).
+	holderKeys sync.RWMutex
 
 	// surfaces maps lowercased Hostname → *surfaces.Surfaces: what the app
 	// declared it serves in the CLEAR on the gateway-terminated leg (its
@@ -1570,6 +1573,25 @@ func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
 			zap.String("name", name), zap.String("phase", string(req.Phase)), zap.Error(err))
 		s.jsonError(w, http.StatusBadGateway, err.Error())
 		return
+	}
+	// The holders' keys follow the volume key. Before the replay moves: a
+	// failure here leaves everything on the old key, which still opens all.
+	switch req.Phase {
+	case launcher.RotatePhaseAdd:
+		if err := s.rewrapHolderKeys(name); err != nil {
+			s.log.Error("volume key rotation: holder keys not wrapped under the new key",
+				zap.String("name", name), zap.Error(err))
+			s.jsonError(w, http.StatusInternalServerError,
+				"new key added, but the holders' folder keys could not be moved to it; do not retire the old key: "+err.Error())
+			return
+		}
+	case launcher.RotatePhaseRetire:
+		// The old slot is gone and every key is held under the new one: what
+		// is left is dropping the old copies.
+		if err := s.rewrapHolderKeys(name); err != nil {
+			s.log.Warn("volume key rotation: a holder key's old copy is still recorded",
+				zap.String("name", name), zap.Error(err))
+		}
 	}
 	// After add (both keys open the volume) or renew (the new handle holds the
 	// same key), the replay can safely move to the new handle. If it cannot be
