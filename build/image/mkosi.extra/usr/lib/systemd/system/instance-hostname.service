@@ -1,7 +1,8 @@
 [Unit]
 Description=Enclave OS — machine name from instance metadata (data only)
 Documentation=https://github.com/Privasys/enclave-os-virtual
-After=network-online.target
+# /data holds the registered name, used when the metadata does not answer.
+After=network-online.target data.mount
 Wants=network-online.target
 Before=manager-bootstrap.service manager.service caddy.service
 

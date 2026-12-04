@@ -13,23 +13,57 @@
 # ever goes where the manager itself would talk.
 set -euo pipefail
 
-MD=http://metadata.google.internal/computeMetadata/v1/instance
+# By address: at boot the name may not resolve yet.
+MD=http://169.254.169.254/computeMetadata/v1/instance
+ENV_FILE=/data/manager.env
+NAME_RE='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
 
 md() { curl -sf --connect-timeout 2 --max-time 5 -H "Metadata-Flavor: Google" "$MD/$1" 2>/dev/null || true; }
 
+# md_wait is md, asked again while nothing answers. An answer that the key does
+# not exist (curl exit 22) is final.
+md_wait() {
+	local i rc out
+	for i in 1 2 3 4 5; do
+		rc=0
+		out=$(curl -sf --connect-timeout 2 --max-time 5 -H "Metadata-Flavor: Google" "$MD/$1" 2>/dev/null) || rc=$?
+		if [ "$rc" = 0 ]; then printf '%s' "$out"; fi
+		if [ "$rc" = 0 ] || [ "$rc" = 22 ]; then return 0; fi
+		if [ "$i" != 5 ]; then sleep 2; fi
+	done
+}
+
 env_get() { # a value from /data/manager.env, never sourced
-	[ -r /data/manager.env ] || return 0
-	grep -E "^$1=" /data/manager.env | tail -1 | cut -d= -f2- | tr -d '\r'
+	[ -r "$ENV_FILE" ] || return 0
+	{ grep -E "^$1=" "$ENV_FILE" || true; } | tail -1 | cut -d= -f2- | tr -d '\r'
+}
+
+# registered_name is the name this enclave registered under: the control plane
+# stored it as PLATFORM_HOSTNAME=<name>.<HOSTNAME_SUFFIX>.
+registered_name() {
+	local host suffix
+	host=$(env_get PLATFORM_HOSTNAME)
+	suffix=$(env_get HOSTNAME_SUFFIX)
+	if [ -n "$suffix" ] && [[ "$host" == *".$suffix" ]]; then
+		printf '%s' "${host%".$suffix"}"
+	fi
 }
 
 case "${1:-}" in
 hostname)
-	name=$(md attributes/machine-name)
-	if [[ "$name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+	# The manager derives the name its certificate answers for from this
+	# one, so a boot without metadata keeps the registered name.
+	name=$(md_wait attributes/machine-name)
+	from=metadata
+	if ! [[ "$name" =~ $NAME_RE ]]; then
+		name=$(registered_name)
+		from=registration
+	fi
+	if [[ "$name" =~ $NAME_RE ]]; then
 		hostname "$name"
-		echo "hostname: $name"
+		echo "hostname: $name (from $from)"
 	else
-		echo "machine-name metadata absent or not a DNS label; hostname left as $(hostname)"
+		echo "WARNING: no usable machine name in metadata or registration; hostname left as $(hostname)"
 	fi
 	;;
 checkin)
