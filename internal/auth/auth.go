@@ -22,7 +22,8 @@
 //
 // If the claim is present, load/unload operations are restricted to
 // the listed containers. If absent, all operations are permitted
-// (implicit trust from the signing key holder).
+// (implicit trust from the signing key holder). A claim that is present but
+// is not a list of such objects refuses the token: it never reads as absent.
 package auth
 
 import (

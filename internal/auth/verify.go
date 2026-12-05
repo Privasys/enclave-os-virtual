@@ -130,7 +130,10 @@ func (v *Verifier) Verify(tokenStr string, rule AudienceRule) (*Claims, error) {
 	if _, ok := raw[ApprovalClaim]; ok {
 		return nil, errors.New("auth: a vault approval is not a bearer")
 	}
-	c := v.claimsOf(raw)
+	c, err := v.claimsOf(raw)
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(c.Sub) == "" {
 		return nil, errors.New("auth: token names no subject")
 	}
@@ -151,7 +154,11 @@ func (v *Verifier) VerifyApprovalToken(tokenStr string) (map[string]interface{},
 	if err != nil {
 		return nil, err
 	}
-	if err := v.PlatformAudience()(v.claimsOf(raw)); err != nil {
+	c, err := v.claimsOf(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := v.PlatformAudience()(c); err != nil {
 		return nil, err
 	}
 	return raw, nil
@@ -240,7 +247,7 @@ func (v *Verifier) verifySigned(tokenStr string) (map[string]interface{}, error)
 }
 
 // claimsOf reads the typed claims out of verified raw claims.
-func (v *Verifier) claimsOf(raw map[string]interface{}) *Claims {
+func (v *Verifier) claimsOf(raw map[string]interface{}) (*Claims, error) {
 	c := &Claims{
 		Roles:       collectRoles(raw, v.oidc.RoleClaim),
 		Wallet:      isTrue(raw["wallet"]),
@@ -257,10 +264,44 @@ func (v *Verifier) claimsOf(raw map[string]interface{}) *Claims {
 		c.Exp = time.Unix(int64(exp), 0)
 	}
 	if containers, ok := raw["containers"]; ok {
-		data, _ := json.Marshal(containers)
-		_ = json.Unmarshal(data, &c.Containers)
+		list, err := containersClaim(containers)
+		if err != nil {
+			return nil, err
+		}
+		c.Containers = list
 	}
-	return c
+	return c, nil
+}
+
+// containersClaim reads a "containers" claim that is present. It must be a
+// list of permission objects; anything else (a string, a number, null, a list
+// holding anything but objects) refuses the token, because a nil list means
+// "every container" and an unreadable limit must never widen to that. An
+// empty list stays a limit that permits nothing.
+func containersClaim(v interface{}) ([]ContainerPermission, error) {
+	items, ok := v.([]interface{})
+	if !ok {
+		return nil, errors.New("auth: the containers claim is not a list")
+	}
+	list := make([]ContainerPermission, 0, len(items))
+	for _, it := range items {
+		obj, ok := it.(map[string]interface{})
+		if !ok {
+			return nil, errors.New("auth: the containers claim holds an entry that is not an object")
+		}
+		var p ContainerPermission
+		for key, dst := range map[string]*string{"name": &p.Name, "digest": &p.Digest} {
+			if f, present := obj[key]; present {
+				s, ok := f.(string)
+				if !ok {
+					return nil, fmt.Errorf("auth: the containers claim has a %s that is not a string", key)
+				}
+				*dst = s
+			}
+		}
+		list = append(list, p)
+	}
+	return list, nil
 }
 
 // isTrue accepts boolean true or the string "true", the same rule as the
