@@ -169,6 +169,7 @@ func Setup(log *zap.Logger) error {
 			}
 		}
 	}
+	checkSourceFilters(log)
 	if err := writeResolvConf(); err != nil {
 		return fmt.Errorf("network: resolv.conf: %w", err)
 	}
