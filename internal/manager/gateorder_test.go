@@ -61,6 +61,7 @@ func TestTheAppHostGatesRunInOrder(t *testing.T) {
 		t.Helper()
 		r := httptest.NewRequest(method, "https://"+h0+path, nil)
 		r.Host = h0
+		r.RemoteAddr = "127.0.0.1:40000" // Caddy, on the host (bridgegate.go)
 		if tok != "" {
 			r.Header.Set("Authorization", "Bearer "+tok)
 		}

@@ -787,7 +787,7 @@ func (s *Server) handler() http.Handler {
 		setRouteLabel(r, r.Pattern)
 	})
 
-	return s.metricsMiddleware(s.sessionRelay.Middleware(dispatcher))
+	return s.metricsMiddleware(s.bridgeGate(s.sessionRelay.Middleware(dispatcher), mux))
 }
 
 // requireAuth wraps a handler with authentication.
