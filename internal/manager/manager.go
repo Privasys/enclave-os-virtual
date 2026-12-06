@@ -1180,7 +1180,9 @@ func (s *Server) handleLoadContainer(w http.ResponseWriter, r *http.Request) {
 			s.log.Warn("pre-load unload failed (continuing with load)",
 				zap.String("name", req.Name), zap.Error(err))
 		}
-		if _, err := s.launcher.Load(loadCtx, req); err != nil {
+		_, err := s.launcher.Load(loadCtx, req)
+		req.ClearPreparedKey()
+		if err != nil {
 			if errors.Is(context.Cause(loadCtx), launcher.ErrLoadCancelled) {
 				// Stopped on purpose: not a failure to report.
 				s.log.Info("load cancelled by a stop", zap.String("name", req.Name), zap.Error(err))

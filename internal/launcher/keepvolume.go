@@ -216,3 +216,8 @@ func (l *Launcher) keyMarginOf(name string) *KeyMargin {
 	}
 	return nil
 }
+
+// ClearPreparedKey drops the key PrepareReplace handed to the load, once the
+// load has used it, so it does not linger in a request kept for logs or a
+// retry.
+func (r *LoadRequest) ClearPreparedKey() { r.preparedKey = "" }

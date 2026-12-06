@@ -154,3 +154,11 @@ func TestStopChecksTheKeyAfterARotation(t *testing.T) {
 		t.Fatalf("rebuilt %v", p.rebuilds)
 	}
 }
+
+func TestClearPreparedKey(t *testing.T) {
+	req := LoadRequest{preparedKey: "k"}
+	req.ClearPreparedKey()
+	if req.preparedKey != "" {
+		t.Fatal("the prepared key stayed")
+	}
+}
