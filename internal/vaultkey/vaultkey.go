@@ -94,12 +94,6 @@ type Config struct {
 	// it). Must be dekSize bytes. Ignored when the handle already exists: the
 	// caller compares what comes back.
 	Material []byte
-	// V1Issuer and V1Audience are the OIDC issuer and audience of a v1
-	// constellation (one that cannot name its billing), from the control
-	// plane's constellation entry. Used only when a key leaves it for a v2
-	// constellation, to derive the source's interim billing id.
-	V1Issuer   string
-	V1Audience string
 }
 
 func (c Config) threshold() int {

@@ -58,12 +58,6 @@ type RotateBundle struct {
 	AttestationToken  string   `json:"attestation_token"`
 	MgmtURL           string   `json:"mgmt_url"`
 	EnclaveID         string   `json:"enclave_id"`
-	// SourceOIDCIssuer and SourceOIDCAudience are the OIDC issuer and audience
-	// of the constellation the header names, from the control plane's
-	// constellation entry. Needed only when it is v1 and the key moves to a
-	// v2 one (vaultkey.Config.V1Issuer).
-	SourceOIDCIssuer   string `json:"source_oidc_issuer,omitempty"`
-	SourceOIDCAudience string `json:"source_oidc_audience,omitempty"`
 }
 
 func (b *RotateBundle) validate(loc *vaultLocator) error {

@@ -11,9 +11,6 @@ package vaultkey
 // that moment, over the attested sessions it already uses for its shares, and
 // carries them to each target vault. Nothing is read from disk: a stale copy
 // would undo a policy update the owner made since.
-//
-// A v1 constellation (one that does not know GetVaultIdentity) keeps the v1
-// create, the grant alone, until it retires.
 
 import (
 	"context"
@@ -28,28 +25,22 @@ import (
 	"go.uber.org/zap"
 )
 
-// ErrV1Source is returned when a key would leave a v1 constellation for a v2
-// one without the source's issuer and audience, from which its interim
-// billing id is derived.
-var ErrV1Source = errors.New("vaultkey: the source constellation is v1 and the request names no issuer and audience for it")
-
 // constellation is what the vaults of one Config say about themselves.
 type constellation struct {
-	v1        bool
-	members   []string // sorted member ids; empty when v1
+	members   []string // sorted member ids
 	billingID string
 }
 
 func (c constellation) same(o constellation) bool {
-	return !c.v1 && !o.v1 && slices.Equal(c.members, o.members)
+	return slices.Equal(c.members, o.members)
 }
 
 // identify asks every vault of cfg for its identity. Every vault must answer:
 // routing a renewal on a partial view could take a move for an in-place
-// renewal. A constellation is v1 when every vault reports the request unknown.
+// renewal. Every vault must also know the request: v1 builds, which do not, are
+// no longer supported.
 func identify(ctx context.Context, cfg Config, opts vault.DialOptions) (constellation, error) {
 	var out constellation
-	unsupported := 0
 	billing := map[string]bool{}
 	for _, ep := range cfg.Endpoints {
 		c, err := dial(ctx, ep, opts)
@@ -60,8 +51,7 @@ func identify(ctx context.Context, cfg Config, opts vault.DialOptions) (constell
 		c.Close()
 		switch {
 		case err != nil && vault.IsUnsupported(err):
-			unsupported++
-			continue
+			return constellation{}, fmt.Errorf("vaultkey: %s is a v1 vault build, which is no longer supported", ep)
 		case err != nil:
 			return constellation{}, fmt.Errorf("vaultkey: identify %s: %w", ep, err)
 		}
@@ -76,10 +66,6 @@ func identify(ctx context.Context, cfg Config, opts vault.DialOptions) (constell
 		out.billingID = id.BillingID
 	}
 	switch {
-	case unsupported == len(cfg.Endpoints):
-		return constellation{v1: true}, nil
-	case unsupported > 0:
-		return constellation{}, fmt.Errorf("vaultkey: %d of %d vaults are v1; a constellation must be one build", unsupported, len(cfg.Endpoints))
 	case len(billing) != 1:
 		return constellation{}, errors.New("vaultkey: the vaults of one constellation report different billing configurations")
 	}
@@ -108,8 +94,7 @@ type carried struct {
 // fails the renewal closed, and it is retried later.
 //
 // billing is the source's billing id: the one identify read from every
-// source vault, or for a v1 source (which cannot name its billing) the
-// interim id derived from its issuer and audience.
+// source vault.
 func readCarried(ctx context.Context, cfg Config, opts vault.DialOptions, handle, billing string) (carried, error) {
 	type answer struct {
 		c      carried
@@ -186,31 +171,17 @@ func Rotate(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, ne
 	return resolveOrProvision(ctx, log, dst, newHandle, grant, imageDigest, appID, plan)
 }
 
-// planCarry decides how the next key is created on dst. nil: the v1 create.
+// planCarry decides how the next key is created on dst.
 func planCarry(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle string, imageDigest, appID []byte, inPlaceOK bool) (renewalFor, error) {
 	p, err := newRenewalPair(ctx, src, dst, imageDigest, appID)
 	if err != nil {
 		return nil, err
 	}
-	if err := p.identify(ctx, src, dst, false); err != nil {
+	if err := p.identify(ctx, src, dst); err != nil {
 		return nil, err
 	}
 	source, target := p.source, p.target
-	if target.v1 {
-		log.Info("target constellation is v1: the grant carries the policy", zap.String("handle", oldHandle))
-		return nil, nil
-	}
 	billing := source.billingID
-	if source.v1 {
-		// A v1 vault cannot name its billing. Its interim id is derived from
-		// its issuer and audience, which the control plane's constellation
-		// entry gives: the control plane also mints the grant that admits the
-		// key, so this trusts it with nothing it did not already decide.
-		if src.V1Issuer == "" || src.V1Audience == "" {
-			return nil, ErrV1Source
-		}
-		billing = vault.ImplicitBillingID(src.V1Issuer, src.V1Audience)
-	}
 	if inPlaceOK && source.same(target) {
 		return func([]byte) (*vault.Renewal, error) {
 			return &vault.Renewal{Predecessor: oldHandle}, nil
@@ -267,15 +238,11 @@ func newRenewalPair(ctx context.Context, src, dst Config, imageDigest, appID []b
 	return &renewalPair{srcOpts: srcOpts, dstOpts: dstOpts}, nil
 }
 
-// identify asks both constellations who they are, the target first. A v1
-// target is not followed by the source unless needSource.
-func (p *renewalPair) identify(ctx context.Context, src, dst Config, needSource bool) error {
+// identify asks both constellations who they are, the target first.
+func (p *renewalPair) identify(ctx context.Context, src, dst Config) error {
 	var err error
 	if p.target, err = identify(ctx, dst, p.dstOpts); err != nil {
 		return err
-	}
-	if p.target.v1 && !needSource {
-		return nil
 	}
 	p.source, err = identify(ctx, src, p.srcOpts)
 	return err
@@ -312,13 +279,11 @@ func RetirePredecessor(ctx context.Context, log *zap.Logger, src, dst Config, ol
 	// Only in place: a vault retires only a generation it can see superseded
 	// on itself (formats §9.1). After a move the old generation expires on its
 	// own constellation, or goes when that constellation retires.
-	if err := p.identify(ctx, src, dst, true); err != nil {
+	if err := p.identify(ctx, src, dst); err != nil {
 		return fmt.Errorf("%w: %v", ErrNotRetired, err)
 	}
 	srcOpts, dstOpts, source, target := p.srcOpts, p.dstOpts, p.source, p.target
 	switch {
-	case target.v1 || source.v1:
-		return fmt.Errorf("%w: a v1 constellation does not retire keys", ErrNotRetired)
 	case !source.same(target):
 		return fmt.Errorf("%w: the key moved; %q expires on its own constellation", ErrNotRetired, oldHandle)
 	}
@@ -381,7 +346,7 @@ func holds(ctx context.Context, endpoint string, opts vault.DialOptions, handle 
 }
 
 // retireOn deletes the predecessor on one source vault (RetireKey; a
-// predecessor already gone is success). A v1 vault does not know the request.
+// predecessor already gone is success).
 func retireOn(ctx context.Context, endpoint string, opts vault.DialOptions, oldHandle, newHandle string, members []string) error {
 	c, err := dial(ctx, endpoint, opts)
 	if err != nil {

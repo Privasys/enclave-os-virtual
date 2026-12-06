@@ -2393,12 +2393,6 @@ type RotateRequest struct {
 	VaultEndpoints         []string `json:"vault_endpoints,omitempty"`
 	VaultMrenclave         string   `json:"vault_mrenclave,omitempty"`
 	VaultAttestationServer string   `json:"vault_attestation_server,omitempty"`
-	// The OLD constellation's OIDC issuer and audience, from the control
-	// plane's constellation entry. Needed only when it is v1 and the key moves
-	// to a v2 constellation (vaultkey.Config.V1Issuer).
-	VaultOIDCIssuer   string `json:"vault_oidc_issuer,omitempty"`
-	VaultOIDCAudience string `json:"vault_oidc_audience,omitempty"`
-
 	// Vault addressing for the NEW handle. Empty = same constellation as the old
 	// (intra-constellation KEK rotation). Set to a DIFFERENT constellation to
 	// migrate the volume key across constellations without re-encrypting data
@@ -2472,7 +2466,6 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		}
 	}
 	oldCfg := mkCfg(req.VaultEndpoints, req.VaultMrenclave, req.VaultAttestationServer)
-	oldCfg.V1Issuer, oldCfg.V1Audience = req.VaultOIDCIssuer, req.VaultOIDCAudience
 	// The new handle's constellation: distinct fields when migrating across
 	// constellations, else the same set as the old (intra-constellation rotate).
 	newEndpoints, newMre, newAtt := req.NewVaultEndpoints, req.NewVaultMrenclave, req.NewVaultAttestationServer

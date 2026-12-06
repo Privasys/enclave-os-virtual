@@ -224,71 +224,37 @@ func TestMoveRefusesAnotherBillingConfiguration(t *testing.T) {
 	}
 }
 
-func TestV1TargetKeepsTheGrantCreate(t *testing.T) {
-	vs := map[string]*fakeVault{"a": {v1: true}, "b": {v1: true}}
-	fleet(t, vs)
-	c := cfgOf("a", "b")
-	if _, _, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", "g", material, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if r, ok := vs["a"].created["k/v2"]; !ok || r != nil {
-		t.Fatalf("v1 create = %+v, %v", r, ok)
-	}
-}
-
 func v1Source() *fakeVault {
 	v := source("")
 	v.v1 = true
 	return v
 }
 
-func TestV1SourceWithoutIssuerIsRefused(t *testing.T) {
+// v1 vault builds (no GetVaultIdentity) are no longer supported: a renewal
+// whose target or source is one is refused, and nothing is created.
+func TestV1TargetIsRefused(t *testing.T) {
+	vs := map[string]*fakeVault{"a": {v1: true}, "b": {v1: true}}
+	fleet(t, vs)
+	c := cfgOf("a", "b")
+	_, _, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", "g", material, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "v1 vault build") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(vs["a"].created) != 0 || len(vs["b"].created) != 0 {
+		t.Fatalf("created on a v1 target: %v %v", vs["a"].created, vs["b"].created)
+	}
+}
+
+func TestV1SourceIsRefused(t *testing.T) {
 	vs := map[string]*fakeVault{"a": v1Source(), "b": v1Source(), "x": {member: "n1", billing: "b1"}, "y": {member: "n2", billing: "b1"}}
 	fleet(t, vs)
 	_, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil)
-	if !errors.Is(err, ErrV1Source) {
+	if err == nil || !strings.Contains(err.Error(), "v1 vault build") {
 		t.Fatalf("err = %v", err)
 	}
-}
-
-// Security: a missing issuer or audience refuses the move; no id is derived
-// from an empty string and nothing is created.
-func TestV1SourceWithHalfTheIssuerIsRefused(t *testing.T) {
-	for _, half := range [][2]string{{"https://privasys.id", ""}, {"", "privasys-platform-test"}} {
-		vs := map[string]*fakeVault{"a": v1Source(), "b": v1Source(), "x": {member: "n1", billing: "b1"}, "y": {member: "n2", billing: "b1"}}
-		fleet(t, vs)
-		src := cfgOf("a", "b")
-		src.V1Issuer, src.V1Audience = half[0], half[1]
-		_, _, _, err := Rotate(context.Background(), zap.NewNop(), src, cfgOf("x", "y"), "k/v1", "k/v2", "g", nil, nil)
-		if !errors.Is(err, ErrV1Source) || len(vs["x"].created) != 0 {
-			t.Fatalf("%q: err = %v, created = %v", half, err, vs["x"].created)
-		}
-	}
-}
-
-func TestV1SourceCarriesTheDerivedBillingID(t *testing.T) {
-	dev := vault.ImplicitBillingID("https://privasys.id", "privasys-platform-test")
-	vs := map[string]*fakeVault{"a": v1Source(), "b": v1Source(), "x": {member: "n1", billing: dev}, "y": {member: "n2", billing: dev}}
-	fleet(t, vs)
-	src := cfgOf("a", "b")
-	src.V1Issuer, src.V1Audience = "https://privasys.id", "privasys-platform-test"
-	if _, _, err := Renew(context.Background(), zap.NewNop(), src, cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	r := vs["x"].created["k/v2"]
-	if r == nil || r.SourceBillingID != dev || string(r.Policy) != policy || r.PolicyVersion != 7 {
-		t.Fatalf("carried create = %+v", r)
-	}
-}
-
-func TestV1DevSourceCannotMoveIntoProd(t *testing.T) {
-	prod := vault.ImplicitBillingID("https://privasys.id", "privasys-platform")
-	vs := map[string]*fakeVault{"a": v1Source(), "b": v1Source(), "x": {member: "n1", billing: prod}, "y": {member: "n2", billing: prod}}
-	fleet(t, vs)
-	src := cfgOf("a", "b")
-	src.V1Issuer, src.V1Audience = "https://privasys.id", "privasys-platform-test"
-	if _, _, err := Renew(context.Background(), zap.NewNop(), src, cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil); err == nil {
-		t.Fatal("a dev key moved into prod")
+	_, _, _, err = Rotate(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", nil, nil)
+	if err == nil || len(vs["x"].created) != 0 || len(vs["y"].created) != 0 {
+		t.Fatalf("rotate from a v1 source: err = %v, created = %v %v", err, vs["x"].created, vs["y"].created)
 	}
 }
 
