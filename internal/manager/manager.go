@@ -1106,6 +1106,13 @@ func (s *Server) handleLoadContainer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The request's own shape (no host mounts among it), refused here with a
+	// 400 before any pull or volume work; Load checks it again.
+	if err := req.Validate(); err != nil {
+		s.jsonError(w, http.StatusBadRequest, "invalid load request: "+err.Error())
+		return
+	}
+
 	// One concrete name under the app domain, refused here so the control
 	// plane sees it; the launcher checks it again, with who holds it.
 	if err := s.launcher.ValidateLoadHostname(req.Hostname); err != nil {

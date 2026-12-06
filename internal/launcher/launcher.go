@@ -203,7 +203,8 @@ type LoadRequest struct {
 	// Port is the container's listening port.
 	Port int `json:"port"`
 
-	// Volumes is a list of "host:container" mount paths.
+	// Volumes must be empty: a load request mounts no host path (Validate).
+	// Kept so a request naming one is refused rather than silently dropped.
 	Volumes []string `json:"volumes,omitempty"`
 
 	// Command overrides the container's default entrypoint.
@@ -418,6 +419,13 @@ func (r *LoadRequest) Validate() error {
 	}
 	if r.Port <= 0 || r.Port > 65535 {
 		return fmt.Errorf("port must be 1-65535, got %d", r.Port)
+	}
+	if len(r.Volumes) > 0 {
+		// A load request mounts nothing from the host. No disk is assigned to a
+		// deployment, so nothing could say which host path a request may have,
+		// and a bind of another app's volume, /data or / would hand it over.
+		// The container's own /data is added by the runtime after this check.
+		return fmt.Errorf("volume %q: a load request mounts no host path", r.Volumes[0])
 	}
 	if r.Port == reservedHostPort {
 		return fmt.Errorf("port %d is reserved for the platform; the app must "+

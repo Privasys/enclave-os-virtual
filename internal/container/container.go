@@ -745,7 +745,8 @@ func (m *Manager) Create(ctx context.Context, spec manifest.Container, img clien
 		}}, userns)))
 	}
 
-	// Volume bind mounts (format: "host:container[:ro|rw]").
+	// Volume bind mounts (format: "host:container[:ro|rw]"): only the ones the
+	// runtime adds itself (the app's own /data); a load request names none.
 	if len(spec.Volumes) > 0 {
 		mounts := make([]specs.Mount, 0, len(spec.Volumes))
 		for _, v := range spec.Volumes {
@@ -756,6 +757,11 @@ func (m *Manager) Create(ctx context.Context, spec manifest.Container, img clien
 			mountOpts := "rw"
 			if len(parts) == 3 {
 				mountOpts = parts[2]
+			}
+			// One mode word, never a list: no option such as suid or dev can
+			// ride in on a volume string.
+			if mountOpts != "ro" && mountOpts != "rw" {
+				return nil, fmt.Errorf("container: volume %q: mode must be ro or rw", v)
 			}
 			mounts = append(mounts, specs.Mount{
 				Destination: parts[1],
