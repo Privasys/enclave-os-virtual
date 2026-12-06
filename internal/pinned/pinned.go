@@ -57,7 +57,7 @@ var profiles = map[string]Settings{
 		ManagerRole:       "privasys-platform-test:manager",
 		MonitoringRole:    "privasys-platform-test:monitoring",
 		AttestationServer: "https://as.privasys.org/verify",
-		MgmtURLs:          []string{"https://api-test.developer.privasys.org", "https://api.developer.test.privasys.org"},
+		MgmtURLs:          []string{"https://api.developer.test.privasys.org"},
 		AppDomain:         "apps.test.privasys.org",
 	},
 }

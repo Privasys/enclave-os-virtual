@@ -170,13 +170,18 @@ func TestBundleWithoutAttestationServerKeepsTheHeaders(t *testing.T) {
 	}
 }
 
-// On a dev image the header may name either pinned control plane; it is kept.
-func TestDevHeaderKeepsEitherPinnedControlPlane(t *testing.T) {
+// On a dev image the header names the pinned test control plane, and it is
+// kept. The retired test hostname is no longer pinned: a header naming it is
+// replaced by the pinned one, as for any other name.
+func TestDevHeaderKeepsThePinnedControlPlane(t *testing.T) {
 	withProfile(t, "dev")
-	for _, u := range []string{"https://api-test.developer.privasys.org", "https://api.developer.test.privasys.org"} {
-		loc, err := parseLocator(locatorBlob(t, func(l *vaultLocator) { l.MgmtURL = u }))
-		if err != nil || loc.MgmtURL != u {
-			t.Fatalf("%q -> %+v %v", u, loc, err)
-		}
+	const pinned = "https://api.developer.test.privasys.org"
+	loc, err := parseLocator(locatorBlob(t, func(l *vaultLocator) { l.MgmtURL = pinned }))
+	if err != nil || loc.MgmtURL != pinned {
+		t.Fatalf("pinned -> %+v %v", loc, err)
+	}
+	loc, err = parseLocator(locatorBlob(t, func(l *vaultLocator) { l.MgmtURL = "https://api-test.developer.privasys.org" }))
+	if err != nil || loc.MgmtURL != pinned {
+		t.Fatalf("retired name -> %+v %v; want it replaced by %s", loc, err, pinned)
 	}
 }
