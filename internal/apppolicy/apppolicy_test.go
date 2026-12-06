@@ -1,6 +1,8 @@
 package apppolicy
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,7 +51,7 @@ func (f *fakeIdP) approve(t *testing.T, sub string, docJSON string) string {
 		"amr":      []interface{}{"webauthn"},
 		"nonce":    nonce,
 		"exp":      float64(exp),
-		"vault_op": Binding(HandleFor(doc.AppID), DocumentDigest([]byte(docJSON)), doc.Seq, nonce, exp),
+		"vault_op": mustBindingV2(t, HandleFor(doc.AppID), DocumentDigest([]byte(docJSON)), doc.Seq, "oidc:0:"+sub, nonce, exp),
 	}
 	return token
 }
@@ -286,18 +288,6 @@ func TestConstellationIsPinnedAndKept(t *testing.T) {
 	}
 }
 
-// The identity provider puts the binding in `vault_op` as unpadded base64url.
-// The fake above mints its tokens with Binding itself, so it cannot catch a
-// change of encoding: this vector comes from the identity provider's own
-// computation.
-func TestBindingMatchesTheIdentityProvider(t *testing.T) {
-	got := Binding("app:f36925ff3553469987f9908a2d530ff7:policy",
-		"d14a59e695616fe837847654828bcbd8e8e56bdc8512077f39d213814bd53a45", 1, "bm9uY2U", 1793116800)
-	if want := "4MoJ5Gksw4iT95c430SJJiI9MVWR9u64HPnp4yL9p24"; got != want {
-		t.Fatalf("Binding = %s, want the identity provider's %s", got, want)
-	}
-}
-
 func TestValidateDomains(t *testing.T) {
 	ok := [][]string{nil, {"app.example.com"}, {"a.example.com", "b-2.example.org"}}
 	for _, d := range ok {
@@ -441,5 +431,40 @@ func TestTheFirstDocumentNeedsAnOwner(t *testing.T) {
 	}
 	if _, _, err := s.Accept(envelope(t, doc, idp.approve(t, "owner-2", doc)), testApp, testOwners); err != nil {
 		t.Fatalf("an owner's first policy was refused: %v", err)
+	}
+}
+
+func mustBindingV2(t *testing.T, handle, target string, seq uint64, approver, nonce string, exp int64) string {
+	t.Helper()
+	b, err := BindingV2(handle, target, seq, approver, nonce, exp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// An approval bound with the retired v1 text (privasys-vault-approval/v1,
+// no approver line) no longer approves anything, even for this exact
+// document, subject, nonce and expiry.
+func TestV1ApprovalIsRefused(t *testing.T) {
+	docJSON := `{"app_id":"` + testApp + `","seq":1,"owners":["owner-1"]}`
+	var doc Document
+	if err := json.Unmarshal([]byte(docJSON), &doc); err != nil {
+		t.Fatal(err)
+	}
+	nonce, exp := "bm9uY2U", int64(1793116800)
+	input := fmt.Sprintf("privasys-vault-approval/v1\n%s\n%s\n%d\n%s\n%d",
+		HandleFor(testApp), DocumentDigest([]byte(docJSON)), doc.Seq, nonce, exp)
+	sum := sha256.Sum256([]byte(input))
+	claims := map[string]interface{}{
+		"sub": "owner-1", "amr": []interface{}{"webauthn"}, "nonce": nonce, "exp": float64(exp),
+		"vault_op": base64.RawURLEncoding.EncodeToString(sum[:]),
+	}
+	if _, err := CheckApproval(testApp, &doc, []byte(docJSON), claims); err == nil {
+		t.Fatal("a v1-bound approval was accepted")
+	}
+	claims["vault_op"] = mustBindingV2(t, HandleFor(testApp), DocumentDigest([]byte(docJSON)), doc.Seq, "oidc:0:owner-1", nonce, exp)
+	if sub, err := CheckApproval(testApp, &doc, []byte(docJSON), claims); err != nil || sub != "owner-1" {
+		t.Fatalf("the same approval in the current form: %q %v", sub, err)
 	}
 }

@@ -56,12 +56,6 @@ import (
 	"github.com/Privasys/enclave-os-virtual/internal/hostname"
 )
 
-// BindingDomain prefixes the v1 operation binding. It matches the identity
-// provider's vault-approval domain, because this is that ceremony. Accepted
-// alongside BindingDomainV2 until the identity provider stops issuing v1 for
-// app policies (wire formats §16.3 step 4); then it goes.
-const BindingDomain = "privasys-vault-approval/v1"
-
 // BindingDomainV2 prefixes the approval text every approval now uses (wire
 // formats §5, §16). An app policy's text names NO vault members, so a vault
 // refuses it, and a vault approval (which names its members) never verifies
@@ -158,18 +152,6 @@ func DocumentDigest(rawDoc []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Binding recomputes the operation binding the approver's assertion signed:
-// SHA-256 over the domain, handle, measurement, policy version, nonce and
-// expiry, newline-joined, as unpadded base64url: the form the identity provider
-// puts in the token's `vault_op`. The identity provider and the vault compute
-// it the same way.
-func Binding(handle, measurementHex string, policyVersion uint64, nonce string, exp int64) string {
-	input := fmt.Sprintf("%s\n%s\n%s\n%d\n%s\n%d",
-		BindingDomain, handle, measurementHex, policyVersion, nonce, exp)
-	sum := sha256.Sum256([]byte(input))
-	return base64.RawURLEncoding.EncodeToString(sum[:])
-}
-
 // BindingV2 recomputes an app policy approval's vault_op on the current
 // approval text (wire formats §16.1), with no vault members:
 //
@@ -202,9 +184,8 @@ func BindingV2(handle, targetHex string, seq uint64, approver, nonce string, exp
 // What is checked here is that the approval is for THIS document of THIS app:
 // the binding is recomputed from appID (the container's loaded app id, never
 // the request's), the document bytes in hand, and the token's own subject,
-// nonce and expiry, so a token approving anything else fails. Both the v1
-// binding and the current approval text (BindingV2) are accepted while the
-// identity provider moves to the latter.
+// nonce and expiry, so a token approving anything else fails. Only the current
+// approval text (BindingV2) is accepted.
 func CheckApproval(appID string, doc *Document, rawDoc []byte, claims map[string]interface{}) (string, error) {
 	if appID == "" || doc.AppID != appID {
 		return "", fmt.Errorf("apppolicy: the document is for a different app")
@@ -226,9 +207,6 @@ func CheckApproval(appID string, doc *Document, rawDoc []byte, claims map[string
 		return "", fmt.Errorf("apppolicy: approval carries no expiry")
 	}
 	handle, target, exp := HandleFor(appID), DocumentDigest(rawDoc), int64(expF)
-	if Binding(handle, target, doc.Seq, nonce, exp) == vaultOp {
-		return sub, nil
-	}
 	if v2, err := BindingV2(handle, target, doc.Seq, "oidc:0:"+sub, nonce, exp); err == nil && v2 == vaultOp {
 		return sub, nil
 	}
