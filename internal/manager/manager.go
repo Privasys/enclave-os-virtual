@@ -1156,6 +1156,13 @@ func (s *Server) handleLoadContainer(w http.ResponseWriter, r *http.Request) {
 			s.log.Info("load cancelled before it started", zap.String("name", req.Name))
 			return
 		}
+		// Part 0: before a running app with an open vault-backed volume is
+		// stopped, the key the new load will use is rebuilt from its group and
+		// tested against the volume. If that fails, the running app stays.
+		if err := s.launcher.PrepareReplace(loadCtx, &req); err != nil {
+			s.log.Error("load refused before stopping the running app", zap.String("name", req.Name), zap.Error(err))
+			return
+		}
 		// Run under the load's own ctx, not r.Context(): that is cancelled
 		// when this handler returns, which would abort the pull mid-flight.
 		// Only a stop (CancelLoads) ends loadCtx.
@@ -1270,7 +1277,18 @@ func (s *Server) handleUnloadContainer(w http.ResponseWriter, r *http.Request) {
 		s.log.Info("cancelled loads on their way", zap.String("name", name), zap.Int("loads", n))
 	}
 
-	if err := s.launcher.Unload(r.Context(), name); err != nil {
+	// Part 0: a vault-backed volume whose key cannot be rebuilt now stays
+	// open (unmounted) on a stop. keep_volume=true keeps it open whatever its
+	// margin; force_close=true closes it anyway, the owner's override.
+	opts := launcher.StopOptions{
+		KeepVolume: r.URL.Query().Get("keep_volume") == "true",
+		ForceClose: r.URL.Query().Get("force_close") == "true",
+	}
+	if opts.KeepVolume && opts.ForceClose {
+		s.jsonError(w, http.StatusBadRequest, "keep_volume and force_close cannot both be set")
+		return
+	}
+	if err := s.launcher.UnloadWithOptions(r.Context(), name, opts); err != nil {
 		// "Not loaded" is not necessarily a failure, and treating it as one
 		// made ORPHANS unremovable: a container whose load never completed
 		// (its app or version is gone, so replay fails every boot) has no live

@@ -344,6 +344,14 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 	mapperExisted := false
 	if _, err := os.Stat(mapperPath); err == nil {
 		mapperExisted = true
+		// An open volume is reused only with a key that opens its header: a
+		// key from another group or generation would otherwise look healthy
+		// on the open mapping and be lost at the next reboot.
+		if keyOrigin != "generated" {
+			if err := testKey(lvPath, key); err != nil {
+				return nil, fmt.Errorf("volume: %q is open, and this key does not open its header; the volume is left as it is: %w", name, err)
+			}
+		}
 		m.log.Info("LUKS mapper already open — reusing", zap.String("mapper", mapperName))
 	} else {
 		if err := runStdin(key, "cryptsetup", "luksOpen",
@@ -934,4 +942,45 @@ func lvmEnv(env []string, name string) []string {
 		}
 	}
 	return append(env, "LVM_SYSTEM_DIR=/run/lvm-conf")
+}
+
+// testKey reports whether key opens lvPath's LUKS header, without opening
+// the volume.
+func testKey(lvPath, key string) error {
+	return runStdin(key, "cryptsetup", "open", "--test-passphrase", "--key-file=-", lvPath)
+}
+
+// IsOpen reports whether a container's volume is open (its mapping exists).
+func (m *Manager) IsOpen(name string) bool {
+	_, err := os.Stat("/dev/mapper/container-" + name)
+	return err == nil
+}
+
+// TestKey reports whether key opens the header of a container's volume,
+// without opening or changing anything.
+func (m *Manager) TestKey(name, key string) error {
+	lvPath := "/dev/" + VGName + "/vol-" + name
+	if !isLuks(lvPath) {
+		return fmt.Errorf("volume: %q has no LUKS header to test", name)
+	}
+	return testKey(lvPath, key)
+}
+
+// Release unmounts a container's volume but leaves it open: its key stays
+// in the kernel, so the data stays readable even when the key can no longer
+// be rebuilt from its group. A later load reuses the open volume after
+// testing its key against the header (Create); Remove still deletes it.
+func (m *Manager) Release(name string) error {
+	mountPath := MountBase + "/" + name
+	viewPath := HolderViewBase + "/" + name
+	if err := run("umount", "-l", viewPath); err == nil {
+		_ = os.Remove(viewPath)
+	}
+	if err := run("umount", "-R", mountPath); err != nil {
+		m.log.Warn("umount failed (may already be unmounted)", zap.Error(err))
+	}
+	_ = os.Remove(mountPath)
+	m.log.Warn("volume left open on purpose: its key could not be rebuilt, or the stop asked to keep it",
+		zap.String("container", name))
+	return nil
 }

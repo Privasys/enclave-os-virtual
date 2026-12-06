@@ -203,6 +203,10 @@ type LoadRequest struct {
 	// Port is the container's listening port.
 	Port int `json:"port"`
 
+	// preparedKey is the volume key PrepareReplace rebuilt and tested against
+	// the open volume; set by the runtime, never from JSON.
+	preparedKey string
+
 	// Volumes must be empty: a load request mounts no host path (Validate).
 	// Kept so a request naming one is refused rather than silently dropped.
 	Volumes []string `json:"volumes,omitempty"`
@@ -542,7 +546,10 @@ type Launcher struct {
 	backupReporter BackupReporter // under backupMu
 	// Scheduled backups (backup.go), under backupMu: each loaded vault-backed
 	// app's identity, and the schedule of those with a policy.
-	backupBases     map[string]LoadRequest
+	backupBases map[string]LoadRequest
+	// keyMargins is the last margin seen per vault-backed volume key (Part 0):
+	// how many members gave it, at a stop or before a replacing load.
+	keyMargins      map[string]KeyMargin
 	backupSchedules map[string]*scheduledBackup
 
 	// Computed attestation data - recomputed on every load/unload.
@@ -824,6 +831,7 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 		backupRunner:       backup.NewRunner(log),
 		backupJobs:         make(map[string]*BackupJob),
 		backupBases:        make(map[string]LoadRequest),
+		keyMargins:         make(map[string]KeyMargin),
 		backupSchedules:    make(map[string]*scheduledBackup),
 		readyCh:            make(chan struct{}),
 	}
@@ -1877,33 +1885,40 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 			if err := l.checkApprovedConstellation(req.AppId, req.VaultMrenclave, req.VaultEndpoints); err != nil {
 				return nil, fmt.Errorf("vault constellation: %w", err)
 			}
-			vctx, vcancel := context.WithTimeout(ctx, vaultCallTimeout)
-			keyHex, origin, reconstructed, err := vaultkey.ResolveOrProvision(vctx, l.log, vaultkey.Config{
-				Endpoints:            req.VaultEndpoints,
-				MrenclaveHex:         req.VaultMrenclave,
-				AttestationServerURL: req.VaultAttestationServer,
-				// The manager fetches the attestation-server bearer from
-				// mgmt-service (it has no OIDC key); reuse the MGMT_URL +
-				// ENCLAVE_ID + ENCLAVE_TOKEN it already holds for
-				// runtime-status.
-				MgmtURL:      l.cfg.MgmtURL,
-				EnclaveID:    l.cfg.EnclaveID,
-				EnclaveToken: l.cfg.EnclaveToken,
-				// Secure the LV BEFORE the DEK is created, so the two commit in
-				// an order we can recover from. A key created for a volume that
-				// then cannot be allocated (an exhausted pool is the common
-				// case) is permanently poisoned: every retry reconstructs the
-				// key, expects the data that implies, and fails closed against
-				// the missing LV — and no rotate-key can clear it, because that
-				// needs the app running. Reserving first means a capacity
-				// failure leaves no key behind and the retry starts clean; the
-				// bare LV a later failure may leave is harmless, since Create
-				// keys its format decision on the LUKS header, not on existence.
-				BeforeProvision: func() error {
-					return l.volMgr.Reserve(req.Name, req.Storage)
-				},
-			}, req.KeyHandle, req.KeyCreationGrant, digest, oids.IDBytes(req.AppId))
-			vcancel()
+			// A replacing load rebuilt and tested this key against the open
+			// volume before the running app was stopped (PrepareReplace): use
+			// that very key, so nothing changes between the check and its use.
+			keyHex, origin, reconstructed := req.preparedKey, "vault:"+req.KeyHandle, true
+			var err error
+			if keyHex == "" {
+				vctx, vcancel := context.WithTimeout(ctx, vaultCallTimeout)
+				keyHex, origin, reconstructed, err = vaultkey.ResolveOrProvision(vctx, l.log, vaultkey.Config{
+					Endpoints:            req.VaultEndpoints,
+					MrenclaveHex:         req.VaultMrenclave,
+					AttestationServerURL: req.VaultAttestationServer,
+					// The manager fetches the attestation-server bearer from
+					// mgmt-service (it has no OIDC key); reuse the MGMT_URL +
+					// ENCLAVE_ID + ENCLAVE_TOKEN it already holds for
+					// runtime-status.
+					MgmtURL:      l.cfg.MgmtURL,
+					EnclaveID:    l.cfg.EnclaveID,
+					EnclaveToken: l.cfg.EnclaveToken,
+					// Secure the LV BEFORE the DEK is created, so the two commit in
+					// an order we can recover from. A key created for a volume that
+					// then cannot be allocated (an exhausted pool is the common
+					// case) is permanently poisoned: every retry reconstructs the
+					// key, expects the data that implies, and fails closed against
+					// the missing LV — and no rotate-key can clear it, because that
+					// needs the app running. Reserving first means a capacity
+					// failure leaves no key behind and the retry starts clean; the
+					// bare LV a later failure may leave is harmless, since Create
+					// keys its format decision on the LUKS header, not on existence.
+					BeforeProvision: func() error {
+						return l.volMgr.Reserve(req.Name, req.Storage)
+					},
+				}, req.KeyHandle, req.KeyCreationGrant, digest, oids.IDBytes(req.AppId))
+				vcancel()
+			}
 			if err != nil {
 				return nil, fmt.Errorf("launcher: vault volume key: %w", err)
 			}
@@ -2230,6 +2245,12 @@ var ErrNotLoaded = errors.New("container not loaded")
 
 // Unload stops and removes a container, then recomputes attestation.
 func (l *Launcher) Unload(ctx context.Context, name string) error {
+	return l.unload(ctx, name, false)
+}
+
+// unload stops a container. keepOpen leaves a vault-keyed volume open
+// (unmounted) instead of closing it (keepvolume.go).
+func (l *Launcher) unload(ctx context.Context, name string, keepOpen bool) error {
 	// directMu before l.mu, as SetDirectDomains takes them: an unload's
 	// direct names are not claimed by another app while they are removed.
 	l.directMu.Lock()
@@ -2258,11 +2279,15 @@ func (l *Launcher) Unload(ctx context.Context, name string) error {
 	// dm-crypt mapping via Stop; leaving the encrypted LV in place is safe.
 	if l.volumeEncryption[name] != "" && l.volMgr != nil {
 		if l.persistentVolume[name] {
-			l.log.Info("preserving vault-keyed volume across unload (data persists)",
-				zap.String("container", name))
-			if err := l.volMgr.Close(name); err != nil {
-				l.log.Warn("failed to close persistent volume mapping",
-					zap.String("container", name), zap.Error(err))
+			if keepOpen {
+				_ = l.volMgr.Release(name)
+			} else {
+				l.log.Info("preserving vault-keyed volume across unload (data persists)",
+					zap.String("container", name))
+				if err := l.volMgr.Close(name); err != nil {
+					l.log.Warn("failed to close persistent volume mapping",
+						zap.String("container", name), zap.Error(err))
+				}
 			}
 		} else if err := l.volMgr.Remove(name); err != nil {
 			l.log.Warn("failed to remove encrypted volume (data may leak)",
@@ -2522,6 +2547,7 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		// The new handle is now a live keyslot; reflect it as the volume's
 		// attested key origin (OID 3.4) for the running app.
 		l.volumeEncryption[req.Name] = newOrigin
+		l.noteKeyMoved(req.Name, req.NewHandle, newEndpoints, newMre, newAtt)
 		l.recomputeAttestation()
 		if err := l.remintServingExtensions(req.Name); err != nil {
 			l.log.Warn("rotate add: rewrite extensions failed", zap.String("name", req.Name), zap.Error(err))
@@ -2573,6 +2599,7 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 			return fmt.Errorf("launcher: renew: %s holds a different key than %s; not switching to it", req.NewHandle, req.OldHandle)
 		}
 		l.volumeEncryption[req.Name] = newOrigin
+		l.noteKeyMoved(req.Name, req.NewHandle, newEndpoints, newMre, newAtt)
 		l.recomputeAttestation()
 		if err := l.remintServingExtensions(req.Name); err != nil {
 			l.log.Warn("renew: rewrite extensions failed", zap.String("name", req.Name), zap.Error(err))
@@ -2758,6 +2785,7 @@ func (l *Launcher) StatusReport() []ContainerStatus {
 			AwaitingConfig: l.configAPI[mc.Name] != nil && !l.configured[mc.Name],
 			Surfaces:       l.surfaces[mc.Name],
 		}
+		cs.KeyMargin = l.keyMarginOf(mc.Name)
 		progress := mc.GetPullProgress()
 		if progress.TotalBytes > 0 {
 			cs.PullProgress = &container.PullProgress{
@@ -2811,6 +2839,9 @@ type ContainerStatus struct {
 	// gateway-terminated leg (static shell prefixes and public routes), so the
 	// control plane can show a user exactly which routes the gateway reads.
 	Surfaces *surfaces.Surfaces `json:"surfaces,omitempty"`
+	// KeyMargin is the last margin seen for the volume key (Part 0): how many
+	// members gave it, and why a replacing load was refused, if it was.
+	KeyMargin *KeyMargin `json:"key_margin,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
