@@ -1,0 +1,186 @@
+package vaultkey
+
+// Moving a key off a group that lost members (source_gone).
+//
+// A renewal or a move reads the key's policy from EVERY source vault, so a
+// group that lost one member cannot move its keys at all, though enough
+// members are left to open them. Config.Gone names the members that are gone
+// for good. With it, a move goes ahead on the members left, under rules that
+// keep it from being a way to drop a member that is only slow, or one that
+// knows something the others do not:
+//
+//   - It is a move only: the target shares no member id and no endpoint with
+//     the source group, the policy is always read and carried, and the old
+//     generation is never retired (RetirePredecessor refuses).
+//   - Every entry must be one of the group's endpoints, named once; the
+//     members left must reach the group's threshold (never below 2) and be a
+//     majority of the group, counted as distinct endpoints and distinct
+//     member ids.
+//   - Each gone member is still asked once, within the same time limit. It
+//     counts as having nothing only if it cannot be reached (an address that
+//     now runs another build fails attestation, which is the same thing) or
+//     answers, attested, that it has no such key. A tombstone ("key
+//     deleted"), the key itself, or any other answer stops the move.
+//
+// Only an administrator's renewal sends the list; the runtime logs it and
+// each gone member's answer.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+
+	vault "github.com/Privasys/enclave-vaults-client/go/vault"
+	"go.uber.org/zap"
+)
+
+// normEndpoint is the one spelling of host:port used to compare endpoints:
+// host in lowercase, port as a plain number.
+func normEndpoint(ep string) (string, error) {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(ep))
+	if err != nil || host == "" {
+		return "", fmt.Errorf("vaultkey: %q is not host:port", ep)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("vaultkey: %q has no valid port", ep)
+	}
+	return net.JoinHostPort(strings.ToLower(host), strconv.Itoa(n)), nil
+}
+
+// splitGone returns the source with only the members left, and the gone
+// endpoints as the group names them. It refuses an entry that is empty,
+// unknown or repeated, a group naming one endpoint twice, and a group where
+// the members left are not a majority.
+func splitGone(src Config) (Config, []string, error) {
+	all := map[string]string{} // normalised -> as the group names it
+	for _, ep := range src.Endpoints {
+		n, err := normEndpoint(ep)
+		if err != nil {
+			return Config{}, nil, err
+		}
+		if _, dup := all[n]; dup {
+			return Config{}, nil, fmt.Errorf("vaultkey: the source group names %s twice", n)
+		}
+		all[n] = ep
+	}
+	goneSet := map[string]bool{}
+	var gone []string
+	for _, g := range src.Gone {
+		if strings.TrimSpace(g) == "" {
+			return Config{}, nil, errors.New("vaultkey: source_gone holds an empty entry")
+		}
+		n, err := normEndpoint(g)
+		if err != nil {
+			return Config{}, nil, err
+		}
+		orig, known := all[n]
+		switch {
+		case !known:
+			return Config{}, nil, fmt.Errorf("vaultkey: source_gone names %s, which is not a member of the source group", g)
+		case goneSet[n]:
+			return Config{}, nil, fmt.Errorf("vaultkey: source_gone names %s twice", n)
+		}
+		goneSet[n] = true
+		gone = append(gone, orig)
+	}
+	left := src
+	left.Gone = nil
+	left.Endpoints = nil
+	for _, ep := range src.Endpoints {
+		n, _ := normEndpoint(ep)
+		if !goneSet[n] {
+			left.Endpoints = append(left.Endpoints, ep)
+		}
+	}
+	if 2*len(left.Endpoints) <= len(src.Endpoints) {
+		return Config{}, nil, fmt.Errorf("vaultkey: %d of %d members left is not a majority of the source group", len(left.Endpoints), len(src.Endpoints))
+	}
+	return left, gone, nil
+}
+
+// goneThreshold is the number of members that must be left: the group's own
+// threshold, never below 2.
+func goneThreshold(src Config) int {
+	return max(src.threshold(), 2)
+}
+
+// askGone asks one gone member, once, whether it holds handle. ok means it
+// has nothing: unreachable, or an attested "not found".
+func askGone(ctx context.Context, endpoint string, opts vault.DialOptions, handle string) (answer string, ok bool) {
+	c, err := dial(ctx, endpoint, opts)
+	if err != nil {
+		return "unreachable: " + err.Error(), true
+	}
+	defer c.Close()
+	_, err = c.GetKeyInfo(ctx, handle)
+	switch {
+	case err == nil:
+		return "holds the key", false
+	case vault.IsKeyDeleted(err):
+		return "key deleted: " + err.Error(), false
+	case strings.Contains(err.Error(), "key not found"):
+		return "not found", true
+	default:
+		return "answered: " + err.Error(), false
+	}
+}
+
+// planGone is planCarry for a source with members gone: the policy is read
+// from the members left and carried to a target outside the source group.
+func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle string, imageDigest, appID []byte) (renewalFor, error) {
+	left, gone, err := splitGone(src)
+	if err != nil {
+		return nil, err
+	}
+	log.Warn("moving a key off a group with members gone",
+		zap.String("handle", oldHandle), zap.Strings("gone", gone), zap.Strings("left", left.Endpoints))
+	need := goneThreshold(src)
+	if len(left.Endpoints) < need {
+		return nil, fmt.Errorf("vaultkey: %d members left, the group needs %d", len(left.Endpoints), need)
+	}
+	// A move only: nothing of the source group, gone members included, may
+	// be part of the target. Checked before anything is dialled.
+	srcEnds := map[string]bool{}
+	for _, ep := range src.Endpoints {
+		n, _ := normEndpoint(ep)
+		srcEnds[n] = true
+	}
+	for _, ep := range dst.Endpoints {
+		if n, err := normEndpoint(ep); err != nil || srcEnds[n] {
+			return nil, fmt.Errorf("vaultkey: with members gone the target must be another group; %s is in the source group", ep)
+		}
+	}
+	p, err := newRenewalPair(ctx, left, dst, imageDigest, appID)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.identify(ctx, left, dst); err != nil {
+		return nil, err
+	}
+	if len(p.source.members) < need {
+		return nil, fmt.Errorf("vaultkey: %d distinct members left, the group needs %d", len(p.source.members), need)
+	}
+	for _, m := range p.target.members {
+		if slices.Contains(p.source.members, m) {
+			return nil, fmt.Errorf("vaultkey: with members gone the target must be another group; member %s is in both", m)
+		}
+	}
+	for _, ep := range gone {
+		answer, ok := askGone(ctx, ep, p.srcOpts, oldHandle)
+		log.Warn("gone member asked", zap.String("handle", oldHandle), zap.String("endpoint", ep),
+			zap.String("answer", answer), zap.Bool("counts_as_empty", ok))
+		if !ok {
+			return nil, fmt.Errorf("vaultkey: %s was named gone but %s; the move is stopped", ep, answer)
+		}
+	}
+	got, err := readCarried(ctx, left, p.srcOpts, oldHandle, p.source.billingID)
+	if err != nil {
+		return nil, err
+	}
+	return carriedPlan(oldHandle, got, p.target)
+}

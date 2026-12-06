@@ -166,6 +166,7 @@ func sourceConfig(ctx context.Context, cfg Config, loc *vaultLocator, b *RotateB
 		MrenclaveHex:         loc.Mrenclave,
 		AttestationServerURL: loc.AttestationServer,
 		AttestationToken:     bearer,
+		Gone:                 b.SourceGone,
 	}, nil
 }
 

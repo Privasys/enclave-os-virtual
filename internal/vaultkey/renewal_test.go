@@ -32,6 +32,7 @@ type fakeVault struct {
 	deleteErr       error
 	shares          map[string][]byte // handle → share payload
 	keyType         vault.KeyType     // reported by GetKeyInfo; RawShare when empty
+	keyInfoErr      error             // GetKeyInfo answers this, when set
 }
 
 type fakeConn struct{ v *fakeVault }
@@ -75,6 +76,12 @@ func (c fakeConn) GetVaultIdentity(context.Context) (vault.VaultIdentity, error)
 	return vault.VaultIdentity{MemberID: c.v.member, BillingID: c.v.billing, MRENCLAVE: testMre}, nil
 }
 func (c fakeConn) GetKeyInfo(_ context.Context, handle string) (vault.KeyInfo, error) {
+	if c.v.keyInfoErr != nil {
+		return vault.KeyInfo{}, c.v.keyInfoErr
+	}
+	if c.v.tombstones && c.v.deleted[handle] {
+		return vault.KeyInfo{}, &vault.ErrKeyDeleted{}
+	}
 	_, made := c.v.created[handle]
 	_, held := c.v.policies[handle]
 	if !made && !held {

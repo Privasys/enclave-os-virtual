@@ -173,6 +173,9 @@ func Rotate(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, ne
 
 // planCarry decides how the next key is created on dst.
 func planCarry(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle string, imageDigest, appID []byte, inPlaceOK bool) (renewalFor, error) {
+	if len(src.Gone) > 0 {
+		return planGone(ctx, log, src, dst, oldHandle, imageDigest, appID)
+	}
 	p, err := newRenewalPair(ctx, src, dst, imageDigest, appID)
 	if err != nil {
 		return nil, err
@@ -191,6 +194,12 @@ func planCarry(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle 
 	if err != nil {
 		return nil, err
 	}
+	return carriedPlan(oldHandle, got, target)
+}
+
+// carriedPlan creates the next key with got (the policy, its version and the
+// key's shape, read from the source) carried to target.
+func carriedPlan(oldHandle string, got carried, target constellation) (renewalFor, error) {
 	if got.billingID != target.billingID {
 		// The target refuses it too (formats §9); saying so here is clearer.
 		return nil, fmt.Errorf("vaultkey: %q is under billing configuration %s and the target under %s; keys do not cross billing configurations", oldHandle, got.billingID, target.billingID)
@@ -271,6 +280,9 @@ var ErrNotRetired = errors.New("vaultkey: previous generation not retired")
 func RetirePredecessor(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, newHandle string, imageDigest, appID []byte) error {
 	if oldHandle == "" || newHandle == "" || oldHandle == newHandle {
 		return fmt.Errorf("vaultkey: retire needs two distinct handles")
+	}
+	if len(src.Gone) > 0 {
+		return fmt.Errorf("%w: a move off a group with members gone is never retired", ErrNotRetired)
 	}
 	p, err := newRenewalPair(ctx, src, dst, imageDigest, appID)
 	if err != nil {

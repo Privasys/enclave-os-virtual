@@ -94,6 +94,10 @@ type Config struct {
 	// it). Must be dekSize bytes. Ignored when the handle already exists: the
 	// caller compares what comes back.
 	Material []byte
+	// Gone names members of this (source) group that are gone for good
+	// (source_gone, gone.go). Set only for the source of an administrator's
+	// renewal; empty everywhere else.
+	Gone []string
 }
 
 func (c Config) threshold() int {
