@@ -590,6 +590,13 @@ func (c *Client) buildConfig() map[string]any {
 		})
 	}
 	connPolicies = append(connPolicies, map[string]any{})
+	// TLS 1.3 only, on every policy: app hosts, direct domains and the
+	// catch-all alike (the platform's decision, 2026-12-08). Its key exchange
+	// offers the hybrid post-quantum group, and nothing a supported client
+	// uses needs 1.2.
+	for _, p := range connPolicies {
+		p["protocol_min"] = "tls1.3"
+	}
 
 	srv0 := map[string]any{
 		"listen": []string{c.cfg.ListenAddr},

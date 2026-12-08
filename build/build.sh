@@ -11,7 +11,8 @@
 #
 # Requirements:
 #   - Go 1.25+ (Privasys fork with RA-TLS)
-#   - xcaddy (go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest)
+#   - xcaddy and Caddy are pinned below (XCADDY_VERSION, CADDY_VERSION), the same
+#     versions as the CI workflows, run through go run
 #   - mkosi==26 (pip install mkosi==26)
 #   - Must be run as root (for mkosi)
 #   - Must be run on Linux (Ubuntu 24.04 recommended)
@@ -250,7 +251,11 @@ if [ ! -d "$RA_TLS_DIR" ]; then
     echo "ERROR: RA-TLS module source not found at $RA_TLS_DIR"
     exit 1
 fi
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 xcaddy build \
+# Pinned like the CI workflows (build-tdx.yml): the TLS stack of a measured
+# image never depends on whatever is newest on the build machine.
+XCADDY_VERSION="${XCADDY_VERSION:-v0.4.7}"
+CADDY_VERSION="${CADDY_VERSION:-v2.11.7}"
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go run "github.com/caddyserver/xcaddy/cmd/xcaddy@$XCADDY_VERSION" build "$CADDY_VERSION" \
     --with "github.com/Privasys/enclave-os-virtual/caddy/ratls=$RA_TLS_DIR" \
     --output "$EXTRA_DIR/usr/bin/caddy"
 echo "Caddy built: $EXTRA_DIR/usr/bin/caddy"

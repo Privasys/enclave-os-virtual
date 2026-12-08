@@ -63,8 +63,16 @@ func TestBuildConfigStrictSNIHostOnlyWithMutual(t *testing.T) {
 	if !ok || ca["mode"] != "request" {
 		t.Fatalf("mutual policy must REQUEST (not require) a client cert, got %v", first["client_authentication"])
 	}
-	if len(pols[1]) != 0 {
-		t.Fatal("last policy must be the empty catch-all")
+	// The catch-all has no match (it takes every other ClientHello, empty SNI
+	// included) and carries only the TLS 1.3 minimum.
+	if _, hasMatch := pols[1]["match"]; hasMatch || len(pols[1]) != 1 {
+		t.Fatalf("last policy must be the catch-all with no match, got %v", pols[1])
+	}
+	// TLS 1.3 only, on every policy.
+	for i, p := range pols {
+		if p["protocol_min"] != "tls1.3" {
+			t.Fatalf("policy %d: protocol_min = %v, want tls1.3", i, p["protocol_min"])
+		}
 	}
 	// The mutual policy MUST also be keyed on the RA-TLS ALPN. A mutual host
 	// can serve browsers on the same hostname (chat's sealed session and
