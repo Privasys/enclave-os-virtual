@@ -171,10 +171,15 @@ func Rotate(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, ne
 	return resolveOrProvision(ctx, log, dst, newHandle, grant, imageDigest, appID, plan)
 }
 
-// planCarry decides how the next key is created on dst.
-func planCarry(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle string, imageDigest, appID []byte, inPlaceOK bool) (renewalFor, error) {
+// planCarry decides how the next key is created on dst. renew is true when
+// the value is the old key's (Renew), false for a fresh value (Rotate): a
+// renewal may go in place, and a carried renewal names oldHandle as its
+// predecessor so the target vaults record "carried from oldHandle" on the
+// key itself. The vaults keep that name for the audit only: a carried
+// create never supersedes anything, so it cannot be used to retire a key.
+func planCarry(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle string, imageDigest, appID []byte, renew bool) (renewalFor, error) {
 	if len(src.Gone) > 0 {
-		return planGone(ctx, log, src, dst, oldHandle, imageDigest, appID)
+		return planGone(ctx, log, src, dst, oldHandle, imageDigest, appID, renew)
 	}
 	p, err := newRenewalPair(ctx, src, dst, imageDigest, appID)
 	if err != nil {
@@ -185,7 +190,7 @@ func planCarry(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle 
 	}
 	source, target := p.source, p.target
 	billing := source.billingID
-	if inPlaceOK && source.same(target) {
+	if renew && source.same(target) {
 		return func([]byte) (*vault.Renewal, error) {
 			return &vault.Renewal{Predecessor: oldHandle}, nil
 		}, nil
@@ -194,12 +199,13 @@ func planCarry(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle 
 	if err != nil {
 		return nil, err
 	}
-	return carriedPlan(oldHandle, got, target)
+	return carriedPlan(oldHandle, got, target, renew)
 }
 
 // carriedPlan creates the next key with got (the policy, its version and the
-// key's shape, read from the source) carried to target.
-func carriedPlan(oldHandle string, got carried, target constellation) (renewalFor, error) {
+// key's shape, read from the source) carried to target. A renewal names
+// oldHandle as the predecessor; a rotation (a fresh value) names none.
+func carriedPlan(oldHandle string, got carried, target constellation, renew bool) (renewalFor, error) {
 	if got.billingID != target.billingID {
 		// The target refuses it too (formats §9); saying so here is clearer.
 		return nil, fmt.Errorf("vaultkey: %q is under billing configuration %s and the target under %s; keys do not cross billing configurations", oldHandle, got.billingID, target.billingID)
@@ -210,7 +216,12 @@ func carriedPlan(oldHandle string, got carried, target constellation) (renewalFo
 			return nil, fmt.Errorf("key check: %w", err)
 		}
 		exportable := got.exportable
+		predecessor := ""
+		if renew {
+			predecessor = oldHandle
+		}
 		return &vault.Renewal{
+			Predecessor:       predecessor,
 			Policy:            got.policy,
 			PolicyVersion:     got.policyVersion,
 			SourceBillingID:   got.billingID,

@@ -48,8 +48,8 @@ func TestGoneUnreachableMemberMoves(t *testing.T) {
 	}
 	for _, ep := range []string{"t1:54306", "t2:54306"} {
 		r := vs[ep].created["k/v2"]
-		if r == nil || r.Predecessor != "" || string(r.Policy) != policy || r.PolicyVersion != 7 {
-			t.Fatalf("%s: create = %+v; want the policy carried, no predecessor", ep, r)
+		if r == nil || r.Predecessor != "k/v1" || string(r.Policy) != policy || r.PolicyVersion != 7 {
+			t.Fatalf("%s: create = %+v; want the policy carried, naming k/v1 for the audit", ep, r)
 		}
 	}
 	// A retry after a lost answer ends on the same handle and the same key.

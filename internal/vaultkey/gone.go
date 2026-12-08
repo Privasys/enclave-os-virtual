@@ -159,7 +159,7 @@ func askGone(ctx context.Context, endpoint string, opts vault.DialOptions, handl
 
 // planGone is planCarry for a source with members gone: the policy is read
 // from the members left and carried to a target outside the source group.
-func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle string, imageDigest, appID []byte) (renewalFor, error) {
+func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle string, imageDigest, appID []byte, renew bool) (renewalFor, error) {
 	left, gone, err := splitGone(src)
 	if err != nil {
 		return nil, err
@@ -240,5 +240,5 @@ func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle s
 			return nil, fmt.Errorf("vaultkey: %s was named gone but %s; the move is stopped", ep, answer)
 		}
 	}
-	return carriedPlan(oldHandle, got, p.target)
+	return carriedPlan(oldHandle, got, p.target, renew)
 }

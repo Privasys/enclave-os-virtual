@@ -179,7 +179,9 @@ func TestRenewMoveCarriesThePolicyVerbatim(t *testing.T) {
 	}
 	for _, ep := range []string{"x", "y"} {
 		r := vs[ep].created["k/v2"]
-		if r == nil || r.Predecessor != "" || string(r.Policy) != policy || r.PolicyVersion != 7 || r.SourceBillingID != "b1" || r.KeyCheck == nil {
+		// The move names the old handle, so the target vaults record "carried
+		// from k/v1" on the key itself (audit only: never in place).
+		if r == nil || r.Predecessor != "k/v1" || string(r.Policy) != policy || r.PolicyVersion != 7 || r.SourceBillingID != "b1" || r.KeyCheck == nil {
 			t.Fatalf("%s: carried create = %+v", ep, r)
 		}
 	}
@@ -193,6 +195,7 @@ func TestRotateNeverGoesInPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := vs["a"].created["k/v2"]
+	// A rotation is a fresh value: it names no predecessor.
 	if r == nil || r.Predecessor != "" || string(r.Policy) != policy || r.KeyCheck == nil {
 		t.Fatalf("rotation create = %+v", r)
 	}
