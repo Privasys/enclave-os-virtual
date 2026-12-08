@@ -103,7 +103,11 @@ func TestPublicRouteKeepsItsDeclaredHeaderAndOpensCORS(t *testing.T) {
 	if seen["X-Demo-Signature"] != "s" || seen["Authorization"] != "" {
 		t.Errorf("public route headers: %v", seen)
 	}
-	if res.Header.Get("Access-Control-Allow-Origin") != "*" || res.Header.Get("Content-Security-Policy") != "" {
+	// The declared page headers are for static responses only; the app's own
+	// CSP on a public route passes (not attested), and nosniff is added.
+	if res.Header.Get("Access-Control-Allow-Origin") != "*" ||
+		res.Header.Get("Content-Security-Policy") == "default-src 'self'; frame-ancestors 'none'" ||
+		res.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Errorf("public route response headers: %v", res.Header)
 	}
 	pre, _ := do(e, "OPTIONS", "/hooks/demo", nil)
