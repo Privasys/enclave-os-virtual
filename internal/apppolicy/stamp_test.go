@@ -121,13 +121,13 @@ func TestAnOldPinRefusesADocumentThatDiffers(t *testing.T) {
 		AllowedCallers: json.RawMessage(`{"entries":[{"app_id":"aa"}]}`),
 		Constellation:  &Constellation{Mrenclave: "ab", Endpoints: []string{"v1:1"}}}
 	cases := map[string]string{
-		"other callers":         `,"allowed_callers":{"entries":[{"app_id":"bb"}]},"domains":["dar.example.org"],"constellation":{"mrenclave":"ab","endpoints":["v1:1"]}`,
-		"other domains":         `,"allowed_callers":{"entries":[{"app_id":"aa"}]},"domains":["evil.example.org"],"constellation":{"mrenclave":"ab","endpoints":["v1:1"]}`,
-		"no constellation":      `,"allowed_callers":{"entries":[{"app_id":"aa"}]},"domains":["dar.example.org"]`,
-		"dependencies added":    `,"allowed_callers":{"entries":[{"app_id":"aa"}]},"domains":["dar.example.org"],"constellation":{"mrenclave":"ab","endpoints":["v1:1"]},"dependencies":{"entries":[]}`,
-		"another approver":      `,"approver":"stranger","allowed_callers":{"entries":[{"app_id":"aa"}]},"domains":["dar.example.org"],"constellation":{"mrenclave":"ab","endpoints":["v1:1"]}`,
-		"owners the pin lacks":  `,"owners":["owner-9"],"allowed_callers":{"entries":[{"app_id":"aa"}]},"domains":["dar.example.org"],"constellation":{"mrenclave":"ab","endpoints":["v1:1"]}`,
-		"other constellation":   `,"allowed_callers":{"entries":[{"app_id":"aa"}]},"domains":["dar.example.org"],"constellation":{"mrenclave":"ab","endpoints":["v2:1"]}`,
+		"other callers":        `,"allowed_callers":{"entries":[{"app_id":"bb"}]},"domains":["dar.example.org"],"constellation":{"mrenclave":"ab","endpoints":["v1:1"]}`,
+		"other domains":        `,"allowed_callers":{"entries":[{"app_id":"aa"}]},"domains":["evil.example.org"],"constellation":{"mrenclave":"ab","endpoints":["v1:1"]}`,
+		"no constellation":     `,"allowed_callers":{"entries":[{"app_id":"aa"}]},"domains":["dar.example.org"]`,
+		"dependencies added":   `,"allowed_callers":{"entries":[{"app_id":"aa"}]},"domains":["dar.example.org"],"constellation":{"mrenclave":"ab","endpoints":["v1:1"]},"dependencies":{"entries":[]}`,
+		"another approver":     `,"approver":"stranger","allowed_callers":{"entries":[{"app_id":"aa"}]},"domains":["dar.example.org"],"constellation":{"mrenclave":"ab","endpoints":["v1:1"]}`,
+		"owners the pin lacks": `,"owners":["owner-9"],"allowed_callers":{"entries":[{"app_id":"aa"}]},"domains":["dar.example.org"],"constellation":{"mrenclave":"ab","endpoints":["v1:1"]}`,
+		"other constellation":  `,"allowed_callers":{"entries":[{"app_id":"aa"}]},"domains":["dar.example.org"],"constellation":{"mrenclave":"ab","endpoints":["v2:1"]}`,
 	}
 	for name, extra := range cases {
 		t.Run(name, func(t *testing.T) {

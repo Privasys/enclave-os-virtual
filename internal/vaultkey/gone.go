@@ -97,10 +97,28 @@ func splitGone(src Config) (Config, []string, error) {
 			left.Endpoints = append(left.Endpoints, ep)
 		}
 	}
-	if 2*len(left.Endpoints) <= len(src.Endpoints) {
-		return Config{}, nil, fmt.Errorf("vaultkey: %d of %d members left is not a majority of the source group", len(left.Endpoints), len(src.Endpoints))
+	// Without destroyed marks the majority is checked here, before anything is
+	// dialled. With marks it waits until they are verified against the key's
+	// owner (planGone), which needs the policy read from the members left.
+	if len(src.Destroyed) == 0 {
+		if err := checkMajority(len(left.Endpoints), len(src.Endpoints), 0); err != nil {
+			return Config{}, nil, err
+		}
 	}
 	return left, gone, nil
+}
+
+// checkMajority refuses a move unless the members left are a strict majority
+// of the group's members not marked destroyed.
+func checkMajority(left, members, destroyed int) error {
+	counted := members - destroyed
+	if 2*left <= counted {
+		if destroyed > 0 {
+			return fmt.Errorf("vaultkey: %d of %d members left (%d destroyed) is not a majority of the source group", left, counted, destroyed)
+		}
+		return fmt.Errorf("vaultkey: %d of %d members left is not a majority of the source group", left, members)
+	}
+	return nil
 }
 
 // goneThreshold is the number of members that must be left: the group's own
@@ -111,12 +129,21 @@ func goneThreshold(src Config) int {
 
 // askGone asks one gone member, once, whether it holds handle. ok means it
 // has nothing: unreachable, or an attested "not found".
-func askGone(ctx context.Context, endpoint string, opts vault.DialOptions, handle string) (answer string, ok bool) {
+//
+// destroyedID is the member id a destroyed mark names for this endpoint, or "".
+// A member that answers with that very id is not destroyed: the move stops. A
+// new vault at the address (another id) is asked like any gone member.
+func askGone(ctx context.Context, endpoint string, opts vault.DialOptions, handle, destroyedID string) (answer string, ok bool) {
 	c, err := dial(ctx, endpoint, opts)
 	if err != nil {
 		return "unreachable: " + err.Error(), true
 	}
 	defer c.Close()
+	if destroyedID != "" {
+		if id, ierr := c.GetVaultIdentity(ctx); ierr == nil && strings.EqualFold(id.MemberID, destroyedID) {
+			return "answers as member " + destroyedID + ", which was marked destroyed", false
+		}
+	}
 	_, err = c.GetKeyInfo(ctx, handle)
 	switch {
 	case err == nil:
@@ -170,17 +197,48 @@ func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle s
 			return nil, fmt.Errorf("vaultkey: with members gone the target must be another group; member %s is in both", m)
 		}
 	}
+	got, err := readCarried(ctx, left, p.srcOpts, oldHandle, p.source.billingID)
+	if err != nil {
+		return nil, err
+	}
+	// Destroyed marks, checked against the owner the key's policy names (read
+	// just now from every member left), then the majority over the members
+	// not destroyed.
+	destroyed := map[string]destroyedMember{}
+	if len(src.Destroyed) > 0 {
+		owner, err := ownerOf(got.policy)
+		if err != nil {
+			return nil, err
+		}
+		srcEnds, goneSet := map[string]bool{}, map[string]bool{}
+		for _, ep := range src.Endpoints {
+			n, _ := normEndpoint(ep)
+			srcEnds[n] = true
+		}
+		for _, ep := range gone {
+			n, _ := normEndpoint(ep)
+			goneSet[n] = true
+		}
+		if destroyed, err = verifyDestroyed(src.Destroyed, src.VerifyMark, owner, srcEnds, goneSet); err != nil {
+			return nil, err
+		}
+		for _, d := range destroyed {
+			log.Warn("member counted as destroyed, per its owner's signed mark",
+				zap.String("handle", oldHandle), zap.String("endpoint", d.endpoint), zap.String("member", d.memberID),
+				zap.String("group", d.groupID), zap.String("evidence", d.evidence))
+		}
+		if err := checkMajority(len(p.source.members), len(src.Endpoints), len(destroyed)); err != nil {
+			return nil, err
+		}
+	}
 	for _, ep := range gone {
-		answer, ok := askGone(ctx, ep, p.srcOpts, oldHandle)
+		n, _ := normEndpoint(ep)
+		answer, ok := askGone(ctx, ep, p.srcOpts, oldHandle, destroyed[n].memberID)
 		log.Warn("gone member asked", zap.String("handle", oldHandle), zap.String("endpoint", ep),
 			zap.String("answer", answer), zap.Bool("counts_as_empty", ok))
 		if !ok {
 			return nil, fmt.Errorf("vaultkey: %s was named gone but %s; the move is stopped", ep, answer)
 		}
-	}
-	got, err := readCarried(ctx, left, p.srcOpts, oldHandle, p.source.billingID)
-	if err != nil {
-		return nil, err
 	}
 	return carriedPlan(oldHandle, got, p.target)
 }

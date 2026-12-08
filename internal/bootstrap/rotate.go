@@ -62,6 +62,10 @@ type RotateBundle struct {
 	// (vaultkey gone.go): an administrator's renewal moves the key off that
 	// group on the members left. Refused on a rotation.
 	SourceGone []string `json:"source_gone,omitempty"`
+	// SourceDestroyed are signed marks that some SourceGone members were
+	// destroyed with their host (vaultkey destroyed.go). Only beside
+	// source_gone, on a renewal.
+	SourceDestroyed []vaultkey.DestroyedMark `json:"source_destroyed,omitempty"`
 }
 
 func (b *RotateBundle) validate(loc *vaultLocator) error {
@@ -135,8 +139,8 @@ func sameConstellation(loc *vaultLocator, b *RotateBundle) bool {
 // constellation is left untouched.
 func RotateDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device string, b *RotateBundle) error {
 	cfg = applyDefaults(cfg)
-	if len(b.SourceGone) > 0 {
-		return errors.New("rotate: source_gone is accepted on a renewal only")
+	if len(b.SourceGone) > 0 || len(b.SourceDestroyed) > 0 {
+		return errors.New("rotate: source_gone and source_destroyed are accepted on a renewal only")
 	}
 	if !isLuks(ctx, device) {
 		return fmt.Errorf("rotate: %s is not a LUKS volume", device)

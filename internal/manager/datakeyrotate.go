@@ -88,6 +88,17 @@ func (s *Server) handleRotateDataKey(w http.ResponseWriter, r *http.Request) {
 // (fresh vault TTL; on another constellation when the bundle names one) and
 // points the header at it. No keyslot changes. Idempotent: a header already on
 // that handle reports renewed=false. See bootstrap.RenewDataDEK.
+// renewConfig is the bootstrap configuration of a /data renewal: the
+// manager's own OIDC verifier (the pinned issuer key set) checks the step-up
+// tokens of any destroyed marks the bundle carries.
+func (s *Server) renewConfig() bootstrap.Config {
+	var c bootstrap.Config
+	if s.verifier != nil {
+		c.VerifyLastingApproval = s.verifier.VerifyLastingApproval
+	}
+	return c
+}
+
 func (s *Server) handleRenewDataKey(w http.ResponseWriter, r *http.Request) {
 	result := r.Context().Value(authResultKey).(*auth.AuthResult)
 	if !result.HasManagerAccess() {
@@ -109,7 +120,7 @@ func (s *Server) handleRenewDataKey(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusConflict, err.Error())
 		return
 	}
-	from, to, err := bootstrap.RenewDataDEK(r.Context(), s.log, bootstrap.Config{}, device, &bundle)
+	from, to, err := bootstrap.RenewDataDEK(r.Context(), s.log, s.renewConfig(), device, &bundle)
 	if err != nil {
 		s.log.Error("data-key renewal failed", zap.Error(err))
 		s.jsonError(w, http.StatusBadGateway, err.Error())

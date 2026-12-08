@@ -20,6 +20,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
 )
 
 // Config controls a single bootstrap run. Zero values fall back to
@@ -39,6 +41,10 @@ type Config struct {
 	ManagementURL string
 	// HTTPTimeout caps each outbound HTTP call. Default 30s.
 	HTTPTimeout time.Duration
+	// VerifyLastingApproval checks the step-up tokens of destroyed marks
+	// (signature, issuer and audience, not expiry). The manager sets it for a
+	// renewal; without it a renewal that carries marks is refused.
+	VerifyLastingApproval vaultkey.LastingApprovalVerifier
 }
 
 // Run executes a single bootstrap attempt. Safe to invoke as a

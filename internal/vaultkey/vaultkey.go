@@ -98,6 +98,11 @@ type Config struct {
 	// (source_gone, gone.go). Set only for the source of an administrator's
 	// renewal; empty everywhere else.
 	Gone []string
+	// Destroyed are signed marks that some of the Gone members were destroyed
+	// with their host (destroyed.go): each verified one leaves the majority
+	// count. VerifyMark checks their tokens. Source of a source_gone move only.
+	Destroyed  []DestroyedMark
+	VerifyMark LastingApprovalVerifier
 }
 
 func (c Config) threshold() int {

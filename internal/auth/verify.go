@@ -187,6 +187,12 @@ const ApprovalClaim = "vault_op"
 
 // verifySigned checks signature, issuer and expiry, and returns the claims.
 func (v *Verifier) verifySigned(tokenStr string) (map[string]interface{}, error) {
+	return v.verifySignedAt(tokenStr, false)
+}
+
+// verifySignedAt is verifySigned; lasting skips the expiry check only (see
+// VerifyLastingApproval).
+func (v *Verifier) verifySignedAt(tokenStr string, lasting bool) (map[string]interface{}, error) {
 	parts := strings.SplitN(tokenStr, ".", 3)
 	if len(parts) != 3 {
 		return nil, errors.New("auth: malformed OIDC token")
@@ -237,13 +243,44 @@ func (v *Verifier) verifySigned(tokenStr string) (map[string]interface{}, error)
 		return nil, fmt.Errorf("auth: cannot check token expiry: %w", err)
 	}
 	now := trusted.Unix()
-	if now > int64(exp) {
+	if lasting {
+		// A lasting statement is checked long after its token expired; it
+		// must still not claim to be issued in the future.
+		iat, ok := claims["iat"].(float64)
+		if !ok {
+			return nil, errors.New("auth: OIDC token has no iat claim")
+		}
+		if int64(iat) > now {
+			return nil, errors.New("auth: OIDC token issued in the future")
+		}
+	} else if now > int64(exp) {
 		return nil, errors.New("auth: OIDC token expired")
 	}
 	if nbf, ok := claims["nbf"].(float64); ok && now < int64(nbf) {
 		return nil, errors.New("auth: OIDC token not yet valid")
 	}
 	return claims, nil
+}
+
+// VerifyLastingApproval is VerifyApprovalToken for an approval of a lasting
+// fact (a vault member destroyed with its host): signature (key chosen by kid
+// from the pinned issuer key set), issuer and audience are checked as always,
+// but not expiry, because the fact is used long after the step-up. The token
+// must still carry exp (the approval text binds it) and an iat that is not in
+// the future. Only a caller that recomputes the bound statement may use it.
+func (v *Verifier) VerifyLastingApproval(tokenStr string) (map[string]interface{}, error) {
+	raw, err := v.verifySignedAt(tokenStr, true)
+	if err != nil {
+		return nil, err
+	}
+	c, err := v.claimsOf(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := v.PlatformAudience()(c); err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 // claimsOf reads the typed claims out of verified raw claims.

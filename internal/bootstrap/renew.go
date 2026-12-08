@@ -167,6 +167,8 @@ func sourceConfig(ctx context.Context, cfg Config, loc *vaultLocator, b *RotateB
 		AttestationServerURL: loc.AttestationServer,
 		AttestationToken:     bearer,
 		Gone:                 b.SourceGone,
+		Destroyed:            b.SourceDestroyed,
+		VerifyMark:           cfg.VerifyLastingApproval,
 	}, nil
 }
 
