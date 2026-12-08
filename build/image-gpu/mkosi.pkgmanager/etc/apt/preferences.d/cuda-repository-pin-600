@@ -15,13 +15,16 @@ Pin-Priority: 600
 # The driver userspace comes from the CUDA repo at exactly the version of
 # the CC kernel modules (the signed bundle from the cvm-images kernel-v*
 # release): 595.112.13, which fixes CVE-2026-65152 and which Ubuntu has not
-# packaged. Bump it with the bundle. apt takes the first matching record,
-# so this one must stay above the block below.
+# packaged. Bump it with the bundle. The revision is exact because the
+# CUDA repo is live and Snapshot= does not cover it: a repackaged build
+# must never enter an image (and change its measurement) unchosen.
+# apt takes the first matching record, so this one must stay above the
+# block below.
 #
 # This file overrides the cvm-images copy at CVM_IMAGES_TAG, which still
 # blocks every driver package from the CUDA repo.
-Package: libnvidia-compute libnvidia-decode libnvidia-cfg1 libnvidia-gpucomp nvidia-persistenced nvidia-firmware
-Pin: version 595.112.13-*
+Package: libnvidia-compute libnvidia-decode libnvidia-cfg1 libnvidia-gpucomp nvidia-persistenced nvidia-firmware nvidia-fabricmanager
+Pin: version 595.112.13-1ubuntu1
 Pin-Priority: 1001
 
 # Every other driver package from the CUDA repo stays out: no DKMS
