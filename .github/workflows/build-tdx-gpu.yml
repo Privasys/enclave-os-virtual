@@ -66,6 +66,9 @@ env:
   # checksum database (no GONOSUMDB): the toolchain itself is pinned in go.mod.
   CVM_KERNEL_TAG: kernel-v0.5.3
   CVM_IMAGES_TAG: tdx-gpu-v0.6.6
+  # The commit CVM_IMAGES_TAG points to. A tag can be moved or re-pushed; the
+  # build fails unless the clone is exactly this commit. Bump both together.
+  CVM_IMAGES_SHA: ad0d819690bb641cfc2351f05972af50e3d4ba0d
   RA_TLS_CLIENTS_REF: 69358de81d1a74d39fa86e5945d41f0fa5dbb13f
   VAULTS_CLIENT_REF: d3aab925133c9a5d99391b03e92601943a4dff71
   XCADDY_VERSION: v0.4.7
@@ -264,12 +267,18 @@ jobs:
             exit 1
           fi
           gh repo clone Privasys/cvm-images build/cvm-images -- --depth 1 --branch "$CVM_IMAGES_TAG"
-          echo "Cloned cvm-images at $CVM_IMAGES_TAG"
+          GOT=$(git -C build/cvm-images rev-parse HEAD)
+          if [ "$GOT" != "$CVM_IMAGES_SHA" ]; then
+            echo "::error::cvm-images $CVM_IMAGES_TAG is $GOT, expected $CVM_IMAGES_SHA"
+            exit 1
+          fi
+          echo "Cloned cvm-images at $CVM_IMAGES_TAG ($GOT)"
 
       - name: Install mkosi and build dependencies
         run: |
+          # mkosi v26, pinned by commit: it assembles the measured image.
           sudo pip3 install --break-system-packages pefile \
-            'mkosi @ https://github.com/systemd/mkosi/archive/refs/tags/v26.tar.gz'
+            'mkosi @ https://github.com/systemd/mkosi/archive/84af20892b61c8e177e391f997ded8b4cb5514f2.tar.gz'
           # Seed apt's archive with the cached .debs; apt checks each against
           # the signed index and downloads only what is missing or newer.
           mkdir -p ~/apt-debs
