@@ -1,4 +1,4 @@
-# Pin the patched cvm-images kernel ABI (7.0.0-43-generic) and block any
+# Pin the patched cvm-images kernel ABI (7.0.0-44-generic) and block any
 # newer Ubuntu HWE kernel from being installed alongside it.
 #
 # Why: nvidia-driver-595-server-open and various other Recommends pull in
@@ -13,10 +13,8 @@
 # This pin keeps the boot kernel deterministic at the exact ABI shipped in
 # build/kernel/debs/ from the cvm-images kernel-v* GitHub release.
 #
-# When cvm-images bumps the kernel ABI, update both:
-#   1. The version numbers below.
-#   2. The explicit linux-modules-nvidia-595-server-open-<abi> package in
-#      build/image-gpu/mkosi.conf.
+# When cvm-images bumps the kernel ABI, update the version numbers below
+# and the kernel packages in build/image-gpu/mkosi.conf.
 
 # Block the floating meta-packages that always resolve to the latest ABI.
 Package: linux-image-generic-hwe-24.04 linux-headers-generic-hwe-24.04 linux-modules-nvidia-595-server-open-generic-6.17 linux-modules-nvidia-595-server-open-generic-7.0 linux-modules-nvidia-595-server-open-generic-hwe-24.04 linux-modules-nvidia-595-server-generic-6.17 linux-modules-nvidia-595-server-generic-7.0 linux-modules-nvidia-595-server-generic-hwe-24.04
