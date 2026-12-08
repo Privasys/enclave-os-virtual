@@ -276,3 +276,23 @@ func TestRemainingMustBeOtherMembersOfTheGroup(t *testing.T) {
 		})
 	}
 }
+
+// The shared vector with privasys.id (idp internal/fido2/member_destroyed_test.go):
+// the same statement and inputs give the same digest and vault_op on both sides.
+func TestDestroyedBindingMatchesTheIdentityProvider(t *testing.T) {
+	st := `{"v":1,"type":"privasys-member-destroyed","group_id":"274d4c4f-353d-4b7e-8aea-1a11b7697e0a","group_name":"prod-v0.44.0","member_id":"unknown","member_name":"paris-54304",` +
+		`"remaining":[{"name":"london-54304","endpoint":"10.0.0.1:54304"},{"name":"roubaix-54304","endpoint":"10.0.0.2:54304"}],` +
+		`"endpoint":"141.94.219.130:54304","evidence":"par-1 reinstalled with empty disks on 2026-12-05; the vault store is gone","stated_at":1796700000}`
+	sum := sha256.Sum256([]byte(st))
+	target := hex.EncodeToString(sum[:])
+	if target != "9c5b6f6991a0ff88dfad8adfca8674683fd11afc0b04f240050f3cdf751a454c" {
+		t.Fatalf("statement digest %s", target)
+	}
+	op, err := DestroyedBinding("274d4c4f-353d-4b7e-8aea-1a11b7697e0a", "unknown", target, "oidc:0:user-sub", "AAAAAAAAAAAAAAAAAAAAAA", 1796700600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op != "fMqEOmP_alFQ7VBPtr9HjJkDJz22_iwaji_tFRc8zso" {
+		t.Fatalf("vault_op %s", op)
+	}
+}
