@@ -8,6 +8,7 @@ import (
 
 	"github.com/Privasys/enclave-os-virtual/internal/edge"
 	"github.com/Privasys/enclave-os-virtual/internal/launcher"
+	"github.com/Privasys/enclave-os-virtual/pkg/routeauth"
 )
 
 // serveAppHost serves a request for a registered app host. The steps run in
@@ -36,6 +37,13 @@ func (s *Server) serveAppHost(w http.ResponseWriter, r *http.Request, host strin
 		return
 	}
 	stripRuntimeAssertions(r)
+	// A path with an encoded slash can mean one route to the gates below
+	// (which match the decoded path) and another to the app's router: on a
+	// host whose leg or routes depend on the path, it is refused outright.
+	if routeauth.EncodedSlash(r) && s.pathGated(host) {
+		s.jsonError(w, http.StatusBadRequest, "an encoded slash (%2F) in the path is not accepted on this app")
+		return
+	}
 	w, r, ok := s.serveLeg(w, r, host)
 	if !ok {
 		return
@@ -62,6 +70,19 @@ func (s *Server) serveAppHost(w http.ResponseWriter, r *http.Request, host strin
 	// around the app proxy, from the measured price table (apifee.go).
 	// Unpriced requests pass through.
 	s.serveAppBilled(w, r, containerName)
+}
+
+// pathGated reports whether what reaches host's app depends on the request
+// path: the host declares surfaces (public routes or static paths), or its
+// container declares guarded routes.
+func (s *Server) pathGated(host string) bool {
+	if surf := s.surfacesOf(host); surf != nil && !surf.Empty() {
+		return true
+	}
+	if name := s.launcher.AppHostnameToContainer(host); name != "" {
+		return len(s.launcher.ContainerFreezeState(name).RouteAuth) > 0
+	}
+	return false
 }
 
 // serveRuntimePaths answers the paths the enclave OS serves on an app's name

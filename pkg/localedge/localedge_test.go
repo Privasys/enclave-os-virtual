@@ -335,3 +335,24 @@ func TestClearRefusalsCarryTheClearHeaders(t *testing.T) {
 		t.Errorf("held static page: %d %v", res.StatusCode, res.Header)
 	}
 }
+
+// A path with an encoded slash is refused when the leg or a guarded route
+// depends on the path, in either case; the decoded spelling behaves as
+// before, and an app that declares nothing path-dependent is untouched.
+func TestAnEncodedSlashIsRefused(t *testing.T) {
+	e := newEdge(t, manifest, owner)
+	e.configured.Store(true)
+	for _, p := range []string{"/api%2Fadmin", "/api%2fadmin", "/hooks%2Fdemo", "/assets%2F..%2Fapi%2Fadmin"} {
+		if res, _ := do(e, "GET", p, map[string]string{"Authorization": "Bearer dev"}); res.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: %d, want 400", p, res.StatusCode)
+		}
+	}
+	if res, _ := do(e, "GET", "/api/admin", map[string]string{"Authorization": "Bearer dev"}); res.StatusCode != 200 {
+		t.Errorf("the decoded route: %d", res.StatusCode)
+	}
+	plain := newEdge(t, `{"configure": {"endpoint": "/configure"}}`, owner)
+	plain.configured.Store(true)
+	if res, _ := do(plain, "GET", "/files/a%2Fb", nil); res.StatusCode != 200 {
+		t.Errorf("an app without surfaces or guarded routes: %d", res.StatusCode)
+	}
+}

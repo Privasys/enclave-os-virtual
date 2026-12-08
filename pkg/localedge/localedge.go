@@ -303,6 +303,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stripRuntimeHeaders(r.Header)
+	// As on the platform: a path with an encoded slash is refused when the
+	// leg or a guarded route depends on the path.
+	if routeauth.EncodedSlash(r) && ((e.surf != nil && !e.surf.Empty()) || len(e.routes) > 0) {
+		jsonError(w, http.StatusBadRequest, "an encoded slash (%2F) in the path is not accepted on this app")
+		e.logf("%s %s  refused: encoded slash in the path", r.Method, r.URL.EscapedPath())
+		return
+	}
 	client, _, _ := net.SplitHostPort(r.RemoteAddr)
 	r = r.WithContext(context.WithValue(r.Context(), clientKey{}, client))
 	path := r.URL.Path

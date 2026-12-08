@@ -92,6 +92,21 @@ func PathKey(p string) string {
 	return strings.ToLower(path.Clean(surfaces.CanonicalPath(p)))
 }
 
+// EncodedSlash reports whether r's path carries an encoded slash ("%2F",
+// either case), as sent or left after one decoding (a double-encoded
+// "%252F"). The gates match the decoded path, where it is a separator, and
+// an app's router may read it as part of a segment: such a path can mean two
+// things. A host with guarded routes or declared surfaces refuses it.
+func EncodedSlash(r *http.Request) bool {
+	raw := r.URL.EscapedPath()
+	if i := strings.IndexByte(r.RequestURI, '?'); i >= 0 {
+		raw += r.RequestURI[:i]
+	} else {
+		raw += r.RequestURI
+	}
+	return strings.Contains(strings.ToLower(raw), "%2f") || strings.Contains(strings.ToLower(r.URL.Path), "%2f")
+}
+
 // CheckSurfaces refuses a guarded route that is also declared public or
 // static: the clear leg is anonymous and strips the bearer, so the route
 // could never be checked. The launcher refuses such an image at load, and

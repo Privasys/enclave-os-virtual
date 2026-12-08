@@ -377,6 +377,9 @@ func (s *Surfaces) Validate() error {
 		if p == "" || !strings.HasPrefix(p, "/") {
 			return fmt.Errorf("surfaces.static[%d]: %q is not an absolute path", i, p)
 		}
+		if strings.Contains(p, "%") {
+			return fmt.Errorf("surfaces.static[%d]: %q: paths are declared decoded, without %%", i, p)
+		}
 		if isAPI(p) || strings.HasPrefix(p, "/api") && (p == "/api" || p == "/api/") {
 			return fmt.Errorf("surfaces.static[%d]: %q is on the data plane; declare an explicit public route instead", i, p)
 		}
@@ -390,6 +393,9 @@ func (s *Surfaces) Validate() error {
 		p := strings.TrimSpace(r.Path)
 		if p == "" || !strings.HasPrefix(p, "/") {
 			return fmt.Errorf("surfaces.public[%d]: %q is not an absolute path", i, r.Path)
+		}
+		if strings.Contains(p, "%") {
+			return fmt.Errorf("surfaces.public[%d]: %q: paths are declared decoded, without %%", i, p)
 		}
 		if p == "/" {
 			return fmt.Errorf("surfaces.public[%d]: a public route cannot be the whole origin; declare the paths", i)
@@ -457,7 +463,9 @@ var neverAllowed = map[string]bool{
 func AddLegacyStatic(s *Surfaces, label string) *Surfaces {
 	var prefixes []string
 	for _, p := range strings.Split(label, ",") {
-		if p = strings.TrimSpace(p); p != "" {
+		// Paths are declared decoded: an entry with "%" is left out, so it
+		// can never make anything public.
+		if p = strings.TrimSpace(p); p != "" && !strings.Contains(p, "%") {
 			prefixes = append(prefixes, p)
 		}
 	}

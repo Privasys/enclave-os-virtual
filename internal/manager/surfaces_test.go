@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/Privasys/enclave-os-virtual/internal/edge"
+	"github.com/Privasys/enclave-os-virtual/internal/launcher"
 	"github.com/Privasys/enclave-os-virtual/pkg/surfaces"
 )
 
@@ -525,5 +526,44 @@ func TestStaticPagesCarryTheDeclaredSecurityHeaders(t *testing.T) {
 	w.WriteHeader(http.StatusOK)
 	if rec.Result().Header.Get("Content-Security-Policy") != "" {
 		t.Error("page security headers are for static responses only")
+	}
+}
+
+// On a host with surfaces, a path with an encoded slash is refused before
+// the leg is chosen, whichever leg it arrives on; the decoded spelling is
+// served as before.
+func TestAnEncodedSlashIsRefusedOnAPathGatedHost(t *testing.T) {
+	log := zap.NewNop()
+	s := New(Config{}, log, launcher.New(launcher.Config{}, log), nil)
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "APP "+r.URL.EscapedPath())
+	}))
+	t.Cleanup(app.Close)
+	const host = "records.apps.test"
+	s.RegisterAppHost(host, strings.TrimPrefix(app.URL, "http://"))
+	surf, err := surfaces.Parse(`{"surfaces":{"public":[{"method":"GET","path":"/api/v1/records/"}]}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetSurfaces(host, surf)
+	h := s.handler()
+	call := func(path, marker string) (int, string) {
+		r := httptest.NewRequest("GET", "http://"+host+path, nil)
+		r.Host = host
+		r.RemoteAddr = "10.88.0.1:40000"
+		r.Header.Set(edge.Header, marker)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code, w.Body.String()
+	}
+	for _, p := range []string{"/api/v1/records%2F42", "/api/v1/records%2f42", "/api/v1%2Frecords/42"} {
+		for _, m := range []string{"terminate", "direct"} {
+			if code, body := call(p, m); code != http.StatusBadRequest || strings.Contains(body, "APP") {
+				t.Errorf("%s (%s): %d %q, want 400 before the app", p, m, code, body)
+			}
+		}
+	}
+	if code, body := call("/api/v1/records/42", "terminate"); code != http.StatusOK || !strings.Contains(body, "APP") {
+		t.Errorf("the decoded public path: %d %q", code, body)
 	}
 }

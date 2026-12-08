@@ -85,6 +85,17 @@ func Parse(raw string) ([]RouteAuth, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Paths are declared decoded. The gates match the decoded request path,
+	// so an encoded spelling in the manifest could name a route the gate
+	// never compares against: refuse it rather than guess.
+	if strings.Contains(doc.Configure.Endpoint, "%") {
+		return nil, fmt.Errorf("routeauth: configure endpoint %q: paths are declared decoded, without %%", doc.Configure.Endpoint)
+	}
+	for _, t := range doc.Tools {
+		if strings.Contains(t.Endpoint, "%") {
+			return nil, fmt.Errorf("routeauth: tool %q: endpoint %q: paths are declared decoded, without %%", t.Name, t.Endpoint)
+		}
+	}
 	var out []RouteAuth
 	for _, t := range doc.Tools {
 		if strings.TrimSpace(t.XPrivasys.Auth) == "" {
