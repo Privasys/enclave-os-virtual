@@ -34,19 +34,26 @@ func (f *fakeMarks) mark(t *testing.T, iss, sub, endpoint, memberID string) Dest
 	return f.statement(t, iss, sub, endpoint, memberID, destroyedType, 1796700000)
 }
 
-// statement builds a statement of any type and date, approved by sub.
+// statement builds a statement of any type and date, approved by sub at
+// stated_at (the identity provider's iat).
 func (f *fakeMarks) statement(t *testing.T, iss, sub, endpoint, memberID, typ string, statedAt int64) DestroyedMark {
 	t.Helper()
-	st := fmt.Sprintf(`{"v":1,"type":%q,"group_id":"g44","group_name":"prod-v0.44.0","member_id":%q,"endpoint":%q,"evidence":"host reinstalled, store gone","stated_at":%d}`, typ, memberID, endpoint, statedAt)
+	return f.statementAt(t, iss, sub, endpoint, memberID, typ, statedAt, statedAt)
+}
+
+// statementAt is statement with the approval's iat chosen apart from stated_at.
+func (f *fakeMarks) statementAt(t *testing.T, iss, sub, endpoint, memberID, typ string, statedAt, iat int64) DestroyedMark {
+	t.Helper()
+	st := fmt.Sprintf(`{"v":1,"type":%q,"group_id":"g44","group_name":"prod-v0.44.0","member_id":%q,"member_name":"gone-member","remaining":[{"name":"one","endpoint":"s1:54304"},{"name":"two","endpoint":"s2:54304"}],"endpoint":%q,"evidence":"host reinstalled, store gone","stated_at":%d}`, typ, memberID, endpoint, statedAt)
 	sum := sha256.Sum256([]byte(st))
-	nonce, exp := fmt.Sprintf("n%d", len(f.tokens)), int64(1796700300)
+	nonce, exp := fmt.Sprintf("n%d", len(f.tokens)), iat+300
 	op, err := DestroyedBinding("g44", strings.ToLower(memberID), hex.EncodeToString(sum[:]), "oidc:0:"+sub, nonce, exp)
 	if err != nil {
 		t.Fatal(err)
 	}
 	token := fmt.Sprintf("tok%d", len(f.tokens))
 	f.tokens[token] = map[string]interface{}{"iss": iss, "sub": sub, "amr": []interface{}{"webauthn"},
-		"nonce": nonce, "exp": float64(exp), "vault_op": op}
+		"nonce": nonce, "exp": float64(exp), "iat": float64(iat), "vault_op": op}
 	return DestroyedMark{Statement: []byte(st), ApprovalToken: token}
 }
 
@@ -219,5 +226,52 @@ func TestAnUnverifiedWithdrawalStopsTheMove(t *testing.T) {
 	}
 	if err := renewGone(src, dst, "s3:54304", "s4:54304"); err == nil || !strings.Contains(err.Error(), "owner") {
 		t.Fatalf("Renew = %v, want the foreign withdrawal refused", err)
+	}
+}
+
+// stated_at orders a member's statements, so it must be the time of the
+// owner's step-up: a statement dated a year after its approval, which would
+// beat every later withdrawal, stops the move. Within 10 minutes is fine.
+func TestStatedAtMustMatchTheApproval(t *testing.T) {
+	const year = int64(365 * 24 * 3600)
+	_, src, dst, f := destroyedFleet(t)
+	src.Destroyed = []DestroyedMark{
+		f.statementAt(t, "https://privasys.id", "bertrand", "s3:54304", "unknown", destroyedType, 1796700000+year, 1796700000),
+		f.mark(t, "https://privasys.id", "bertrand", "s4:54304", "unknown"),
+	}
+	if err := renewGone(src, dst, "s3:54304", "s4:54304"); err == nil || !strings.Contains(err.Error(), "dated") {
+		t.Fatalf("Renew = %v, want the far-dated statement refused", err)
+	}
+
+	_, src, dst, f = destroyedFleet(t)
+	src.Destroyed = []DestroyedMark{
+		f.statementAt(t, "https://privasys.id", "bertrand", "s3:54304", "unknown", destroyedType, 1796700000+540, 1796700000),
+		f.mark(t, "https://privasys.id", "bertrand", "s4:54304", "unknown"),
+	}
+	if err := renewGone(src, dst, "s3:54304", "s4:54304"); err != nil {
+		t.Fatalf("9 minutes apart: %v", err)
+	}
+}
+
+// The members the card showed as remaining must be other members of the
+// source group, each once.
+func TestRemainingMustBeOtherMembersOfTheGroup(t *testing.T) {
+	for name, remaining := range map[string]string{
+		"outside the group": `[{"name":"x","endpoint":"x9:54304"}]`,
+		"the marked member": `[{"name":"me","endpoint":"s3:54304"}]`,
+		"named twice":       `[{"name":"one","endpoint":"s1:54304"},{"name":"one","endpoint":"s1:54304"}]`,
+		"no name":           `[{"name":"","endpoint":"s1:54304"}]`,
+		"none":              `[]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, src, dst, f := destroyedFleet(t)
+			m := f.mark(t, "https://privasys.id", "bertrand", "s3:54304", "unknown")
+			m.Statement = []byte(strings.Replace(string(m.Statement),
+				`[{"name":"one","endpoint":"s1:54304"},{"name":"two","endpoint":"s2:54304"}]`, remaining, 1))
+			src.Destroyed = []DestroyedMark{m}
+			if err := renewGone(src, dst, "s3:54304", "s4:54304"); err == nil {
+				t.Fatal("the move went ahead")
+			}
+		})
 	}
 }

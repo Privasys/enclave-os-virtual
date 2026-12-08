@@ -44,6 +44,10 @@ const withdrawnType = "privasys-member-destroyed-withdrawn"
 // lost with its store.
 const memberIDUnknown = "unknown"
 
+// statedAtSkew is how far (seconds) a statement's stated_at may be from the
+// iat of the step-up that approved it.
+const statedAtSkew = 10 * 60
+
 // DestroyedMark is a signed statement that one member of a source group was
 // destroyed with its host: the statement's exact bytes and the step-up token
 // that approves them.
@@ -59,9 +63,20 @@ type destroyedStatement struct {
 	GroupID   string `json:"group_id"`
 	GroupName string `json:"group_name"`
 	MemberID  string `json:"member_id"`
-	Endpoint  string `json:"endpoint"`
-	Evidence  string `json:"evidence"`
-	StatedAt  int64  `json:"stated_at"`
+	// MemberName and Remaining are what the owner's card shows: the member's
+	// name and the members the group keeps. They are signed with the rest,
+	// so the card never shows text the control plane chose.
+	MemberName string            `json:"member_name"`
+	Remaining  []remainingMember `json:"remaining"`
+	Endpoint   string            `json:"endpoint"`
+	Evidence   string            `json:"evidence"`
+	StatedAt   int64             `json:"stated_at"`
+}
+
+// remainingMember is one member the group keeps, as a statement names it.
+type remainingMember struct {
+	Name     string `json:"name"`
+	Endpoint string `json:"endpoint"`
 }
 
 // LastingApprovalVerifier checks a step-up token's signature, issuer and
@@ -190,6 +205,21 @@ func verifyDestroyed(marks []DestroyedMark, verify LastingApprovalVerifier, owne
 			return nil, fmt.Errorf("vaultkey: destroyed mark %d names %s, which is not a member of the source group", i, ep)
 		case !gone[ep]:
 			return nil, fmt.Errorf("vaultkey: destroyed mark %d names %s, which the move does not name gone", i, ep)
+		case strings.TrimSpace(st.MemberName) == "" || len(st.Remaining) == 0:
+			return nil, fmt.Errorf("vaultkey: destroyed mark %d names no member name or no remaining members", i)
+		}
+		// What the card showed as remaining must be members of this group,
+		// other than the one marked, each once.
+		seenRemaining := map[string]bool{}
+		for _, r := range st.Remaining {
+			rep, err := normEndpoint(r.Endpoint)
+			switch {
+			case err != nil || strings.TrimSpace(r.Name) == "":
+				return nil, fmt.Errorf("vaultkey: destroyed mark %d names a remaining member without a name or address", i)
+			case !sourceEnds[rep] || rep == ep || seenRemaining[rep]:
+				return nil, fmt.Errorf("vaultkey: destroyed mark %d names %s as remaining, which is not another member of the source group", i, r.Endpoint)
+			}
+			seenRemaining[rep] = true
 		}
 		if prev, seen := byEndpoint[ep]; seen && prev.statedAt == st.StatedAt {
 			return nil, fmt.Errorf("vaultkey: two statements for %s carry the same stated_at", ep)
@@ -205,6 +235,16 @@ func verifyDestroyed(marks []DestroyedMark, verify LastingApprovalVerifier, owne
 		}
 		if !stepUp(claims["amr"]) {
 			return nil, fmt.Errorf("vaultkey: the destroyed mark for %s was not a step-up approval", ep)
+		}
+		// stated_at orders a member's statements, so it must be the time of
+		// the owner's step-up, not a number whoever drafted the statement
+		// chose: within statedAtSkew of the identity provider's iat.
+		iatF, ok := claims["iat"].(float64)
+		if !ok {
+			return nil, fmt.Errorf("vaultkey: the destroyed mark for %s carries no issue time", ep)
+		}
+		if d := st.StatedAt - int64(iatF); d > statedAtSkew || d < -statedAtSkew {
+			return nil, fmt.Errorf("vaultkey: the destroyed mark for %s is dated %d s from its approval", ep, d)
 		}
 		vaultOp, _ := claims["vault_op"].(string)
 		nonce, _ := claims["nonce"].(string)
