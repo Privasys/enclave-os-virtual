@@ -16,6 +16,37 @@ if [ "$profile" = "production" ]; then
         exit 1
     fi
     echo "production profile: sshd binary removed and units masked"
+
+    # The serial console belongs to the host, and in TDX the host is the
+    # adversary. It keeps the kernel and boot output (console=ttyS0, read for
+    # checks), but no login of any kind is ever offered on it: systemd's
+    # getty generator would otherwise start serial-getty@ttyS0 from the
+    # kernel command line. Every account is locked as well (checked below).
+    systemctl mask getty.target getty@.service serial-getty@.service \
+        serial-getty@ttyS0.service console-getty.service debug-shell.service
+
+    # A host can force a boot failure (withhold a disk, break the network)
+    # to send the TD into emergency.target. There it powers off rather than
+    # offer a console path, which would otherwise rest on sulogin refusing a
+    # locked root and on SYSTEMD_SULOGIN_FORCE never being set.
+    for unit in emergency rescue; do
+        mkdir -p "/etc/systemd/system/$unit.service.d"
+        cat > "/etc/systemd/system/$unit.service.d/50-poweroff.conf" <<'DROPIN'
+[Service]
+ExecStartPre=
+ExecStart=
+ExecStart=/usr/bin/systemctl --force poweroff
+DROPIN
+    done
+
+    # No PAM module accepts an empty password.
+    for f in /etc/pam.d/*; do
+        sed -i -E 's/[[:space:]]+nullok([[:space:]]|$)/\1/' "$f"
+    done
+    echo "production profile: console logins masked, emergency and rescue power off, nullok removed"
+
+    # The build fails if any of it does not hold.
+    . /usr/lib/enclave-os/check-no-console-login.sh
 fi
 
 # Instance metadata never runs as code: it is set by whoever controls the VM
