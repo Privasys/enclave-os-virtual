@@ -36,6 +36,10 @@ const OpMemberDestroyed = "member_destroyed"
 // destroyedType is the statement's type, so it can never be read as anything else.
 const destroyedType = "privasys-member-destroyed"
 
+// withdrawnType is a signed statement withdrawing an earlier mark for the same
+// member. The latest statement per member (by stated_at) decides.
+const withdrawnType = "privasys-member-destroyed-withdrawn"
+
 // memberIDUnknown is the member id of a statement about a member whose id was
 // lost with its store.
 const memberIDUnknown = "unknown"
@@ -127,11 +131,13 @@ func ownerOf(policy json.RawMessage) (keyOwner, error) {
 	return keyOwner{Issuer: o.Issuer, Sub: o.Sub}, nil
 }
 
-// verifyDestroyed checks each mark against the key's owner and the source
-// group, and returns the destroyed members by normalised endpoint. Every mark
-// must verify: one that does not stops the move rather than being dropped, so
-// a bad mark is always seen. sourceEnds are the header's endpoints, gone the
-// endpoints named gone (both normalised).
+// verifyDestroyed checks each statement (marks and withdrawals) against the
+// key's owner and the source group, and returns the members whose latest
+// statement is a mark, by normalised endpoint. Every statement must verify:
+// one that does not stops the move rather than being dropped, so a bad one is
+// always seen. Two statements for one member with the same stated_at are
+// refused, as neither can be the latest. sourceEnds are the header's
+// endpoints, gone the endpoints named gone (both normalised).
 func verifyDestroyed(marks []DestroyedMark, verify LastingApprovalVerifier, owner keyOwner, sourceEnds, gone map[string]bool) (map[string]destroyedMember, error) {
 	out := map[string]destroyedMember{}
 	if len(marks) == 0 {
@@ -140,6 +146,12 @@ func verifyDestroyed(marks []DestroyedMark, verify LastingApprovalVerifier, owne
 	if verify == nil {
 		return nil, errors.New("vaultkey: destroyed marks were sent but this runtime has no approval verifier")
 	}
+	type latest struct {
+		member    destroyedMember
+		statedAt  int64
+		withdrawn bool
+	}
+	byEndpoint := map[string]latest{}
 	group := ""
 	for i, m := range marks {
 		var st destroyedStatement
@@ -149,8 +161,10 @@ func verifyDestroyed(marks []DestroyedMark, verify LastingApprovalVerifier, owne
 			return nil, fmt.Errorf("vaultkey: destroyed mark %d: %w", i, err)
 		}
 		switch {
-		case st.V != 1 || st.Type != destroyedType:
+		case st.V != 1 || (st.Type != destroyedType && st.Type != withdrawnType):
 			return nil, fmt.Errorf("vaultkey: destroyed mark %d is not a member-destroyed statement", i)
+		case st.StatedAt <= 0:
+			return nil, fmt.Errorf("vaultkey: destroyed mark %d carries no stated_at", i)
 		case st.GroupID == "" || st.MemberID == "" || st.Evidence == "":
 			return nil, fmt.Errorf("vaultkey: destroyed mark %d names no group, member or evidence", i)
 		case group != "" && st.GroupID != group:
@@ -177,8 +191,8 @@ func verifyDestroyed(marks []DestroyedMark, verify LastingApprovalVerifier, owne
 		case !gone[ep]:
 			return nil, fmt.Errorf("vaultkey: destroyed mark %d names %s, which the move does not name gone", i, ep)
 		}
-		if _, dup := out[ep]; dup {
-			return nil, fmt.Errorf("vaultkey: two destroyed marks name %s", ep)
+		if prev, seen := byEndpoint[ep]; seen && prev.statedAt == st.StatedAt {
+			return nil, fmt.Errorf("vaultkey: two statements for %s carry the same stated_at", ep)
 		}
 		claims, err := verify(m.ApprovalToken)
 		if err != nil {
@@ -207,7 +221,18 @@ func verifyDestroyed(marks []DestroyedMark, verify LastingApprovalVerifier, owne
 		if known == memberIDUnknown {
 			known = ""
 		}
-		out[ep] = destroyedMember{endpoint: ep, memberID: known, groupID: st.GroupID, evidence: st.Evidence}
+		if prev, seen := byEndpoint[ep]; !seen || st.StatedAt > prev.statedAt {
+			byEndpoint[ep] = latest{
+				member:    destroyedMember{endpoint: ep, memberID: known, groupID: st.GroupID, evidence: st.Evidence},
+				statedAt:  st.StatedAt,
+				withdrawn: st.Type == withdrawnType,
+			}
+		}
+	}
+	for ep, l := range byEndpoint {
+		if !l.withdrawn {
+			out[ep] = l.member
+		}
 	}
 	return out, nil
 }

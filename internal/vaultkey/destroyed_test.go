@@ -31,7 +31,13 @@ func (f *fakeMarks) verify(token string) (map[string]interface{}, error) {
 // mark builds a statement for endpoint and has sub approve it.
 func (f *fakeMarks) mark(t *testing.T, iss, sub, endpoint, memberID string) DestroyedMark {
 	t.Helper()
-	st := fmt.Sprintf(`{"v":1,"type":"privasys-member-destroyed","group_id":"g44","group_name":"prod-v0.44.0","member_id":%q,"endpoint":%q,"evidence":"host reinstalled, store gone","stated_at":1796700000}`, memberID, endpoint)
+	return f.statement(t, iss, sub, endpoint, memberID, destroyedType, 1796700000)
+}
+
+// statement builds a statement of any type and date, approved by sub.
+func (f *fakeMarks) statement(t *testing.T, iss, sub, endpoint, memberID, typ string, statedAt int64) DestroyedMark {
+	t.Helper()
+	st := fmt.Sprintf(`{"v":1,"type":%q,"group_id":"g44","group_name":"prod-v0.44.0","member_id":%q,"endpoint":%q,"evidence":"host reinstalled, store gone","stated_at":%d}`, typ, memberID, endpoint, statedAt)
 	sum := sha256.Sum256([]byte(st))
 	nonce, exp := fmt.Sprintf("n%d", len(f.tokens)), int64(1796700300)
 	op, err := DestroyedBinding("g44", strings.ToLower(memberID), hex.EncodeToString(sum[:]), "oidc:0:"+sub, nonce, exp)
@@ -176,5 +182,42 @@ func TestADestroyedMemberThatAnswersStopsTheMove(t *testing.T) {
 				t.Fatalf("Renew = %v, want the move stopped", err)
 			}
 		})
+	}
+}
+
+// A withdrawal later than the mark puts the member back in the count (2 of 4,
+// refused); a mark later than a withdrawal counts it out again (2 of 2).
+func TestTheLatestStatementPerMemberDecides(t *testing.T) {
+	_, src, dst, f := destroyedFleet(t)
+	src.Destroyed = []DestroyedMark{
+		f.statement(t, "https://privasys.id", "bertrand", "s3:54304", "unknown", destroyedType, 100),
+		f.statement(t, "https://privasys.id", "bertrand", "s3:54304", "unknown", withdrawnType, 200),
+	}
+	if err := renewGone(src, dst, "s3:54304", "s4:54304"); err == nil || !strings.Contains(err.Error(), "majority") {
+		t.Fatalf("withdrawn mark: %v, want the majority refusal", err)
+	}
+
+	_, src, dst, f = destroyedFleet(t)
+	src.Destroyed = []DestroyedMark{
+		f.statement(t, "https://privasys.id", "bertrand", "s3:54304", "unknown", withdrawnType, 100),
+		f.statement(t, "https://privasys.id", "bertrand", "s3:54304", "unknown", destroyedType, 300),
+		f.statement(t, "https://privasys.id", "bertrand", "s4:54304", "unknown", destroyedType, 100),
+	}
+	if err := renewGone(src, dst, "s3:54304", "s4:54304"); err != nil {
+		t.Fatalf("mark after a withdrawal: %v", err)
+	}
+}
+
+// A withdrawal must verify like a mark: one signed by someone else stops the
+// move, whatever it would have decided.
+func TestAnUnverifiedWithdrawalStopsTheMove(t *testing.T) {
+	_, src, dst, f := destroyedFleet(t)
+	src.Destroyed = []DestroyedMark{
+		f.mark(t, "https://privasys.id", "bertrand", "s3:54304", "unknown"),
+		f.mark(t, "https://privasys.id", "bertrand", "s4:54304", "unknown"),
+		f.statement(t, "https://privasys.id", "platform-admin", "s4:54304", "unknown", withdrawnType, 1796700500),
+	}
+	if err := renewGone(src, dst, "s3:54304", "s4:54304"); err == nil || !strings.Contains(err.Error(), "owner") {
+		t.Fatalf("Renew = %v, want the foreign withdrawal refused", err)
 	}
 }
