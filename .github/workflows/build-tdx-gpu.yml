@@ -331,12 +331,13 @@ jobs:
           popd
           fix_symlink "build/cvm-images/common/mkosi.extra/etc/resolv.conf"
 
-          # 3. cvm-images GPU-specific overlay symlinks
-          pushd build/cvm-images/images/tdx-gpu/mkosi.extra/etc/systemd/system/multi-user.target.wants
-          for f in nvidia-persistenced.service; do
-            fix_symlink "$f"
-          done
-          popd
+          # 3. cvm-images GPU-specific overlay symlinks. Later cvm-images tags
+          # drop this link (nvidia-persistenced is masked in postinst), and
+          # the directory with it.
+          WANTS=build/cvm-images/images/tdx-gpu/mkosi.extra/etc/systemd/system/multi-user.target.wants
+          if [ -d "$WANTS" ]; then
+            fix_symlink "$WANTS/nvidia-persistenced.service"
+          fi
 
       - name: Build image
         run: |
