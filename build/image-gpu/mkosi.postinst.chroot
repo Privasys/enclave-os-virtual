@@ -29,7 +29,6 @@ fi
 # loading the CC modules and sets persistence mode itself (nvidia-smi -pm 1).
 # Before 595.112.13 came from NVIDIA, Ubuntu's packaging left the daemon
 # out, so masking it keeps the image as it ran.
-# The cvm-images tdx-gpu overlay at CVM_IMAGES_TAG still enables it.
 systemctl mask nvidia-persistenced.service
 
 . /usr/lib/enclave-os/postinst-common.sh

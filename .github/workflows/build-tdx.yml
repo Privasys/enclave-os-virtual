@@ -59,7 +59,7 @@ env:
   # Go modules and the Go toolchain download are verified against the Go
   # checksum database (no GONOSUMDB): the toolchain itself is pinned in go.mod.
   CVM_KERNEL_TAG: kernel-v0.5.3
-  CVM_IMAGES_TAG: tdx-base-v0.4.1
+  CVM_IMAGES_TAG: tdx-base-v0.4.3
   RA_TLS_CLIENTS_REF: 69358de81d1a74d39fa86e5945d41f0fa5dbb13f
   VAULTS_CLIENT_REF: d3aab925133c9a5d99391b03e92601943a4dff71
   XCADDY_VERSION: v0.4.7

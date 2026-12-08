@@ -1,7 +1,0 @@
-# The driver userspace comes from NVIDIA's CUDA repo at the version of the
-# CC kernel modules (see cuda-repository-pin-600). Ubuntu's 595-server
-# userspace is kept out so a second, mismatched libcuda or nvidia-smi can
-# never be installed alongside it.
-Package: *nvidia*-595-server*
-Pin: release o=Ubuntu
-Pin-Priority: -1

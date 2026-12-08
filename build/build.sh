@@ -164,10 +164,12 @@ fi
 #   - Base: boot chain (boot.conf), common overlay (SSH, network, GCE keys,
 #     volatile mounts, sysctl), and post-installation scripts (vmlinuz, GRUB).
 #   - GPU: all of the above, plus NVIDIA APT pinning, prepare script,
-#     nvidia-persistenced overlay, and GPU kernel command line.
+#     cvm-runtime-init overlay, and GPU kernel command line.
 #
 # Pin to a specific cvm-images release tag so builds are reproducible.
-CVM_IMAGES_TAG="tdx-gpu-v0.2.0"
+# One tag serves both: a tdx-gpu-v* tag carries the whole repository.
+# CI pins the same trees in build-tdx.yml and build-tdx-gpu.yml.
+CVM_IMAGES_TAG="${CVM_IMAGES_TAG:-tdx-gpu-v0.6.6}"
 CVM_IMAGES_DIR="$SCRIPT_DIR/cvm-images"
 if [ ! -d "$CVM_IMAGES_DIR/common" ]; then
     echo ""

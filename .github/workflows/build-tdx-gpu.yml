@@ -65,7 +65,7 @@ env:
   # Go modules and the Go toolchain download are verified against the Go
   # checksum database (no GONOSUMDB): the toolchain itself is pinned in go.mod.
   CVM_KERNEL_TAG: kernel-v0.5.3
-  CVM_IMAGES_TAG: tdx-gpu-v0.6.2
+  CVM_IMAGES_TAG: tdx-gpu-v0.6.6
   RA_TLS_CLIENTS_REF: 69358de81d1a74d39fa86e5945d41f0fa5dbb13f
   VAULTS_CLIENT_REF: d3aab925133c9a5d99391b03e92601943a4dff71
   XCADDY_VERSION: v0.4.7
@@ -331,14 +331,6 @@ jobs:
           popd
           fix_symlink "build/cvm-images/common/mkosi.extra/etc/resolv.conf"
 
-          # 3. cvm-images GPU-specific overlay symlinks. Later cvm-images tags
-          # drop this link (nvidia-persistenced is masked in postinst), and
-          # the directory with it.
-          WANTS=build/cvm-images/images/tdx-gpu/mkosi.extra/etc/systemd/system/multi-user.target.wants
-          if [ -d "$WANTS" ]; then
-            fix_symlink "$WANTS/nvidia-persistenced.service"
-          fi
-
       - name: Build image
         run: |
           chmod +x build/image/mkosi.extra/usr/bin/luks-setup
@@ -363,11 +355,12 @@ jobs:
 
       - name: Record the NVIDIA driver packages
         # NVIDIA's CUDA repository is live, not covered by Snapshot=: log the
-        # exact .debs this image installed (pinned in cuda-repository-pin-600)
+        # exact .debs this image installed (pinned in cvm-images'
+        # cuda-repository-pin-600 at CVM_IMAGES_TAG)
         # so its measurement traces to them.
         run: |
           cd build/image-gpu
-          REV=$(awk '/^Pin: version 5/ {print $3}' mkosi.pkgmanager/etc/apt/preferences.d/cuda-repository-pin-600)
+          REV=$(awk '/^Pin: version 5/ {print $3}' ../cvm-images/images/tdx-gpu/mkosi.pkgmanager/etc/apt/preferences.d/cuda-repository-pin-600)
           [ -n "$REV" ] || { echo "::error::no driver version pin found"; exit 1; }
           DEBS=$(sudo find mkosi.pkgcache -name "*_${REV}_*.deb" | sort)
           for p in libnvidia-compute nvidia-firmware; do
