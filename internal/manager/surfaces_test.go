@@ -495,7 +495,8 @@ func TestStaticPagesCarryTheDeclaredSecurityHeaders(t *testing.T) {
 		t.Fatal("static refused")
 	}
 	w.Header().Set("Content-Security-Policy", "default-src *")
-	w.Header().Set("X-Frame-Options", "ALLOWALL")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Powered-By", "app")
 	w.WriteHeader(http.StatusOK)
 	h := rec.Result().Header
 	if got := h.Get("Content-Security-Policy"); got != "default-src 'self'; frame-ancestors 'none'" {
@@ -507,8 +508,13 @@ func TestStaticPagesCarryTheDeclaredSecurityHeaders(t *testing.T) {
 	if h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "no-referrer" {
 		t.Errorf("declared headers missing: %v", h)
 	}
-	if h.Get("X-Frame-Options") != "" {
-		t.Error("an undeclared header the app sent must be dropped")
+	// The app's own page security headers pass (not attested); anything
+	// outside that set and the allow-list is still dropped.
+	if h.Get("X-Frame-Options") != "DENY" {
+		t.Error("the app's own X-Frame-Options must pass")
+	}
+	if h.Get("X-Powered-By") != "" {
+		t.Error("an undeclared header outside the security set must be dropped")
 	}
 
 	rec = httptest.NewRecorder()

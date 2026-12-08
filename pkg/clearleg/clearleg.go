@@ -9,9 +9,14 @@
 // reduced to an allow-list (plus a route's declared ones), so no credential
 // reaches the app; response headers are reduced to an allow-list, so an app
 // cannot plant a cookie on its origin or leak an identity in a header. The
-// runtime adds its own headers after the scrub: the transport marker, the
-// CORS set when the app opened it, and on static responses the referrer
-// policy and the page security headers the manifest declares.
+// app's own page security headers (surfaces.SecurityHeaderNames) pass, since
+// each only restricts the browser; a Referrer-Policy passes only when it is
+// at least as strict as same-origin. Those are the app's and not attested.
+// The runtime adds its own headers after the scrub: the transport marker,
+// X-Content-Type-Options: nosniff when absent, the CORS set when the app
+// opened it, and on static responses the same-origin referrer policy where
+// none is left and the page security headers the manifest declares, which
+// win over the app's own and are the ones a verifier reads off the image.
 package clearleg
 
 import (
@@ -58,7 +63,8 @@ var requestAllow = canonical(map[string]bool{
 // responseAllow are the response headers of the app that survive on a public
 // or static route. Set-Cookie is deliberately absent: with no cookie ever set
 // on the app origin there is nothing for a browser to send back past the
-// gateway. The CORS set and the security headers are the runtime's own.
+// gateway. Page security headers pass separately (appSecurityHeaderKept); the
+// CORS set is the runtime's own.
 var responseAllow = canonical(map[string]bool{
 	"Content-Type":        true,
 	"Content-Length":      true,
@@ -83,6 +89,44 @@ func canonical(m map[string]bool) map[string]bool {
 		out[http.CanonicalHeaderKey(k)] = v
 	}
 	return out
+}
+
+// strictReferrerPolicies are the Referrer-Policy values at least as strict as
+// the platform's same-origin default: an app may tighten it, never loosen it.
+var strictReferrerPolicies = map[string]bool{
+	"no-referrer":   true,
+	"same-origin":   true,
+	"strict-origin": true,
+}
+
+// appSecurityHeaderKept reports whether an app's own response header survives
+// as a page security header (surfaces.SecurityHeaderNames). Each one only
+// restricts what a browser does with the page, so it passes, except a
+// Referrer-Policy that would loosen the default: it passes only when every
+// value it lists is strict. Headers passed this way are the app's, not
+// attested: a verifier reads only the declared ones off the image.
+func appSecurityHeaderKept(name string, values []string) bool {
+	name = http.CanonicalHeaderKey(name)
+	if !surfaces.SecurityHeaderNames[name] {
+		return false
+	}
+	if name != "Referrer-Policy" {
+		return true
+	}
+	seen := false
+	for _, v := range values {
+		for _, tok := range strings.Split(v, ",") {
+			tok = strings.ToLower(strings.TrimSpace(tok))
+			if tok == "" {
+				continue
+			}
+			if !strictReferrerPolicies[tok] {
+				return false
+			}
+			seen = true
+		}
+	}
+	return seen
 }
 
 // RequestAllowed reports whether a request header survives by default.
@@ -186,9 +230,14 @@ func (w *ResponseWriter) WriteHeader(code int) {
 	w.Status = code
 	h := w.ResponseWriter.Header()
 	for name := range h {
-		if !responseAllow[name] {
-			h.Del(name)
+		if responseAllow[name] || appSecurityHeaderKept(name, h.Values(name)) {
+			continue
 		}
+		h.Del(name)
+	}
+	// Every clear response tells the browser not to guess a content type.
+	if h.Get("X-Content-Type-Options") == "" {
+		h.Set("X-Content-Type-Options", "nosniff")
 	}
 	transport := w.Transport
 	if transport == "" {
@@ -200,10 +249,13 @@ func (w *ResponseWriter) WriteHeader(code int) {
 		h.Set("Access-Control-Expose-Headers", "Content-Type, ETag, Last-Modified, Retry-After, "+TransportHeader)
 	}
 	if w.Static {
-		h.Set("Referrer-Policy", "same-origin")
-		// Set after the scrub, from the measured declaration only: the
-		// app's own copies are gone, and a declared Referrer-Policy (strict
-		// values only, see surfaces) replaces the default.
+		// The default applies only where the app left no (strict) policy.
+		if h.Get("Referrer-Policy") == "" {
+			h.Set("Referrer-Policy", "same-origin")
+		}
+		// The measured declaration wins over the app's own headers: it is
+		// what a verifier reads off the image. A declared Referrer-Policy is
+		// strict by construction (see surfaces).
 		for name, value := range w.Security {
 			h.Set(name, value)
 		}

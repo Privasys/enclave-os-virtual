@@ -146,10 +146,11 @@ type Surfaces struct {
 	Direct string `json:"direct,omitempty"`
 	// SecurityHeaders are page security headers the runtime adds to every
 	// static response (Content-Security-Policy with its frame-ancestors,
-	// X-Content-Type-Options, ...). The clear leg drops every response header
-	// an app sets outside its allow-list, so a page's own CSP never reaches
-	// the browser; declared here, in the measured manifest, the policy is
-	// part of the attested identity and a verifier reads it off the image.
+	// X-Content-Type-Options, ...). An app's own copies of these headers also
+	// pass the clear leg (a Referrer-Policy only when strict), but they are
+	// not attested; declared here, in the measured manifest, the policy is
+	// part of the attested identity, a verifier reads it off the image, and
+	// it wins over the app's own.
 	// Only the names in SecurityHeaderNames are accepted.
 	SecurityHeaders map[string]string `json:"security_headers,omitempty"`
 }
