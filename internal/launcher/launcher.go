@@ -214,6 +214,12 @@ type LoadRequest struct {
 	// Command overrides the container's default entrypoint.
 	Command []string `json:"command,omitempty"`
 
+	// MaintenanceMessage is the owner's plain-text notice for the
+	// maintenance page its direct names show between an unload and the
+	// next load (maintenance.go). Escaped; ignored when the image names its
+	// own page.
+	MaintenanceMessage string `json:"maintenance_message,omitempty"`
+
 	// Internal marks this container as not externally accessible.
 	Internal bool `json:"internal,omitempty"`
 
@@ -580,6 +586,10 @@ type Launcher struct {
 	directNextBranches map[string][]byte
 	directDomains      map[string][]string
 	directView         sync.Map // container -> []string, readable without l.mu
+	// maint holds each container's maintenance page and the direct names
+	// left in maintenance between an unload and the next load
+	// (maintenance.go).
+	maint maintenance
 	// directMu serialises direct-domain changes and unloads (taken before
 	// l.mu), so a name is never claimed while its last owner removes it.
 	directMu        sync.Mutex
@@ -1802,6 +1812,22 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		}
 		surf = surfaces.AddLegacyStatic(parsed, labels[surfaces.StaticLabel])
 	}
+	// The maintenance page its direct names show at the next unload: the
+	// image's own file (measured), or the default with the owner's notice.
+	var labelPage []byte
+	if p := strings.TrimSpace(labels[MaintenancePageLabel]); lerr == nil && p != "" {
+		b, perr := l.mgr.ReadImageFile(ctx, img, p, maxMaintenancePage)
+		if perr != nil {
+			l.log.Warn("maintenance page not read from the image; the default page is used",
+				zap.String("name", req.Name), zap.Error(perr))
+		} else if _, ok := labelMaintenancePage(b); !ok {
+			l.log.Warn("maintenance page in the image refused (empty, over 64 KiB, or not UTF-8); the default page is used",
+				zap.String("name", req.Name))
+		} else {
+			labelPage = b
+		}
+	}
+	l.setMaintenancePage(req.Name, labelPage, req.MaintenanceMessage)
 	if raw := labels[appmanifest.Label]; lerr == nil && raw != "" {
 		ra, aerr := routeauth.Parse(raw)
 		if aerr != nil {
@@ -2214,6 +2240,11 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 			// Ingress mutual RA-TLS is enabled for this app when it declares an
 			// allowed-caller set (manager-owned, never self-declared by the app).
 			mutualAuth := spec.IngressAllowedCallers != nil && len(spec.IngressAllowedCallers.Entries) > 0
+			// A maintenance window from this container's last unload ends
+			// here: its markers and maintenance route go before the real
+			// route takes the hostname, and the direct names are applied
+			// again below.
+			l.closeMaintenance(req.Name, nil)
 			if err := l.caddyClient.AddRoute(spec.Hostname, caddyUpstream, mutualAuth); err != nil {
 				l.log.Warn("failed to add Caddy route",
 					zap.String("hostname", spec.Hostname), zap.Error(err))
@@ -2369,10 +2400,14 @@ func (l *Launcher) unload(ctx context.Context, name string, keepOpen bool) error
 
 		// Remove per-container route and extensions.
 		if removedSpec.Hostname != "" && !removedSpec.Internal {
-			l.removeDirect(name, removedSpec.Hostname)
-			if err := l.caddyClient.RemoveRoute(removedSpec.Hostname); err != nil {
-				l.log.Warn("failed to remove Caddy route",
-					zap.String("hostname", removedSpec.Hostname), zap.Error(err))
+			// Direct names stay served, with a maintenance page, until the
+			// next load (maintenance.go); otherwise they go with the route.
+			if !l.openMaintenance(name, removedSpec.Hostname) {
+				l.removeDirect(name, removedSpec.Hostname)
+				if err := l.caddyClient.RemoveRoute(removedSpec.Hostname); err != nil {
+					l.log.Warn("failed to remove Caddy route",
+						zap.String("hostname", removedSpec.Hostname), zap.Error(err))
+				}
 			}
 			if l.appHostRouter != nil {
 				l.appHostRouter.UnregisterAppHost(removedSpec.Hostname)

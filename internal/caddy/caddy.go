@@ -102,6 +102,12 @@ type route struct {
 	// Host to Hostname so the manager applies the app's own rules. The
 	// certificate is chosen by the ra_tls getter (caddy/ratls/direct.go).
 	Aliases []string
+
+	// Maintenance, when set, is the page the direct aliases answer with
+	// (503) while the app is unloaded on this host: the route then proxies
+	// nothing, the platform hostname is not served (the gateway answers for
+	// it), and the aliases stay claimed so no other app takes them.
+	Maintenance string
 }
 
 // Client manages Caddy routes via the admin API.
@@ -187,6 +193,51 @@ func (c *Client) RemoveRoute(hostname string) error {
 		zap.String("hostname", hostname))
 
 	return c.reload(false)
+}
+
+// SetMaintenance replaces the route of hostname with a maintenance route:
+// its direct aliases answer 503 with page, and nothing is proxied. A
+// later AddRoute for hostname replaces it.
+func (c *Client) SetMaintenance(hostname string, aliases []string, page string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(aliases) == 0 || page == "" {
+		return fmt.Errorf("caddy: a maintenance route needs aliases and a page")
+	}
+	for _, a := range aliases {
+		if err := c.checkHostLocked(a, hostname); err != nil {
+			return err
+		}
+	}
+	r := route{Hostname: hostname, Aliases: append([]string(nil), aliases...), Maintenance: page}
+	sort.Strings(r.Aliases)
+	c.routes[hostname] = r
+	c.log.Info("direct aliases in maintenance", zap.String("hostname", hostname), zap.Strings("aliases", r.Aliases))
+	return c.reload(false)
+}
+
+// ClearMaintenance removes hostname's route if it is still a maintenance
+// route; a route a new load added is left alone.
+func (c *Client) ClearMaintenance(hostname string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r, ok := c.routes[hostname]; !ok || r.Maintenance == "" {
+		return nil
+	}
+	delete(c.routes, hostname)
+	c.log.Info("maintenance route removed", zap.String("hostname", hostname))
+	return c.reload(false)
+}
+
+// maintenanceHeaders are the headers of every maintenance answer: no
+// script, nothing cached, a retry hint.
+var maintenanceHeaders = map[string][]string{
+	"Content-Type":            {"text/html; charset=utf-8"},
+	"Cache-Control":           {"no-store"},
+	"Retry-After":             {"30"},
+	"Content-Security-Policy": {"default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"},
+	"X-Content-Type-Options":  {"nosniff"},
+	"Referrer-Policy":         {"no-referrer"},
 }
 
 // SetProxyProtocolFrom replaces the addresses whose PROXY protocol v2 header
@@ -412,6 +463,26 @@ func (c *Client) buildConfig() map[string]any {
 	var directNames []string
 	for _, h := range hostnames {
 		r := c.routes[h]
+
+		// A maintenance route: only the direct aliases, answered here with
+		// the page. No privasys_attest (nothing runs to attest) and no
+		// proxy. The certificate is still chosen by the ra_tls getter from
+		// the names' markers, and the aliases keep their ACME policy so a
+		// challenge in flight is still answered.
+		if r.Maintenance != "" {
+			routes = append(routes, map[string]any{
+				"match": []map[string]any{{"host": r.Aliases}},
+				"handle": []map[string]any{{
+					"handler":     "static_response",
+					"status_code": 503,
+					"headers":     maintenanceHeaders,
+					"body":        r.Maintenance,
+					"close":       false,
+				}},
+			})
+			directNames = append(directNames, r.Aliases...)
+			continue
+		}
 
 		handle := make([]map[string]any, 0, 3)
 		// RA-TLS v2 evidence endpoint (POST /__privasys/attest) and the

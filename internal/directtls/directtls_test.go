@@ -126,3 +126,39 @@ func TestIssuerKeyMatchesCaddysLayout(t *testing.T) {
 		t.Fatalf("issuer key = %q", got)
 	}
 }
+
+// Suspend stops management but keeps the markers, so the stored
+// certificate keeps serving; ReleaseMarkers removes only markers that still
+// name the app.
+func TestSuspendKeepsMarkersUntilReleased(t *testing.T) {
+	root, err := os.MkdirTemp("", "directtls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(root)
+	s := New(Config{StorageRoot: root, CA: "https://127.0.0.1:1/directory"}, zap.NewNop())
+	key, _ := AccountKey([]byte("branch-of-app-one-volume-key-000"))
+	if err := s.Apply("shop", "shop.apps.example.org", []string{"a.example.com", "b.example.com"}, key); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Suspend("shop"); len(got) != 2 {
+		t.Fatalf("suspended %v", got)
+	}
+	for _, d := range []string{"a.example.com", "b.example.com"} {
+		if _, err := os.Stat(filepath.Join(root, MarkerDir, d+".json")); err != nil {
+			t.Fatalf("Suspend removed the marker of %s", d)
+		}
+	}
+	if st := s.Status("shop"); len(st.Domains) != 0 {
+		t.Fatalf("a suspended app is still managed: %+v", st)
+	}
+	// b was taken by another app meanwhile: its marker is not ours to remove.
+	_ = os.WriteFile(filepath.Join(root, MarkerDir, "b.example.com.json"), []byte(`{"canonical":"other.apps.example.org"}`), 0o600)
+	s.ReleaseMarkers([]string{"a.example.com", "b.example.com"}, "shop.apps.example.org")
+	if _, err := os.Stat(filepath.Join(root, MarkerDir, "a.example.com.json")); !os.IsNotExist(err) {
+		t.Fatal("ReleaseMarkers kept the app's marker")
+	}
+	if _, err := os.Stat(filepath.Join(root, MarkerDir, "b.example.com.json")); err != nil {
+		t.Fatal("ReleaseMarkers removed another app's marker")
+	}
+}

@@ -307,6 +307,31 @@ func (s *Service) Remove(container string) {
 	}
 }
 
+// Suspend stops a container's certificate management at an unload that
+// leaves its direct names in maintenance: the markers stay, so the ra_tls
+// getter keeps serving the stored certificate on those names while the
+// runtime answers them with a maintenance page. It returns the names that
+// were managed. End it with ReleaseMarkers, or with the next Apply.
+func (s *Service) Suspend(container string) []string {
+	old, _ := s.stopApp(container, "", nil, nil)
+	if old == nil {
+		return nil
+	}
+	return append([]string(nil), old.domains...)
+}
+
+// ReleaseMarkers removes the markers of names whose marker still names
+// canonical, ending a maintenance window: the certificates stay in storage
+// for the same app's next load. A marker another app wrote meanwhile is
+// left alone.
+func (s *Service) ReleaseMarkers(names []string, canonical string) {
+	for _, d := range normalise(names) {
+		if m, err := s.marker(d); err == nil && m.Canonical == canonical {
+			_ = os.Remove(s.markerPath(d))
+		}
+	}
+}
+
 // stopApp stops the container's certificate management and forgets it,
 // unless it already manages exactly these names with this key (unchanged).
 // It returns what was managed before.
