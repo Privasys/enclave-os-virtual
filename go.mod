@@ -4,6 +4,10 @@ go 1.26.0
 
 toolchain go1.26.10
 
+// Multipath TCP stays off on every listener: inside a TD the host is the
+// adversary, and from a go line of 1.24 Go listeners accept MPTCP by default.
+godebug multipathtcp=0
+
 // RA-TLS v2 builds with stock Go: no TLS extension, no fork (the evidence
 // exchange runs after the handshake over the RFC 8446 exporter).
 // Build with: go build ./cmd/manager
