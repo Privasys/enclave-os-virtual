@@ -13,11 +13,39 @@ type fakeSigned struct {
 	callers, deps json.RawMessage
 	owners        []string
 	asked         string
+	seq           uint64
+	digest        [32]byte
 }
 
 func (f *fakeSigned) SignedFor(appID string) (json.RawMessage, json.RawMessage, []string) {
 	f.asked = appID
 	return f.callers, f.deps, f.owners
+}
+
+func (f *fakeSigned) StampFor(appID string) (uint64, [32]byte, bool) {
+	f.asked = appID
+	return f.seq, f.digest, f.seq > 0
+}
+
+// A load takes its policy stamp (OID 7.3) from the accepted policy, so a
+// restart keeps advertising what the app enforces; with no accepted policy
+// it clears whatever an earlier load of that name left.
+func TestLoadRestoresThePolicyStampFromThePin(t *testing.T) {
+	l := &Launcher{log: zap.NewNop(), appPolicy: make(map[string][]byte)}
+	digest := [32]byte{1, 2, 3}
+	l.SetSignedPolicy(&fakeSigned{seq: 7, digest: digest})
+	appID := []byte{0x02, 0x10, 0x45, 0x72}
+	l.restorePolicyStampLocked("drive-demo", appID)
+	want := policyStampValue(7, digest)
+	if got := l.appPolicy["drive-demo"]; string(got) != string(want) || len(got) != 40 || got[7] != 7 {
+		t.Fatalf("stamp = %x, want %x", got, want)
+	}
+
+	l.SetSignedPolicy(&fakeSigned{})
+	l.restorePolicyStampLocked("drive-demo", appID)
+	if _, ok := l.appPolicy["drive-demo"]; ok {
+		t.Fatal("a load with no accepted policy kept the old stamp")
+	}
 }
 
 // A load carries the control plane's unsigned copy of callers, dependencies

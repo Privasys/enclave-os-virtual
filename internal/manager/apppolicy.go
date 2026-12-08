@@ -70,6 +70,10 @@ func (s *Server) handleSetAppPolicy(w http.ResponseWriter, r *http.Request) {
 	// The app's owners as its load request names them: only one of them may
 	// approve its first policy.
 	doc, rawDoc, err := s.policy.Accept(raw, appID, s.launcher.ContainerFreezeState(name).Owners)
+	if errors.Is(err, apppolicy.ErrAlreadyInForce) || errors.Is(err, apppolicy.ErrStampRestored) {
+		s.answerRedelivery(w, name, appID, doc.Seq, sha256.Sum256(rawDoc), errors.Is(err, apppolicy.ErrStampRestored))
+		return
+	}
 	if errors.Is(err, apppolicy.ErrDomainTaken) {
 		s.log.Warn("app policy refused", zap.String("container", name), zap.Error(err))
 		s.jsonError(w, http.StatusConflict, err.Error())
@@ -180,6 +184,44 @@ func (s *Server) handleSetAppPolicy(w http.ResponseWriter, r *http.Request) {
 		"seq":     doc.Seq,
 		"applied": applied,
 	})
+}
+
+// answerRedelivery answers a re-sent document the app already enforces (or the
+// one that restored an old pin's stamp): nothing is applied, the stamp is set
+// to it, and the control plane is told it is in force rather than refused.
+func (s *Server) answerRedelivery(w http.ResponseWriter, name, appID string, seq uint64, digest [32]byte, restored bool) {
+	status := "already_in_force"
+	if restored {
+		status = "stamp_restored"
+		// Logged where the monitor reads the manager's log: a stamp that did
+		// not come from a fresh approval is always visible.
+		s.log.Info("stamp restored from a matching re-delivery",
+			zap.String("container", name), zap.String("app_id", appID), zap.Uint64("seq", seq))
+	} else {
+		s.log.Debug("app policy re-delivered, already in force",
+			zap.String("container", name), zap.Uint64("seq", seq))
+	}
+	// Same reason as the apply above: the launcher lock may be held by a load.
+	go func() {
+		if err := s.launcher.SetAppPolicyStamp(name, seq, digest); err != nil {
+			s.log.Error("app policy stamp not set", zap.String("container", name), zap.Error(err))
+		}
+	}()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"app_id": appID, "seq": seq, "status": status})
+}
+
+// handleListPolicies handles GET /api/v1/policies: every accepted policy on
+// this host, as app id, seq and document SHA-256, with no document body. It
+// lets a reader compare what the control plane says is signed with what this
+// manager enforces.
+func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
+	if s.policy == nil {
+		s.jsonError(w, http.StatusNotImplemented, "owner-approved app policy is not configured on this runtime")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"policies": s.policy.Pins()})
 }
 
 // policyPinned reports whether this container's app has accepted a signed

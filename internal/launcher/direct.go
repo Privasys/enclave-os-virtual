@@ -49,6 +49,10 @@ type ApprovedDomains interface {
 // (the policy store): a load applies them over the control plane's copy.
 type SignedPolicy interface {
 	SignedFor(appIDHex string) (callers, deps json.RawMessage, owners []string)
+	// StampFor is the accepted document an app enforces (seq and SHA-256),
+	// for its certificate stamp (OID 7.3). ok is false when there is none,
+	// or the pin predates kept documents.
+	StampFor(appIDHex string) (seq uint64, digest [32]byte, ok bool)
 }
 
 // SetSignedPolicy installs the source of accepted owner-signed policies.

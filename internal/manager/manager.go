@@ -637,6 +637,8 @@ func (s *Server) handler() http.Handler {
 	// signature is the authority, and once an app has accepted a document the
 	// manager-role routes above stop applying to it.
 	mux.HandleFunc("PUT /api/v1/containers/{name}/policy", s.handleSetAppPolicy)
+	// Read-only: which policies this host enforces (app id, seq, digest).
+	mux.HandleFunc("GET /api/v1/policies", s.requireAuth(s.handleListPolicies))
 
 	// Direct domains (direct.go): what the control plane reads before it
 	// lets a gateway splice an adopter name to this enclave.

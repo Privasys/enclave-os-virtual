@@ -2094,6 +2094,9 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 
 	// Record state.
 	l.specs[req.Name] = spec
+	// The policy stamp comes from the accepted policy itself, so a restart or
+	// a redeploy advertises what the app enforces without any re-delivery.
+	l.restorePolicyStampLocked(req.Name, oids.IDBytes(req.AppId))
 	l.pulledImages[req.Name] = img
 	l.imageDigests[req.Name] = digest
 	if appID := oids.IDBytes(req.AppId); appID != nil {
@@ -2310,6 +2313,8 @@ func (l *Launcher) unload(ctx context.Context, name string, keepOpen bool) error
 	delete(l.persistentVolume, name)
 	l.disarmBackupSchedule(name)
 	delete(l.oidExts, name)
+	// A removed app never advertises a policy it no longer enforces.
+	delete(l.appPolicy, name)
 	delete(l.sovereignBranches, name)
 	delete(l.holderWrapKeys, name)
 	delete(l.holderNextWrapKeys, name)
@@ -2945,7 +2950,7 @@ func (l *Launcher) writeContainerExtensions(containerName, hostname string, port
 			ratls.EncodeDependencySet(*spec.Dependencies)))
 	}
 
-	// Attested app policy (OID 7.2): which owner-signed document this
+	// Attested app policy (OID 7.3): which owner-signed document this
 	// container is enforcing. A verifier compares it with the document the
 	// owner signed; an older one on the wire is a rolled-back policy.
 	if p, ok := l.appPolicy[containerName]; ok {
@@ -3658,17 +3663,38 @@ func (l *Launcher) SetConfigOwners(containerName string, owners []string) {
 	l.configOwners[containerName] = owners
 }
 
+// restorePolicyStampLocked sets a loading container's policy stamp from its
+// app's accepted policy, or clears a stale one when it has none. l.mu is held.
+func (l *Launcher) restorePolicyStampLocked(containerName string, appID []byte) {
+	delete(l.appPolicy, containerName)
+	l.approvedMu.Lock()
+	src := l.signedPolicy
+	l.approvedMu.Unlock()
+	if src == nil || len(appID) == 0 {
+		return
+	}
+	if seq, digest, ok := src.StampFor(hex.EncodeToString(appID)); ok {
+		l.appPolicy[containerName] = policyStampValue(seq, digest)
+	}
+}
+
+// policyStampValue is the OID 7.3 value: seq (8 bytes, big endian), then the
+// SHA-256 of the document.
+func policyStampValue(seq uint64, digest [32]byte) []byte {
+	value := make([]byte, 8, 8+32)
+	binary.BigEndian.PutUint64(value, seq)
+	return append(value, digest[:]...)
+}
+
 // SetAppPolicyStamp records which owner-signed policy a container enforces and
-// re-mints its certificate extensions, so OID 7.2 advertises it. seq and the
+// re-mints its certificate extensions, so OID 7.3 advertises it. seq and the
 // document digest travel together: the digest identifies the document, the
 // sequence orders it.
 func (l *Launcher) SetAppPolicyStamp(containerName string, seq uint64, documentSHA256 [32]byte) error {
 	if l == nil {
 		return fmt.Errorf("launcher is not configured")
 	}
-	value := make([]byte, 8, 8+32)
-	binary.BigEndian.PutUint64(value, seq)
-	value = append(value, documentSHA256[:]...)
+	value := policyStampValue(seq, documentSHA256)
 
 	l.mu.Lock()
 	_, ok := l.specs[containerName]

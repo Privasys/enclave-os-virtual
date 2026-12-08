@@ -4,11 +4,14 @@
 package apppolicy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"sync"
@@ -43,7 +46,25 @@ type pin struct {
 	AllowedCallers json.RawMessage `json:"allowed_callers,omitempty"`
 	Dependencies   json.RawMessage `json:"dependencies,omitempty"`
 	Owners         []string        `json:"owners,omitempty"`
+	// DocSHA256 and Doc are the accepted document itself (its SHA-256, hex,
+	// and its exact bytes). The certificate stamp (OID 7.3) is rebuilt from
+	// them at every load, so a restart keeps advertising the policy it
+	// enforces without the approval token, which has long expired by then.
+	// Absent in a pin written before they were kept: see Accept.
+	DocSHA256 string `json:"doc_sha256,omitempty"`
+	Doc       []byte `json:"doc,omitempty"`
 }
+
+// ErrAlreadyInForce answers a re-delivery of the document an app already
+// enforces (same seq, same bytes): nothing changes, and no token is needed to
+// recognise it.
+var ErrAlreadyInForce = errors.New("apppolicy: this document is already in force")
+
+// ErrStampRestored answers the one re-delivery that lets a pin written before
+// documents were kept record its document: every field the document carries
+// equals what the pin already enforces (see matchesPin). The pin then keeps the
+// document, and its stamp comes from the pin from then on.
+var ErrStampRestored = errors.New("apppolicy: stamp restored from a matching re-delivery")
 
 // Store keeps each app's pin. It lives on the manager's /data volume, which is
 // encrypted under a key from the vault, so the host cannot edit it. A host that
@@ -123,6 +144,14 @@ func (s *Store) Accept(raw []byte, appID string, owners []string) (*Document, []
 	if appID == "" || doc.AppID != appID {
 		return nil, nil, fmt.Errorf("apppolicy: the document is for a different app")
 	}
+	// The control plane re-sends the stored document after every load, with
+	// its original token. A document the pin already holds is recognised by
+	// its bytes alone: it changes nothing, so its expired token does not
+	// matter. Anything else at that seq goes on to the full checks below,
+	// which refuse it.
+	if done, err := s.redelivery(doc, rawDoc); done {
+		return doc, rawDoc, err
+	}
 	if s.verifier == nil {
 		return nil, nil, fmt.Errorf("apppolicy: no token verifier configured")
 	}
@@ -194,8 +223,10 @@ func (s *Store) Accept(raw []byte, appID string, owners []string) (*Document, []
 	if len(doc.Owners) > 0 {
 		owners = append([]string(nil), doc.Owners...)
 	}
+	sum := sha256.Sum256(rawDoc)
 	s.pins[doc.AppID] = pin{Approver: next, Seq: doc.Seq, Constellation: constellation, Domains: domains,
-		AllowedCallers: callers, Dependencies: deps, Owners: owners}
+		AllowedCallers: callers, Dependencies: deps, Owners: owners,
+		DocSHA256: hex.EncodeToString(sum[:]), Doc: append([]byte(nil), rawDoc...)}
 	if err := s.saveLocked(); err != nil {
 		delete(s.pins, doc.AppID)
 		if pinned {
@@ -204,6 +235,124 @@ func (s *Store) Accept(raw []byte, appID string, owners []string) (*Document, []
 		return nil, nil, err
 	}
 	return doc, rawDoc, nil
+}
+
+// redelivery recognises a re-sent document at the pin's own seq. done is false
+// when the document is not one: the caller then runs the full checks, which
+// refuse any other document at that seq (it is not newer).
+//
+//   - The pin holds the document: the same bytes are already in force.
+//   - The pin predates kept documents (no DocSHA256): the document may restore
+//     the stamp once, only if every field it carries equals what the pin
+//     enforces (matchesPin). The control plane can then supply only a
+//     document whose content the owner signed and the manager already
+//     enforces, so the stamp claims nothing new. Parse has already refused
+//     unknown fields. The pin keeps it from then on.
+func (s *Store) redelivery(doc *Document, rawDoc []byte) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, pinned := s.pins[doc.AppID]
+	if !pinned || doc.Seq != current.Seq {
+		return false, nil
+	}
+	sum := sha256.Sum256(rawDoc)
+	digest := hex.EncodeToString(sum[:])
+	if current.DocSHA256 != "" {
+		if current.DocSHA256 == digest {
+			return true, ErrAlreadyInForce
+		}
+		return false, nil
+	}
+	if !matchesPin(doc, current) {
+		return false, nil
+	}
+	updated := current
+	updated.DocSHA256, updated.Doc = digest, append([]byte(nil), rawDoc...)
+	s.pins[doc.AppID] = updated
+	if err := s.saveLocked(); err != nil {
+		s.pins[doc.AppID] = current
+		return true, err
+	}
+	return true, ErrStampRestored
+}
+
+// matchesPin reports whether every member of doc equals the pin: seq,
+// constellation, domains, callers, dependencies and owners, each compared
+// whole, an absent member only matching an absent one. The approver is
+// compared when the document names one; when it does not, the pin's approver
+// is the subject who signed it, which only the expired token could say, and
+// the document cannot change it.
+func matchesPin(doc *Document, p pin) bool {
+	if doc.Seq != p.Seq {
+		return false
+	}
+	if doc.Approver != "" && doc.Approver != p.Approver {
+		return false
+	}
+	switch {
+	case doc.Constellation == nil && p.Constellation == nil:
+	case doc.Constellation == nil || p.Constellation == nil:
+		return false
+	case !reflect.DeepEqual(*doc.Constellation, *p.Constellation):
+		return false
+	}
+	if !slices.Equal(doc.Domains, p.Domains) || (doc.Domains == nil) != (p.Domains == nil) {
+		return false
+	}
+	if !slices.Equal(doc.Owners, p.Owners) {
+		return false
+	}
+	return sameJSON(doc.AllowedCallers, p.AllowedCallers) && sameJSON(doc.Dependencies, p.Dependencies)
+}
+
+// sameJSON compares two JSON values by meaning, so a pin's re-encoded copy
+// matches the bytes it came from. Both absent is equal; one absent is not.
+func sameJSON(a, b json.RawMessage) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return len(a) == len(b)
+	}
+	var x, y any
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	return reflect.DeepEqual(x, y)
+}
+
+// StampFor returns what an app's certificate advertises for its accepted
+// policy: the seq and the SHA-256 of the document. ok is false when the app
+// has no pin, or a pin from before documents were kept.
+func (s *Store) StampFor(appID string) (seq uint64, digest [32]byte, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, pinned := s.pins[appID]
+	if !pinned || p.DocSHA256 == "" {
+		return 0, digest, false
+	}
+	b, err := hex.DecodeString(p.DocSHA256)
+	if err != nil || len(b) != len(digest) {
+		return 0, digest, false
+	}
+	copy(digest[:], b)
+	return p.Seq, digest, true
+}
+
+// PinSummary is one app's pin as the listing shows it: no document body.
+type PinSummary struct {
+	AppID     string `json:"app_id"`
+	Seq       uint64 `json:"seq"`
+	DocSHA256 string `json:"doc_sha256,omitempty"`
+}
+
+// Pins lists every pin (app id, seq and document digest), sorted by app id.
+func (s *Store) Pins() []PinSummary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]PinSummary, 0, len(s.pins))
+	for id, p := range s.pins {
+		out = append(out, PinSummary{AppID: id, Seq: p.Seq, DocSHA256: p.DocSHA256})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].AppID < out[j].AppID })
+	return out
 }
 
 // Forget drops an app's pin, for when the app itself is removed. A policy pin
