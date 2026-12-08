@@ -4,16 +4,18 @@ package bootstrap
 // bootstrap service key is available, the enclave enrolls itself with
 // the management service and waits for an admin decision.
 //
-//  1. Generate an ephemeral X25519 keypair; bind its public key into a
-//     TDX quote: ReportData = SHA-512(epk || registration label).
+//  1. Generate this boot's HPKE key (ML-KEM-768 + X25519, hpkebox.go) and
+//     the callback listener's certificate; bind both into a TDX quote:
+//     ReportData = SHA-512(hpke_pub || SHA-256(callback SPKI) || label).
 //  2. POST /api/v1/enclave/register {name, gateway_host, callback_port,
-//     image_profile, epk, tdx_quote}. Only quote-verified requests
-//     create pending rows server-side.
-//  3. Serve a plain-HTTP listener (default :443 — free, caddy is not
-//     running yet) for POST /registration-result. The management
-//     service pushes {status, callback_token, sealed} on approval;
-//     `sealed` is a NaCl anonymous box to the epk containing the CA
-//     bundle and the per-enclave credential.
+//     image_profile, hpke_pub, callback_spki, tdx_quote}. Only
+//     quote-verified requests create pending rows server-side.
+//  3. Serve an HTTPS listener, TLS 1.3 only, with that certificate
+//     (default :443 — free, caddy is not running yet) for POST
+//     /registration-result. The management service pins the certificate's
+//     key from the quote and pushes {status, callback_token, sealed_hpke}
+//     on approval; sealed_hpke is the CA bundle and the per-enclave
+//     credential, sealed to the HPKE key.
 //  4. Re-register every 30 minutes (same keypair) in case of missed
 //     callbacks or Spot IP drift. Active rows are not re-registrable:
 //     a missed callback after approval is recovered by the admin
@@ -23,9 +25,10 @@ package bootstrap
 
 import (
 	"context"
-	"crypto/rand"
+	"crypto/hpke"
 	"crypto/sha512"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -38,15 +41,9 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/nacl/box"
-
 	"github.com/Privasys/enclave-os-virtual/internal/pinned"
 	"github.com/Privasys/enclave-os-virtual/internal/tdx"
 )
-
-// registrationBindingLabel must match the management service
-// (registration.go registrationBindingLabel).
-const registrationBindingLabel = "privasys-enclave-registration-v1"
 
 // reRegisterInterval is how often a pending enclave refreshes its
 // registration. Kept short: each re-register re-syncs the callback
@@ -63,7 +60,8 @@ type registerRequest struct {
 	GatewayHost  string `json:"gateway_host"`
 	CallbackPort int    `json:"callback_port"`
 	ImageProfile string `json:"image_profile"`
-	EPK          string `json:"epk"`
+	HPKEPub      string `json:"hpke_pub"`
+	CallbackSPKI string `json:"callback_spki"`
 	TDXQuote     string `json:"tdx_quote"`
 }
 
@@ -72,17 +70,17 @@ type registerResponse struct {
 	RegistrationID string `json:"registration_id"`
 	CallbackToken  string `json:"callback_token"`
 	Reason         string `json:"reason"`
-	// Sealed carries a parked approval payload (base64 NaCl anonymous box
-	// to our epk) when the admin approved but the callback to our listener
-	// could not be delivered. The re-register poll picks it up here.
-	Sealed string `json:"sealed"`
+	// SealedHPKE carries a parked approval payload, sealed to our HPKE key,
+	// when the admin approved but the callback to our listener could not be
+	// delivered. The re-register poll picks it up here.
+	SealedHPKE *sealedHPKE `json:"sealed_hpke"`
 }
 
 type registrationResult struct {
-	Status        string `json:"status"`
-	CallbackToken string `json:"callback_token"`
-	Reason        string `json:"reason"`
-	Sealed        string `json:"sealed"`
+	Status        string      `json:"status"`
+	CallbackToken string      `json:"callback_token"`
+	Reason        string      `json:"reason"`
+	SealedHPKE    *sealedHPKE `json:"sealed_hpke"`
 }
 
 type sealedRegistrationPayload struct {
@@ -124,6 +122,9 @@ func RunRegistration(ctx context.Context, cfg Config) error {
 		}
 		name = h
 	}
+	// The name is the sealed payload's associated data, and the control
+	// plane trims it before use: send it trimmed.
+	name = strings.TrimSpace(name)
 	gateway := gceMetadata("instance/network-interfaces/0/access-configs/0/external-ip")
 	if gateway == "" {
 		gateway = os.Getenv("REGISTRATION_GATEWAY_HOST")
@@ -144,15 +145,19 @@ func RunRegistration(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("registration: %w", err)
 	}
 
-	// One keypair for the whole wait: re-registration refreshes the
-	// server-side epk to the same value, so an approval sealed at any
-	// point stays decryptable.
-	epk, esk, err := box.GenerateKey(rand.Reader)
+	// One key pair and one callback certificate for the whole wait:
+	// re-registration refreshes the server-side copies to the same values,
+	// so an approval sealed at any point stays openable and the pinned
+	// callback key stays this listener's.
+	hpkeKey, hpkePub, err := newHPKEKey()
 	if err != nil {
-		return fmt.Errorf("registration: generate keypair: %w", err)
+		return fmt.Errorf("registration: generate HPKE key: %w", err)
 	}
-	binding := sha512.Sum512(append(append([]byte{}, epk[:]...), []byte(registrationBindingLabel)...))
-	quote, err := tdx.GetQuote(binding)
+	cert, callbackSPKI, err := newCallbackCert(name)
+	if err != nil {
+		return fmt.Errorf("registration: callback certificate: %w", err)
+	}
+	quote, err := tdx.GetQuote(registrationBinding(hpkePub, callbackSPKI))
 	if err != nil {
 		return fmt.Errorf("registration: tdx quote: %w", err)
 	}
@@ -165,13 +170,15 @@ func RunRegistration(ctx context.Context, cfg Config) error {
 		Addr:    listenAddr,
 		Handler: registrationListener(tokenCh, resultCh),
 	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
 	// Bind explicitly so a failure is visible immediately instead of a
 	// goroutine dying silently and the loop registering deaf forever.
 	// A dead listener is survivable — the register poll below also picks
 	// up a parked approval payload — but it must be LOUD.
-	if ln, lnErr := net.Listen("tcp", listenAddr); lnErr != nil {
+	if tcpLn, lnErr := net.Listen("tcp", listenAddr); lnErr != nil {
 		fmt.Fprintf(os.Stderr, "manager-bootstrap: WARNING: callback listener bind %s failed: %v — relying on register polling for approval pickup\n", listenAddr, lnErr)
 	} else {
+		ln := tls.NewListener(tcpLn, tlsConfig)
 		go func() {
 			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				fmt.Fprintf(os.Stderr, "manager-bootstrap: registration listener: %v\n", err)
@@ -186,7 +193,8 @@ func RunRegistration(ctx context.Context, cfg Config) error {
 			GatewayHost:  gateway,
 			CallbackPort: callbackPort,
 			ImageProfile: imageProfile,
-			EPK:          base64.StdEncoding.EncodeToString(epk[:]),
+			HPKEPub:      base64.StdEncoding.EncodeToString(hpkePub),
+			CallbackSPKI: base64.StdEncoding.EncodeToString(callbackSPKI),
 			TDXQuote:     base64.StdEncoding.EncodeToString(quote),
 		})
 		req, err := http.NewRequestWithContext(ctx, "POST",
@@ -227,12 +235,12 @@ func RunRegistration(ctx context.Context, cfg Config) error {
 			fmt.Fprintf(os.Stderr, "manager-bootstrap: register attempt failed: %v (retrying in %s)\n", err, reRegisterInterval)
 		case resp.Status == "rejected":
 			return fmt.Errorf("registration rejected: %s", resp.Reason)
-		case resp.Status == "approved" && resp.Sealed != "":
+		case resp.Status == "approved" && resp.SealedHPKE != nil:
 			// The admin approved but the callback never reached our
 			// listener; the platform parked the payload and this poll
 			// collected it (one-shot).
 			fmt.Fprintf(os.Stderr, "manager-bootstrap: approval payload picked up via register poll (id=%s)\n", resp.RegistrationID)
-			payload, perr := openSealedPayload(resp.Sealed, epk, esk)
+			payload, perr := openSealedPayload(hpkeKey, name, resp.SealedHPKE)
 			if perr != nil {
 				fmt.Fprintf(os.Stderr, "manager-bootstrap: bad polled approval payload: %v (continuing to wait)\n", perr)
 				break
@@ -258,7 +266,7 @@ func RunRegistration(ctx context.Context, cfg Config) error {
 			if result.Status == "rejected" {
 				return fmt.Errorf("registration rejected: %s", result.Reason)
 			}
-			payload, err := openSealedPayload(result.Sealed, epk, esk)
+			payload, err := openSealedPayload(hpkeKey, name, result.SealedHPKE)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "manager-bootstrap: bad approval payload: %v (continuing to wait)\n", err)
 				continue
@@ -305,14 +313,10 @@ func registrationListener(tokenCh chan string, resultCh chan registrationResult)
 	return mux
 }
 
-func openSealedPayload(sealedB64 string, epk, esk *[32]byte) (*sealedRegistrationPayload, error) {
-	sealed, err := base64.StdEncoding.DecodeString(sealedB64)
+func openSealedPayload(key hpke.PrivateKey, name string, sealed *sealedHPKE) (*sealedRegistrationPayload, error) {
+	plain, err := openHPKE(key, registrationHPKELabel, name, sealed)
 	if err != nil {
-		return nil, fmt.Errorf("sealed payload is not base64: %w", err)
-	}
-	plain, ok := box.OpenAnonymous(nil, sealed, epk, esk)
-	if !ok {
-		return nil, errors.New("sealed payload does not open with the registration key")
+		return nil, err
 	}
 	var payload sealedRegistrationPayload
 	if err := json.Unmarshal(plain, &payload); err != nil {

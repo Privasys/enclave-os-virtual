@@ -2,20 +2,16 @@ package bootstrap
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
-
-	"golang.org/x/crypto/nacl/box"
 )
 
 func TestOpenSealedPayloadRoundTrip(t *testing.T) {
-	epk, esk, err := box.GenerateKey(rand.Reader)
+	key, _, err := newHPKEKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,11 +23,8 @@ func TestOpenSealedPayloadRoundTrip(t *testing.T) {
 		ManagerEnv: map[string]string{"MGMT_URL": "https://api-test"},
 	}
 	plain, _ := json.Marshal(want)
-	sealed, err := box.SealAnonymous(nil, plain, epk, rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := openSealedPayload(base64.StdEncoding.EncodeToString(sealed), epk, esk)
+	sealed := sealHPKEFor(t, key.PublicKey(), registrationHPKELabel, "m1", plain)
+	got, err := openSealedPayload(key, "m1", sealed)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -41,17 +34,17 @@ func TestOpenSealedPayloadRoundTrip(t *testing.T) {
 	}
 
 	// Wrong recipient key must not open.
-	epk2, esk2, _ := box.GenerateKey(rand.Reader)
-	if _, err := openSealedPayload(base64.StdEncoding.EncodeToString(sealed), epk2, esk2); err == nil {
+	other, _, _ := newHPKEKey()
+	if _, err := openSealedPayload(other, "m1", sealed); err == nil {
 		t.Fatal("sealed payload opened with the wrong key")
 	}
 }
 
 func TestOpenSealedPayloadRejectsIncomplete(t *testing.T) {
-	epk, esk, _ := box.GenerateKey(rand.Reader)
+	key, _, _ := newHPKEKey()
 	plain, _ := json.Marshal(sealedRegistrationPayload{CACert: "CERT"}) // no key/credential
-	sealed, _ := box.SealAnonymous(nil, plain, epk, rand.Reader)
-	if _, err := openSealedPayload(base64.StdEncoding.EncodeToString(sealed), epk, esk); err == nil {
+	sealed := sealHPKEFor(t, key.PublicKey(), registrationHPKELabel, "m1", plain)
+	if _, err := openSealedPayload(key, "m1", sealed); err == nil {
 		t.Fatal("incomplete payload accepted")
 	}
 }

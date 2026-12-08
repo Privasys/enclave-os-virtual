@@ -4,9 +4,9 @@ package bootstrap
 //
 // The operator pre-approves the enclave BEFORE the VM exists and passes a
 // single-use bootstrap token as instance metadata. On first boot — BEFORE
-// /data exists — Redeem() binds an ephemeral X25519 key into a TDX quote and
-// exchanges the token at POST /api/v1/enclave/redeem for a payload sealed to
-// that key: the CA bundle, the per-enclave credential, the manager env, an
+// /data exists — Redeem() binds this boot's HPKE key (ML-KEM-768 + X25519,
+// hpkebox.go) into a TDX quote and exchanges the token at POST
+// /api/v1/enclave/redeem for a payload sealed to that key: the CA bundle, the per-enclave credential, the manager env, an
 // attestation-server bearer, and the vault bundle (grant + constellation) for
 // the manager's /data DEK. No callback listener, no polling, no admin wait:
 // approval happened at provisioning time; the quote (whose RTMR1/RTMR2 must
@@ -23,8 +23,6 @@ package bootstrap
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -36,14 +34,8 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/nacl/box"
-
 	"github.com/Privasys/enclave-os-virtual/internal/tdx"
 )
-
-// redeemBindingLabel must match the management service
-// (preapproval.go redeemBindingLabel).
-const redeemBindingLabel = "privasys-enclave-redeem-v1"
 
 // RedeemStashPath is where the LUKS boot path parks the redeemed payload
 // (tmpfs — gone on reboot) for the post-mount persist run.
@@ -112,12 +104,14 @@ func Redeem(ctx context.Context, cfg Config, token string) (*RedeemedEnclave, er
 		return nil, errors.New("redeem: cannot determine enclave name (no metadata, hostname unset)")
 	}
 
-	epk, esk, err := box.GenerateKey(rand.Reader)
+	// The name is the sealed payload's associated data, and the control
+	// plane trims it before use: send it trimmed.
+	name = strings.TrimSpace(name)
+	hpkeKey, hpkePub, err := newHPKEKey()
 	if err != nil {
-		return nil, fmt.Errorf("redeem: generate keypair: %w", err)
+		return nil, fmt.Errorf("redeem: generate HPKE key: %w", err)
 	}
-	binding := sha512.Sum512(append(append([]byte{}, epk[:]...), []byte(redeemBindingLabel)...))
-	quote, err := tdx.GetQuote(binding)
+	quote, err := tdx.GetQuote(preapprovalBinding(hpkePub))
 	if err != nil {
 		return nil, fmt.Errorf("redeem: tdx quote: %w", err)
 	}
@@ -125,7 +119,7 @@ func Redeem(ctx context.Context, cfg Config, token string) (*RedeemedEnclave, er
 	body, _ := json.Marshal(map[string]string{
 		"name":            name,
 		"bootstrap_token": token,
-		"epk":             base64.StdEncoding.EncodeToString(epk[:]),
+		"hpke_pub":        base64.StdEncoding.EncodeToString(hpkePub),
 		"tdx_quote":       base64.StdEncoding.EncodeToString(quote),
 	})
 	url := strings.TrimRight(mgmtURL, "/") + "/api/v1/enclave/redeem"
@@ -166,19 +160,15 @@ func Redeem(ctx context.Context, cfg Config, token string) (*RedeemedEnclave, er
 			continue
 		}
 		var out struct {
-			Status string `json:"status"`
-			Sealed string `json:"sealed"`
+			Status     string      `json:"status"`
+			SealedHPKE *sealedHPKE `json:"sealed_hpke"`
 		}
-		if err := json.Unmarshal(raw, &out); err != nil || out.Sealed == "" {
+		if err := json.Unmarshal(raw, &out); err != nil || out.SealedHPKE == nil {
 			return nil, fmt.Errorf("redeem: bad response: %s", truncateStr(string(raw), 200))
 		}
-		sealed, err := base64.StdEncoding.DecodeString(out.Sealed)
+		plain, err := openHPKE(hpkeKey, preapprovalHPKELabel, name, out.SealedHPKE)
 		if err != nil {
-			return nil, fmt.Errorf("redeem: sealed payload is not base64: %w", err)
-		}
-		plain, ok := box.OpenAnonymous(nil, sealed, epk, esk)
-		if !ok {
-			return nil, errors.New("redeem: sealed payload does not open with the redeem key")
+			return nil, fmt.Errorf("redeem: %w", err)
 		}
 		var payload RedeemedEnclave
 		if err := json.Unmarshal(plain, &payload); err != nil {
