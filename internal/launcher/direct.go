@@ -231,6 +231,8 @@ func (l *Launcher) SetDirectDomains(containerName string, domains []string) erro
 		return fmt.Errorf("container %q serves no hostname", containerName)
 	}
 	branch := l.directBranches[containerName]
+	nextBranch := l.directNextBranches[containerName]
+	appIDBytes := append([]byte(nil), l.appIDs[containerName]...)
 	if len(domains) > 0 && branch == nil {
 		l.mu.Unlock()
 		return fmt.Errorf("direct domains need a vault-backed volume, so the ACME account survives upgrades")
@@ -276,7 +278,9 @@ func (l *Launcher) SetDirectDomains(containerName string, domains []string) erro
 
 	var key *ecdsa.PrivateKey
 	if len(domains) > 0 {
-		k, err := directtls.AccountKey(branch)
+		// The sealed account on the volume, so a rotation of the volume key
+		// never moves it (acmeaccount.go).
+		k, err := acmeAccountKey(containerName, hex.EncodeToString(appIDBytes), [][]byte{branch, nextBranch})
 		if err != nil {
 			return err
 		}
@@ -321,6 +325,7 @@ func (l *Launcher) removeDirect(containerName, hostname string) {
 	domains := l.directDomains[containerName]
 	delete(l.directDomains, containerName)
 	delete(l.directBranches, containerName)
+	delete(l.directNextBranches, containerName)
 	l.directView.Delete(containerName)
 	if len(domains) == 0 {
 		return

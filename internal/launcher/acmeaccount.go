@@ -1,0 +1,306 @@
+// Copyright (c) Privasys. All rights reserved.
+// Licensed under the GNU Affero General Public License v3.0.
+
+package launcher
+
+// The ACME account of an app's direct domains outlives its volume key.
+//
+// Adopters pin the account in CAA (accounturi), so the account must not move
+// when the volume key does. It used to be derived at every load from the
+// direct branch of the volume key, so a rotation (a fresh value) moved it,
+// and every CAA pin broke at the next certificate renewal. Now the key is
+// sealed once on the app's own volume, under a key derived from the direct
+// branch, and carried across a rotation exactly as the holder folders' wrap
+// keys are: the add phase seals it under the new volume key too, the retire
+// phase drops the old envelope. Only the measured enclave OS of this app
+// ever holds the volume key, so only it can open the file; nothing the
+// control plane or the host chooses enters it.
+//
+// The first time (no file yet), the key sealed is the one derived from the
+// branch as before, so an app keeps the account it has today. After that the
+// key is never derived again: a file that no envelope opens is an error, not
+// a reason to make another account.
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/hkdf"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/Privasys/enclave-os-virtual/internal/directtls"
+	"github.com/Privasys/enclave-os-virtual/internal/volume"
+)
+
+// acmeSealInfo is the HKDF label of the key that seals the account key.
+const acmeSealInfo = "privasys-acme-account-seal/v1"
+
+// acmeAccountPath is where a container's sealed account key lives: on its
+// own encrypted volume, in a directory only root reads. A variable so tests
+// can point it elsewhere.
+var acmeAccountPath = func(name string) string {
+	return filepath.Join(volume.MountBase, name, ".privasys", "acme-account.sealed")
+}
+
+// sealedAccount is the file: the account key (SEC 1 DER), sealed
+// once per volume key it is carried under.
+type sealedAccount struct {
+	V         int               `json:"v"`
+	Envelopes []accountEnvelope `json:"envelopes"`
+}
+
+type accountEnvelope struct {
+	// Wrap names the sealing key (first 8 bytes of its SHA-256, hex).
+	Wrap   string `json:"wrap"`
+	Nonce  []byte `json:"nonce"`
+	Sealed []byte `json:"sealed"`
+}
+
+// acmeWrapKey is the key sealing an app's account key under one direct
+// branch of its volume key.
+func acmeWrapKey(branch []byte, appIDHex string) ([]byte, error) {
+	if len(branch) == 0 {
+		return nil, errors.New("launcher: no direct branch to seal the ACME account under")
+	}
+	return hkdf.Key(sha256.New, branch, nil, acmeSealInfo+"|"+appIDHex, 32)
+}
+
+func wrapID(wrap []byte) string {
+	sum := sha256.Sum256(wrap)
+	return hex.EncodeToString(sum[:8])
+}
+
+func sealAccount(wrap []byte, appIDHex string, der []byte) (accountEnvelope, error) {
+	block, err := aes.NewCipher(wrap)
+	if err != nil {
+		return accountEnvelope{}, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return accountEnvelope{}, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return accountEnvelope{}, err
+	}
+	return accountEnvelope{Wrap: wrapID(wrap), Nonce: nonce, Sealed: gcm.Seal(nil, nonce, der, []byte(appIDHex))}, nil
+}
+
+func openAccount(wrap []byte, appIDHex string, env accountEnvelope) ([]byte, error) {
+	block, err := aes.NewCipher(wrap)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	return gcm.Open(nil, env.Nonce, env.Sealed, []byte(appIDHex))
+}
+
+func readSealedAccount(path string) (*sealedAccount, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var s sealedAccount
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return nil, fmt.Errorf("launcher: sealed ACME account: %w", err)
+	}
+	if s.V != 1 {
+		return nil, fmt.Errorf("launcher: sealed ACME account version %d", s.V)
+	}
+	return &s, nil
+}
+
+func writeSealedAccount(path string, s *sealedAccount) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// openSealedAccount opens the account key with the first branch whose
+// envelope is in the file.
+func openSealedAccount(s *sealedAccount, branches [][]byte, appIDHex string) (*ecdsa.PrivateKey, error) {
+	for _, b := range branches {
+		wrap, err := acmeWrapKey(b, appIDHex)
+		if err != nil {
+			continue
+		}
+		id := wrapID(wrap)
+		for _, env := range s.Envelopes {
+			if env.Wrap != id {
+				continue
+			}
+			der, err := openAccount(wrap, appIDHex, env)
+			if err != nil {
+				return nil, fmt.Errorf("launcher: sealed ACME account does not open: %w", err)
+			}
+			return x509.ParseECPrivateKey(der)
+		}
+	}
+	return nil, errors.New("launcher: the sealed ACME account opens with no key of this volume; refusing to make another account")
+}
+
+// acmeAccountKey returns a container's ACME account key: the sealed one on
+// its volume, or, the first time, the key derived from its direct branch as
+// before, sealed now under every branch given (current first, then the one a
+// rotation is moving to).
+func acmeAccountKey(name, appIDHex string, branches [][]byte) (*ecdsa.PrivateKey, error) {
+	if len(branches) == 0 || len(branches[0]) == 0 {
+		return nil, errors.New("launcher: direct domains need a vault-backed volume, so the ACME account survives upgrades")
+	}
+	path := acmeAccountPath(name)
+	s, err := readSealedAccount(path)
+	switch {
+	case err == nil:
+		return openSealedAccount(s, branches, appIDHex)
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, err
+	}
+	key, err := directtls.AccountKey(branches[0])
+	if err != nil {
+		return nil, err
+	}
+	if err := sealAccountUnder(path, appIDHex, key, branches); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+func sealAccountUnder(path, appIDHex string, key *ecdsa.PrivateKey, branches [][]byte) error {
+	der, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return err
+	}
+	s := &sealedAccount{V: 1}
+	for _, b := range branches {
+		if len(b) == 0 {
+			continue
+		}
+		wrap, err := acmeWrapKey(b, appIDHex)
+		if err != nil {
+			return err
+		}
+		env, err := sealAccount(wrap, appIDHex, der)
+		if err != nil {
+			return err
+		}
+		s.Envelopes = append(s.Envelopes, env)
+	}
+	return writeSealedAccount(path, s)
+}
+
+// carryACMEAccount is a rotation's add phase for the account key: sealed
+// under the volume key being moved to as well, so the next load opens it
+// whichever key it gets. An app with no sealed account and no direct domains
+// has nothing to carry. Must be called with l.mu held.
+func (l *Launcher) carryACMEAccount(name, oldKeyHex, newKeyHex string) error {
+	oldBranch, newBranch := deriveDirectBranch(oldKeyHex), deriveDirectBranch(newKeyHex)
+	if oldBranch == nil || newBranch == nil {
+		return nil
+	}
+	appIDHex := hex.EncodeToString(l.appIDs[name])
+	path := acmeAccountPath(name)
+	s, err := readSealedAccount(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if len(l.directDomains[name]) == 0 {
+			return nil
+		}
+		// Direct domains served on a key never sealed: seal the account they
+		// use now under both keys before the volume key moves.
+		key, err := directtls.AccountKey(oldBranch)
+		if err != nil {
+			return err
+		}
+		if err := sealAccountUnder(path, appIDHex, key, [][]byte{oldBranch, newBranch}); err != nil {
+			return err
+		}
+	case err != nil:
+		return err
+	default:
+		key, err := openSealedAccount(s, [][]byte{oldBranch}, appIDHex)
+		if err != nil {
+			return err
+		}
+		der, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			return err
+		}
+		newWrap, err := acmeWrapKey(newBranch, appIDHex)
+		if err != nil {
+			return err
+		}
+		env, err := sealAccount(newWrap, appIDHex, der)
+		if err != nil {
+			return err
+		}
+		kept := s.Envelopes[:0]
+		for _, e := range s.Envelopes {
+			if e.Wrap != env.Wrap {
+				kept = append(kept, e)
+			}
+		}
+		s.Envelopes = append(kept, env)
+		if err := writeSealedAccount(path, s); err != nil {
+			return err
+		}
+	}
+	l.directNextBranches[name] = newBranch
+	return nil
+}
+
+// retireACMEAccount is a rotation's retire phase: the envelope under the
+// volume key left is dropped, and the running app's branch moves to the new
+// key. Must be called with l.mu held.
+func (l *Launcher) retireACMEAccount(name string) error {
+	next := l.directNextBranches[name]
+	if len(next) == 0 {
+		return nil
+	}
+	appIDHex := hex.EncodeToString(l.appIDs[name])
+	path := acmeAccountPath(name)
+	if s, err := readSealedAccount(path); err == nil {
+		newWrap, err := acmeWrapKey(next, appIDHex)
+		if err != nil {
+			return err
+		}
+		id := wrapID(newWrap)
+		kept := s.Envelopes[:0]
+		for _, e := range s.Envelopes {
+			if e.Wrap == id {
+				kept = append(kept, e)
+			}
+		}
+		if len(kept) == 0 {
+			return errors.New("launcher: retire: the sealed ACME account has no envelope under the new volume key")
+		}
+		s.Envelopes = kept
+		if err := writeSealedAccount(path, s); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	l.directBranches[name] = next
+	delete(l.directNextBranches, name)
+	return nil
+}

@@ -575,8 +575,11 @@ type Launcher struct {
 	// key, directDomains the names it serves now.
 	direct         *directtls.Service
 	directBranches map[string][]byte
-	directDomains  map[string][]string
-	directView     sync.Map // container -> []string, readable without l.mu
+	// directNextBranches holds the direct branch of the volume key a rotation
+	// is moving to, from its add phase until it is retired (acmeaccount.go).
+	directNextBranches map[string][]byte
+	directDomains      map[string][]string
+	directView         sync.Map // container -> []string, readable without l.mu
 	// directMu serialises direct-domain changes and unloads (taken before
 	// l.mu), so a name is never claimed while its last owner removes it.
 	directMu        sync.Mutex
@@ -826,6 +829,7 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 		holderWrapKeys:     make(map[string][]byte),
 		holderNextWrapKeys: make(map[string][]byte),
 		directBranches:     make(map[string][]byte),
+		directNextBranches: make(map[string][]byte),
 		directDomains:      make(map[string][]string),
 		storageFacts:       make(map[string]string),
 		backupRunner:       backup.NewRunner(log),
@@ -2549,6 +2553,11 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		if err := l.addHolderWrapKey(req.Name, oldDEK, newDEK); err != nil {
 			return fmt.Errorf("launcher: rotate add: %w", err)
 		}
+		// The ACME account of its direct domains is sealed under the new key
+		// too, so CAA pins on it survive the rotation.
+		if err := l.carryACMEAccount(req.Name, oldDEK, newDEK); err != nil {
+			return fmt.Errorf("launcher: rotate add: ACME account: %w", err)
+		}
 		// The new handle is now a live keyslot; reflect it as the volume's
 		// attested key origin (OID 3.4) for the running app.
 		l.volumeEncryption[req.Name] = newOrigin
@@ -2573,6 +2582,9 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 			return fmt.Errorf("launcher: rotate retire: %w", err)
 		}
 		l.retireHolderWrapKey(req.Name)
+		if err := l.retireACMEAccount(req.Name); err != nil {
+			l.log.Warn("rotate retire: ACME account envelope kept", zap.String("name", req.Name), zap.Error(err))
+		}
 		l.log.Info("volume key rotation: old slot retired", zap.String("name", req.Name), zap.String("old_handle", req.OldHandle))
 		return nil
 

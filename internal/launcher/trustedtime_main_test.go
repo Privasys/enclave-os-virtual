@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/Privasys/enclave-os-virtual/internal/trustedtime"
@@ -9,7 +10,15 @@ import (
 
 // Security checks read trusted time, which the manager installs at startup.
 // These tests exercise the checks, not the clock, so they trust the host.
+// Sealed ACME accounts go to a temporary directory, never /run/containers.
 func TestMain(m *testing.M) {
 	trustedtime.Install(trustedtime.HostClock{})
-	os.Exit(m.Run())
+	dir, err := os.MkdirTemp("", "acme-accounts-")
+	if err != nil {
+		panic(err)
+	}
+	acmeAccountPath = func(name string) string { return filepath.Join(dir, name, ".privasys", "acme-account.sealed") }
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
 }

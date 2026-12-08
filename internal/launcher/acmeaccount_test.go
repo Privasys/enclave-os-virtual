@@ -1,0 +1,139 @@
+package launcher
+
+import (
+	"crypto/ecdsa"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Privasys/enclave-os-virtual/internal/directtls"
+)
+
+func withACMEDir(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	old := acmeAccountPath
+	acmeAccountPath = func(name string) string { return filepath.Join(dir, name, ".privasys", "acme-account.sealed") }
+	t.Cleanup(func() { acmeAccountPath = old })
+}
+
+const (
+	oldDEK = "1111111111111111111111111111111111111111111111111111111111111111"
+	newDEK = "2222222222222222222222222222222222222222222222222222222222222222"
+)
+
+func sameKey(a, b *ecdsa.PrivateKey) bool { return a.D.Cmp(b.D) == 0 }
+
+func rotationLauncher(name string) *Launcher {
+	return &Launcher{
+		appIDs:             map[string][]byte{name: {0xab, 0xcd}},
+		directBranches:     map[string][]byte{name: deriveDirectBranch(oldDEK)},
+		directNextBranches: map[string][]byte{},
+		directDomains:      map[string][]string{name: {"exchange.example.com"}},
+	}
+}
+
+// The first load seals the account the app has today (derived from its
+// branch), so its CAA pin keeps matching; the next load reads it back.
+func TestTheFirstLoadSealsTodaysAccount(t *testing.T) {
+	withACMEDir(t)
+	branch := deriveDirectBranch(oldDEK)
+	want, _ := directtls.AccountKey(branch)
+	got, err := acmeAccountKey("app", "abcd", [][]byte{branch, nil})
+	if err != nil || !sameKey(got, want) {
+		t.Fatalf("first load: %v", err)
+	}
+	if _, err := os.Stat(acmeAccountPath("app")); err != nil {
+		t.Fatalf("nothing sealed: %v", err)
+	}
+	again, err := acmeAccountKey("app", "abcd", [][]byte{branch, nil})
+	if err != nil || !sameKey(again, want) {
+		t.Fatalf("second load: %v", err)
+	}
+}
+
+// The point of it all: after a rotation (a fresh volume key value) the app
+// keeps the SAME account, whichever key its next load gets.
+func TestARotationKeepsTheAccount(t *testing.T) {
+	withACMEDir(t)
+	l := rotationLauncher("app")
+	before, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(oldDEK)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.carryACMEAccount("app", oldDEK, newDEK); err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string][]byte{"old key": deriveDirectBranch(oldDEK), "new key": deriveDirectBranch(newDEK)} {
+		k, err := acmeAccountKey("app", "abcd", [][]byte{b})
+		if err != nil || !sameKey(k, before) {
+			t.Fatalf("after add, a load on the %s: %v (same account: %v)", name, err, err == nil && sameKey(k, before))
+		}
+	}
+	if err := l.retireACMEAccount("app"); err != nil {
+		t.Fatal(err)
+	}
+	k, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(newDEK)})
+	if err != nil || !sameKey(k, before) {
+		t.Fatalf("after retire, the new key: %v", err)
+	}
+	if _, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(oldDEK)}); err == nil {
+		t.Fatal("the old key still opens the account after retire")
+	}
+	// And it is NOT what a fresh derivation from the new key would give:
+	// that is the account the old code would have moved to.
+	moved, _ := directtls.AccountKey(deriveDirectBranch(newDEK))
+	if sameKey(k, moved) {
+		t.Fatal("the account moved with the volume key")
+	}
+	if hex.EncodeToString(l.directBranches["app"]) != hex.EncodeToString(deriveDirectBranch(newDEK)) {
+		t.Fatal("the running app's branch did not move to the new key at retire")
+	}
+}
+
+// Direct domains served before the fix, never sealed: the add phase seals
+// the account they use now before the key moves.
+func TestARotationSealsAnUnsealedAccountFirst(t *testing.T) {
+	withACMEDir(t)
+	l := rotationLauncher("app")
+	want, _ := directtls.AccountKey(deriveDirectBranch(oldDEK))
+	if err := l.carryACMEAccount("app", oldDEK, newDEK); err != nil {
+		t.Fatal(err)
+	}
+	k, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(newDEK)})
+	if err != nil || !sameKey(k, want) {
+		t.Fatalf("load on the new key: %v", err)
+	}
+}
+
+// A file no key of this volume opens is an error: never a silent new
+// account.
+func TestASealedAccountThatDoesNotOpenIsRefused(t *testing.T) {
+	withACMEDir(t)
+	if _, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(newDEK)})
+	if err == nil || !strings.Contains(err.Error(), "refusing to make another account") {
+		t.Fatalf("a foreign key: %v", err)
+	}
+	// Another app id does not open it either (it is the GCM aad and in the KDF).
+	if _, err := acmeAccountKey("app", "beef", [][]byte{deriveDirectBranch(oldDEK)}); err == nil {
+		t.Fatal("another app id opened the account")
+	}
+}
+
+// No direct domains and nothing sealed: a rotation has nothing to carry.
+func TestARotationWithNoDirectDomainsWritesNothing(t *testing.T) {
+	withACMEDir(t)
+	l := rotationLauncher("app")
+	l.directDomains["app"] = nil
+	if err := l.carryACMEAccount("app", oldDEK, newDEK); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(acmeAccountPath("app")); !os.IsNotExist(err) {
+		t.Fatalf("a file was written: %v", err)
+	}
+}
