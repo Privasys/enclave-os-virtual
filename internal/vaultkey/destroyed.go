@@ -218,6 +218,10 @@ func verifyDestroyed(marks []DestroyedMark, verify LastingApprovalVerifier, owne
 				return nil, fmt.Errorf("vaultkey: destroyed mark %d names a remaining member without a name or address", i)
 			case !sourceEnds[rep] || rep == ep || seenRemaining[rep]:
 				return nil, fmt.Errorf("vaultkey: destroyed mark %d names %s as remaining, which is not another member of the source group", i, r.Endpoint)
+			case gone[rep]:
+				// The card would have told the owner the key moves with a
+				// member that is itself gone.
+				return nil, fmt.Errorf("vaultkey: destroyed mark %d names %s as remaining, but this move names it gone", i, r.Endpoint)
 			}
 			seenRemaining[rep] = true
 		}

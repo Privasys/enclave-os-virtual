@@ -262,6 +262,7 @@ func TestRemainingMustBeOtherMembersOfTheGroup(t *testing.T) {
 		"named twice":       `[{"name":"one","endpoint":"s1:54304"},{"name":"one","endpoint":"s1:54304"}]`,
 		"no name":           `[{"name":"","endpoint":"s1:54304"}]`,
 		"none":              `[]`,
+		"a member gone too": `[{"name":"one","endpoint":"s1:54304"},{"name":"four","endpoint":"s4:54304"}]`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, src, dst, f := destroyedFleet(t)
