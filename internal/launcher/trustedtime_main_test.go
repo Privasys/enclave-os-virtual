@@ -18,6 +18,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	acmeAccountPath = func(name string) string { return filepath.Join(dir, name, ".privasys", "acme-account.sealed") }
+	acmeRecordPath = filepath.Join(dir, "manager-acme-accounts.json")
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)

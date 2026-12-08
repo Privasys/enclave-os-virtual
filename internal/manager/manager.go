@@ -613,6 +613,8 @@ func (s *Server) handler() http.Handler {
 	// Mutating endpoints (require manager role).
 	mux.HandleFunc("POST /api/v1/containers", s.requireAuth(s.handleLoadContainer))
 	mux.HandleFunc("DELETE /api/v1/containers/{name}", s.requireAuth(s.handleUnloadContainer))
+	// The deliberate reset of an app's ACME account (acmeaccount.go).
+	mux.HandleFunc("DELETE /api/v1/containers/{name}/acme-account", s.requireAuth(s.handleForgetACMEAccount))
 
 	// Host-driven billing freeze (credits exhausted): pause/resume the
 	// container without tearing it down. Manager-role only.

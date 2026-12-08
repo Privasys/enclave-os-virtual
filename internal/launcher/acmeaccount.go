@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/Privasys/enclave-os-virtual/internal/directtls"
 	"github.com/Privasys/enclave-os-virtual/internal/volume"
@@ -48,6 +49,107 @@ const acmeSealInfo = "privasys-acme-account-seal/v1"
 // can point it elsewhere.
 var acmeAccountPath = func(name string) string {
 	return filepath.Join(volume.MountBase, name, ".privasys", "acme-account.sealed")
+}
+
+// acmeRecordPath is the runtime's own record of which apps have a sealed
+// account, and the SHA-256 of each account's public key. It is on the
+// manager's /data, not on the app's volume, so an app (or anything with
+// write access to its /data) cannot make the runtime forget an account by
+// deleting the sealed file: with a record and no file, the load is refused.
+var acmeRecordPath = "/data/manager-acme-accounts.json"
+
+var acmeRecordMu sync.Mutex
+
+func readACMERecord() (map[string]string, error) {
+	raw, err := os.ReadFile(acmeRecordPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rec := map[string]string{}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return nil, fmt.Errorf("launcher: ACME account record: %w", err)
+	}
+	return rec, nil
+}
+
+func writeACMERecord(rec map[string]string) error {
+	if err := os.MkdirAll(filepath.Dir(acmeRecordPath), 0o700); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	tmp := acmeRecordPath + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, acmeRecordPath)
+}
+
+// accountPublicHash is the SHA-256 (hex) of an account key's public key.
+func accountPublicHash(key *ecdsa.PrivateKey) (string, error) {
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// recordACMEAccount notes that appIDHex has the sealed account key.
+func recordACMEAccount(appIDHex string, key *ecdsa.PrivateKey) error {
+	h, err := accountPublicHash(key)
+	if err != nil {
+		return err
+	}
+	acmeRecordMu.Lock()
+	defer acmeRecordMu.Unlock()
+	rec, err := readACMERecord()
+	if err != nil {
+		return err
+	}
+	rec[appIDHex] = h
+	return writeACMERecord(rec)
+}
+
+// recordedACMEAccount returns the public-key hash recorded for appIDHex.
+func recordedACMEAccount(appIDHex string) (string, bool, error) {
+	acmeRecordMu.Lock()
+	defer acmeRecordMu.Unlock()
+	rec, err := readACMERecord()
+	if err != nil {
+		return "", false, err
+	}
+	h, ok := rec[appIDHex]
+	return h, ok, nil
+}
+
+// ErrACMEAccountMissing is a load whose app has a recorded account but no
+// sealed file: refused, never replaced by another account.
+var ErrACMEAccountMissing = errors.New("launcher: the sealed ACME account is missing; refusing to make another account")
+
+// ForgetACMEAccount is the deliberate reset of an app's ACME account (its
+// owner re-pins CAA to the next one): the record and the sealed file go, and
+// the next load seals a new account. Never a side effect of anything else.
+func ForgetACMEAccount(name, appIDHex string) error {
+	acmeRecordMu.Lock()
+	defer acmeRecordMu.Unlock()
+	rec, err := readACMERecord()
+	if err != nil {
+		return err
+	}
+	delete(rec, appIDHex)
+	if err := writeACMERecord(rec); err != nil {
+		return err
+	}
+	if err := os.Remove(acmeAccountPath(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // sealedAccount is the file: the account key (SEC 1 DER), sealed
@@ -167,19 +269,43 @@ func acmeAccountKey(name, appIDHex string, branches [][]byte) (*ecdsa.PrivateKey
 	if len(branches) == 0 || len(branches[0]) == 0 {
 		return nil, errors.New("launcher: direct domains need a vault-backed volume, so the ACME account survives upgrades")
 	}
+	recorded, hasRecord, err := recordedACMEAccount(appIDHex)
+	if err != nil {
+		return nil, err
+	}
 	path := acmeAccountPath(name)
 	s, err := readSealedAccount(path)
 	switch {
 	case err == nil:
-		return openSealedAccount(s, branches, appIDHex)
+		key, err := openSealedAccount(s, branches, appIDHex)
+		if err != nil {
+			return nil, err
+		}
+		h, err := accountPublicHash(key)
+		if err != nil {
+			return nil, err
+		}
+		if !hasRecord {
+			// Sealed before the record existed: record it now.
+			return key, recordACMEAccount(appIDHex, key)
+		}
+		if h != recorded {
+			return nil, errors.New("launcher: the sealed ACME account is not the one this runtime recorded; refusing it")
+		}
+		return key, nil
 	case !errors.Is(err, os.ErrNotExist):
 		return nil, err
+	case hasRecord:
+		return nil, ErrACMEAccountMissing
 	}
 	key, err := directtls.AccountKey(branches[0])
 	if err != nil {
 		return nil, err
 	}
 	if err := sealAccountUnder(path, appIDHex, key, branches); err != nil {
+		return nil, err
+	}
+	if err := recordACMEAccount(appIDHex, key); err != nil {
 		return nil, err
 	}
 	return key, nil
@@ -222,6 +348,11 @@ func (l *Launcher) carryACMEAccount(name, oldKeyHex, newKeyHex string) error {
 	s, err := readSealedAccount(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
+		if _, hasRecord, rerr := recordedACMEAccount(appIDHex); rerr != nil {
+			return rerr
+		} else if hasRecord {
+			return ErrACMEAccountMissing
+		}
 		if len(l.directDomains[name]) == 0 {
 			return nil
 		}
@@ -232,6 +363,9 @@ func (l *Launcher) carryACMEAccount(name, oldKeyHex, newKeyHex string) error {
 			return err
 		}
 		if err := sealAccountUnder(path, appIDHex, key, [][]byte{oldBranch, newBranch}); err != nil {
+			return err
+		}
+		if err := recordACMEAccount(appIDHex, key); err != nil {
 			return err
 		}
 	case err != nil:

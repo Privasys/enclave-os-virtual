@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"go.uber.org/zap"
@@ -282,6 +283,12 @@ func (l *Launcher) SetDirectDomains(containerName string, domains []string) erro
 		// never moves it (acmeaccount.go).
 		k, err := acmeAccountKey(containerName, hex.EncodeToString(appIDBytes), [][]byte{branch, nextBranch})
 		if err != nil {
+			if errors.Is(err, ErrACMEAccountMissing) {
+				// An alert, not a quiet failure: something removed the sealed
+				// account from the app's volume, and its CAA pins depend on it.
+				l.log.Error("direct domains refused: the sealed ACME account is missing from the app volume",
+					zap.String("container", containerName), zap.Strings("domains", domains))
+			}
 			return err
 		}
 		key = k

@@ -14,9 +14,10 @@ import (
 func withACMEDir(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	old := acmeAccountPath
+	old, oldRec := acmeAccountPath, acmeRecordPath
 	acmeAccountPath = func(name string) string { return filepath.Join(dir, name, ".privasys", "acme-account.sealed") }
-	t.Cleanup(func() { acmeAccountPath = old })
+	acmeRecordPath = filepath.Join(dir, "manager-acme-accounts.json")
+	t.Cleanup(func() { acmeAccountPath, acmeRecordPath = old, oldRec })
 }
 
 const (
@@ -122,6 +123,62 @@ func TestASealedAccountThatDoesNotOpenIsRefused(t *testing.T) {
 	// Another app id does not open it either (it is the GCM aad and in the KDF).
 	if _, err := acmeAccountKey("app", "beef", [][]byte{deriveDirectBranch(oldDEK)}); err == nil {
 		t.Fatal("another app id opened the account")
+	}
+}
+
+// The case the runtime record exists for: the sealed file is deleted (by the
+// app, or anything with write access to its /data). The next load must
+// refuse, not quietly derive another account, even after a rotation.
+func TestADeletedSealedAccountIsRefused(t *testing.T) {
+	withACMEDir(t)
+	if _, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(acmeAccountPath("app")); err != nil {
+		t.Fatal(err)
+	}
+	for _, dek := range []string{oldDEK, newDEK} {
+		if _, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(dek)}); err != ErrACMEAccountMissing {
+			t.Fatalf("load after delete: %v, want ErrACMEAccountMissing", err)
+		}
+	}
+	l := rotationLauncher("app")
+	if err := l.carryACMEAccount("app", oldDEK, newDEK); err != ErrACMEAccountMissing {
+		t.Fatalf("rotation after delete: %v, want ErrACMEAccountMissing", err)
+	}
+}
+
+// A sealed file swapped for another account that the same volume key opens
+// is refused: the record names the account by its public key.
+func TestASwappedSealedAccountIsRefused(t *testing.T) {
+	withACMEDir(t)
+	branch := deriveDirectBranch(oldDEK)
+	if _, err := acmeAccountKey("app", "abcd", [][]byte{branch}); err != nil {
+		t.Fatal(err)
+	}
+	other, _ := directtls.AccountKey(deriveDirectBranch(newDEK))
+	if err := sealAccountUnder(acmeAccountPath("app"), "abcd", other, [][]byte{branch}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acmeAccountKey("app", "abcd", [][]byte{branch}); err == nil || !strings.Contains(err.Error(), "not the one this runtime recorded") {
+		t.Fatalf("swapped account: %v", err)
+	}
+}
+
+// A deliberate reset clears the record and the file; only then does the
+// next load seal a new account.
+func TestForgetIsTheOnlyWayToANewAccount(t *testing.T) {
+	withACMEDir(t)
+	if _, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ForgetACMEAccount("app", "abcd"); err != nil {
+		t.Fatal(err)
+	}
+	k, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(newDEK)})
+	want, _ := directtls.AccountKey(deriveDirectBranch(newDEK))
+	if err != nil || !sameKey(k, want) {
+		t.Fatalf("after forget: %v", err)
 	}
 }
 
