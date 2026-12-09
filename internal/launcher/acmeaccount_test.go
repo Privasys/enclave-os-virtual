@@ -32,24 +32,24 @@ func TestAVolumeSealedAccountMovesToTheManager(t *testing.T) {
 	branch := deriveDirectBranch(oldDEK)
 	want, _ := directtls.AccountKey(branch)
 	legacy := legacyACMEAccountPath("app")
-	if err := sealAccountUnder(legacy, "abcd", want, [][]byte{branch}); err != nil {
+	if err := sealAccountUnder(legacy, "abcd0000000000000000000000000000", want, [][]byte{branch}); err != nil {
 		t.Fatal(err)
 	}
-	if err := recordACMEAccount("abcd", want); err != nil {
+	if err := recordACMEAccount("abcd0000000000000000000000000000", want); err != nil {
 		t.Fatal(err)
 	}
-	got, err := acmeAccountKey("app", "abcd", [][]byte{branch})
+	got, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{branch})
 	if err != nil || !sameKey(got, want) {
 		t.Fatalf("after the move: %v", err)
 	}
-	if _, err := os.Stat(acmeAccountPath("abcd")); err != nil {
+	if _, err := os.Stat(acmeAccountPath("abcd0000000000000000000000000000")); err != nil {
 		t.Fatalf("not moved: %v", err)
 	}
 	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
 		t.Fatal("the volume copy stayed")
 	}
 	// A first load writes nothing under the volume.
-	if _, err := acmeAccountKey("other", "ef01", [][]byte{deriveDirectBranch(newDEK)}); err != nil {
+	if _, err := acmeAccountKey("other", "ef010000000000000000000000000000", [][]byte{deriveDirectBranch(newDEK)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Dir(legacyACMEAccountPath("other"))); !os.IsNotExist(err) {
@@ -66,7 +66,7 @@ func sameKey(a, b *ecdsa.PrivateKey) bool { return a.D.Cmp(b.D) == 0 }
 
 func rotationLauncher(name string) *Launcher {
 	return &Launcher{
-		appIDs:             map[string][]byte{name: {0xab, 0xcd}},
+		appIDs:             map[string][]byte{name: {0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
 		directBranches:     map[string][]byte{name: deriveDirectBranch(oldDEK)},
 		directNextBranches: map[string][]byte{},
 		directDomains:      map[string][]string{name: {"exchange.example.com"}},
@@ -79,14 +79,14 @@ func TestTheFirstLoadSealsTodaysAccount(t *testing.T) {
 	withACMEDir(t)
 	branch := deriveDirectBranch(oldDEK)
 	want, _ := directtls.AccountKey(branch)
-	got, err := acmeAccountKey("app", "abcd", [][]byte{branch, nil})
+	got, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{branch, nil})
 	if err != nil || !sameKey(got, want) {
 		t.Fatalf("first load: %v", err)
 	}
-	if _, err := os.Stat(acmeAccountPath("abcd")); err != nil {
+	if _, err := os.Stat(acmeAccountPath("abcd0000000000000000000000000000")); err != nil {
 		t.Fatalf("nothing sealed: %v", err)
 	}
-	again, err := acmeAccountKey("app", "abcd", [][]byte{branch, nil})
+	again, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{branch, nil})
 	if err != nil || !sameKey(again, want) {
 		t.Fatalf("second load: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestTheFirstLoadSealsTodaysAccount(t *testing.T) {
 func TestARotationKeepsTheAccount(t *testing.T) {
 	withACMEDir(t)
 	l := rotationLauncher("app")
-	before, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(oldDEK)})
+	before, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{deriveDirectBranch(oldDEK)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestARotationKeepsTheAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, b := range map[string][]byte{"old key": deriveDirectBranch(oldDEK), "new key": deriveDirectBranch(newDEK)} {
-		k, err := acmeAccountKey("app", "abcd", [][]byte{b})
+		k, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{b})
 		if err != nil || !sameKey(k, before) {
 			t.Fatalf("after add, a load on the %s: %v (same account: %v)", name, err, err == nil && sameKey(k, before))
 		}
@@ -113,11 +113,11 @@ func TestARotationKeepsTheAccount(t *testing.T) {
 	if err := l.retireACMEAccount("app"); err != nil {
 		t.Fatal(err)
 	}
-	k, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(newDEK)})
+	k, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{deriveDirectBranch(newDEK)})
 	if err != nil || !sameKey(k, before) {
 		t.Fatalf("after retire, the new key: %v", err)
 	}
-	if _, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(oldDEK)}); err == nil {
+	if _, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{deriveDirectBranch(oldDEK)}); err == nil {
 		t.Fatal("the old key still opens the account after retire")
 	}
 	// And it is NOT what a fresh derivation from the new key would give:
@@ -140,7 +140,7 @@ func TestARotationSealsAnUnsealedAccountFirst(t *testing.T) {
 	if err := l.carryACMEAccount("app", oldDEK, newDEK); err != nil {
 		t.Fatal(err)
 	}
-	k, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(newDEK)})
+	k, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{deriveDirectBranch(newDEK)})
 	if err != nil || !sameKey(k, want) {
 		t.Fatalf("load on the new key: %v", err)
 	}
@@ -150,26 +150,26 @@ func TestARotationSealsAnUnsealedAccountFirst(t *testing.T) {
 // account.
 func TestASealedAccountThatDoesNotOpenIsRefused(t *testing.T) {
 	withACMEDir(t)
-	if _, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
+	if _, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(newDEK)})
+	_, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{deriveDirectBranch(newDEK)})
 	if err == nil || !strings.Contains(err.Error(), "refusing to make another account") {
 		t.Fatalf("a foreign key: %v", err)
 	}
 	// Another app id never reaches it: the file is keyed by the app id, and
 	// the id is the GCM aad and in the KDF. That app gets its own file.
-	s, err := readSealedAccount(acmeAccountPath("abcd"))
+	s, err := readSealedAccount(acmeAccountPath("abcd0000000000000000000000000000"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openSealedAccount(s, [][]byte{deriveDirectBranch(oldDEK)}, "beef"); err == nil {
+	if _, err := openSealedAccount(s, [][]byte{deriveDirectBranch(oldDEK)}, "beef0000000000000000000000000000"); err == nil {
 		t.Fatal("another app id opened the account")
 	}
-	if _, err := acmeAccountKey("app", "beef", [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
+	if _, err := acmeAccountKey("app", "beef0000000000000000000000000000", [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
 		t.Fatalf("another app's own account: %v", err)
 	}
-	if acmeAccountPath("beef") == acmeAccountPath("abcd") {
+	if acmeAccountPath("beef0000000000000000000000000000") == acmeAccountPath("abcd0000000000000000000000000000") {
 		t.Fatal("two apps share a file")
 	}
 }
@@ -179,14 +179,14 @@ func TestASealedAccountThatDoesNotOpenIsRefused(t *testing.T) {
 // refuse, not quietly derive another account, even after a rotation.
 func TestADeletedSealedAccountIsRefused(t *testing.T) {
 	withACMEDir(t)
-	if _, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
+	if _, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(acmeAccountPath("abcd")); err != nil {
+	if err := os.Remove(acmeAccountPath("abcd0000000000000000000000000000")); err != nil {
 		t.Fatal(err)
 	}
 	for _, dek := range []string{oldDEK, newDEK} {
-		if _, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(dek)}); err != ErrACMEAccountMissing {
+		if _, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{deriveDirectBranch(dek)}); err != ErrACMEAccountMissing {
 			t.Fatalf("load after delete: %v, want ErrACMEAccountMissing", err)
 		}
 	}
@@ -201,14 +201,14 @@ func TestADeletedSealedAccountIsRefused(t *testing.T) {
 func TestASwappedSealedAccountIsRefused(t *testing.T) {
 	withACMEDir(t)
 	branch := deriveDirectBranch(oldDEK)
-	if _, err := acmeAccountKey("app", "abcd", [][]byte{branch}); err != nil {
+	if _, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{branch}); err != nil {
 		t.Fatal(err)
 	}
 	other, _ := directtls.AccountKey(deriveDirectBranch(newDEK))
-	if err := sealAccountUnder(acmeAccountPath("abcd"), "abcd", other, [][]byte{branch}); err != nil {
+	if err := sealAccountUnder(acmeAccountPath("abcd0000000000000000000000000000"), "abcd0000000000000000000000000000", other, [][]byte{branch}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := acmeAccountKey("app", "abcd", [][]byte{branch}); err == nil || !strings.Contains(err.Error(), "not the one this runtime recorded") {
+	if _, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{branch}); err == nil || !strings.Contains(err.Error(), "not the one this runtime recorded") {
 		t.Fatalf("swapped account: %v", err)
 	}
 }
@@ -217,13 +217,13 @@ func TestASwappedSealedAccountIsRefused(t *testing.T) {
 // next load seal a new account.
 func TestForgetIsTheOnlyWayToANewAccount(t *testing.T) {
 	withACMEDir(t)
-	if _, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
+	if _, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := ForgetACMEAccount("app", "abcd"); err != nil {
+	if err := ForgetACMEAccount("app", "abcd0000000000000000000000000000"); err != nil {
 		t.Fatal(err)
 	}
-	k, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(newDEK)})
+	k, err := acmeAccountKey("app", "abcd0000000000000000000000000000", [][]byte{deriveDirectBranch(newDEK)})
 	want, _ := directtls.AccountKey(deriveDirectBranch(newDEK))
 	if err != nil || !sameKey(k, want) {
 		t.Fatalf("after forget: %v", err)
@@ -238,7 +238,7 @@ func TestARotationWithNoDirectDomainsWritesNothing(t *testing.T) {
 	if err := l.carryACMEAccount("app", oldDEK, newDEK); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(acmeAccountPath("abcd")); !os.IsNotExist(err) {
+	if _, err := os.Stat(acmeAccountPath("abcd0000000000000000000000000000")); !os.IsNotExist(err) {
 		t.Fatalf("a file was written: %v", err)
 	}
 }
@@ -250,24 +250,39 @@ func TestARotationWithNoDirectDomainsWritesNothing(t *testing.T) {
 func TestAStaleFileOfAnotherAppIsNeverAdopted(t *testing.T) {
 	withACMEDir(t)
 	oldApp, _ := directtls.AccountKey(deriveDirectBranch(oldDEK))
-	if err := sealAccountUnder(legacyACMEAccountPath("app"), "abcd", oldApp, [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
+	if err := sealAccountUnder(legacyACMEAccountPath("app"), "abcd0000000000000000000000000000", oldApp, [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
 		t.Fatal(err)
 	}
 	branch := deriveDirectBranch(newDEK)
 	want, _ := directtls.AccountKey(branch)
-	got, err := acmeAccountKey("app", "ef01", [][]byte{branch})
+	got, err := acmeAccountKey("app", "ef010000000000000000000000000000", [][]byte{branch})
 	if err != nil || !sameKey(got, want) {
 		t.Fatalf("newcomer: %v", err)
 	}
 	if _, err := os.Stat(legacyACMEAccountPath("app")); err != nil {
 		t.Fatal("the other app's file was removed")
 	}
-	if _, err := os.Stat(acmeAccountPath("abcd")); !os.IsNotExist(err) {
+	if _, err := os.Stat(acmeAccountPath("abcd0000000000000000000000000000")); !os.IsNotExist(err) {
 		t.Fatal("the other app's file was moved")
 	}
 	// A file under the app's own id that its branches do not open is
 	// refused, never replaced.
-	if _, err := acmeAccountKey("app", "ef01", [][]byte{deriveDirectBranch(oldDEK)}); err == nil {
+	if _, err := acmeAccountKey("app", "ef010000000000000000000000000000", [][]byte{deriveDirectBranch(oldDEK)}); err == nil {
 		t.Fatal("an account that opens under no key of this volume was accepted")
+	}
+}
+
+// The app id becomes a file name: anything but 32 lowercase hex characters
+// is refused before any path is built.
+func TestAnAppIDThatIsNotHexIsRefused(t *testing.T) {
+	withACMEDir(t)
+	branch := deriveDirectBranch(oldDEK)
+	for _, id := range []string{"", "abcd", "../../etc/passwd000000000000000", "ABCD0000000000000000000000000000", "abcd000000000000000000000000000/", "abcd00000000000000000000000000000"} {
+		if _, err := acmeAccountKey("app", id, [][]byte{branch}); err == nil {
+			t.Errorf("acmeAccountKey accepted %q", id)
+		}
+		if err := ForgetACMEAccount("app", id); err == nil {
+			t.Errorf("ForgetACMEAccount accepted %q", id)
+		}
 	}
 }

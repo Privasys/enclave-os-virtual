@@ -57,6 +57,20 @@ var acmeAccountPath = func(appIDHex string) string {
 	return filepath.Join("/data/manager-acme", appIDHex+".sealed")
 }
 
+// checkACMEAppID refuses an app id that is not exactly 32 lowercase hex
+// characters (16 bytes), before it becomes part of a file name.
+func checkACMEAppID(appIDHex string) error {
+	if len(appIDHex) != 32 {
+		return fmt.Errorf("launcher: app id %q is not 32 hex characters", appIDHex)
+	}
+	for _, c := range appIDHex {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return fmt.Errorf("launcher: app id %q is not lowercase hex", appIDHex)
+		}
+	}
+	return nil
+}
+
 // legacyACMEAccountPath is where tdx-v0.2.164 sealed it, on the app's own
 // volume (by container name): moved to acmeAccountPath at its next use.
 var legacyACMEAccountPath = func(name string) string {
@@ -179,6 +193,9 @@ var ErrACMEAccountMissing = errors.New("launcher: the sealed ACME account is mis
 // owner re-pins CAA to the next one): the record and the sealed file go, and
 // the next load seals a new account. Never a side effect of anything else.
 func ForgetACMEAccount(name, appIDHex string) error {
+	if err := checkACMEAppID(appIDHex); err != nil {
+		return err
+	}
 	acmeRecordMu.Lock()
 	defer acmeRecordMu.Unlock()
 	rec, err := readACMERecord()
@@ -311,6 +328,9 @@ func openSealedAccount(s *sealedAccount, branches [][]byte, appIDHex string) (*e
 // before, sealed now under every branch given (current first, then the one a
 // rotation is moving to).
 func acmeAccountKey(name, appIDHex string, branches [][]byte) (*ecdsa.PrivateKey, error) {
+	if err := checkACMEAppID(appIDHex); err != nil {
+		return nil, err
+	}
 	if len(branches) == 0 || len(branches[0]) == 0 {
 		return nil, errors.New("launcher: direct domains need a vault-backed volume, so the ACME account survives upgrades")
 	}
@@ -392,6 +412,9 @@ func (l *Launcher) carryACMEAccount(name, oldKeyHex, newKeyHex string) error {
 		return nil
 	}
 	appIDHex := hex.EncodeToString(l.appIDs[name])
+	if err := checkACMEAppID(appIDHex); err != nil {
+		return err
+	}
 	if err := migrateACMEAccount(name, appIDHex, [][]byte{oldBranch}); err != nil {
 		return err
 	}
@@ -462,6 +485,9 @@ func (l *Launcher) retireACMEAccount(name string) error {
 		return nil
 	}
 	appIDHex := hex.EncodeToString(l.appIDs[name])
+	if err := checkACMEAppID(appIDHex); err != nil {
+		return err
+	}
 	if err := migrateACMEAccount(name, appIDHex, [][]byte{l.directBranches[name], next}); err != nil {
 		return err
 	}

@@ -52,7 +52,14 @@ func approve(store *fakeDomainStore, container string, names ...string) {
 }
 
 // testAppID is a container's app id in these tests: its name, hex-encoded.
-func testAppID(container string) string { return hex.EncodeToString([]byte(container)) }
+func testAppID(container string) string { return hex.EncodeToString(testAppIDBytes(container)) }
+
+// testAppIDBytes is that id as bytes: the name, padded to an app id's 16.
+func testAppIDBytes(container string) []byte {
+	b := make([]byte, 16)
+	copy(b, container)
+	return b
+}
 
 // hostTestLauncher builds a launcher with direct domains wired to nothing
 // reachable: Caddy's admin API is a stub that accepts every config, and the
@@ -123,7 +130,7 @@ func addHostTestApp(t *testing.T, l *Launcher, name, host string, port int) {
 	l.specs[name] = manifest.Container{Name: name, Image: "example.invalid/" + name, Hostname: host, Port: port}
 	l.containerTrees[name] = merkle.New([]merkle.Leaf{{Name: name, Data: []byte(name)}})
 	l.directBranches[name] = []byte(strings.Repeat(name[:1], 32))
-	l.appIDs[name] = []byte(name)
+	l.appIDs[name] = testAppIDBytes(name)
 	l.mu.Unlock()
 	if err := l.caddyClient.AddRoute(host, "localhost:8080", false); err != nil {
 		t.Fatal(err)
