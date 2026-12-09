@@ -209,11 +209,33 @@ func (c *Client) SetMaintenance(hostname string, aliases []string, page string) 
 			return err
 		}
 	}
-	r := route{Hostname: hostname, Aliases: append([]string(nil), aliases...), Maintenance: page}
+	r := route{Hostname: hostname, Aliases: append([]string(nil), aliases...), Maintenance: literalBody(page)}
 	sort.Strings(r.Aliases)
 	c.routes[hostname] = r
 	c.log.Info("direct aliases in maintenance", zap.String("hostname", hostname), zap.Strings("aliases", r.Aliases))
 	return c.reload(false)
+}
+
+// literalBody makes text safe as a Caddy response body, which Caddy runs
+// through its placeholder replacer on every request: {env.*}, {file.*} and
+// the request's own values would otherwise be expanded into the answer. Every
+// brace is escaped (Caddy's replacer turns \{ and \} back into { and } and
+// treats nothing else as an escape), so the body reaches the client byte for
+// byte. Any text the runtime did not write itself goes through this before it
+// enters a Caddy config.
+func literalBody(s string) string {
+	if !strings.ContainsAny(s, "{}") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	for i := 0; i < len(s); i++ {
+		if s[i] == '{' || s[i] == '}' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // ClearMaintenance removes hostname's route if it is still a maintenance

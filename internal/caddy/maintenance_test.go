@@ -1,8 +1,10 @@
 package caddy
 
 import (
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 )
@@ -50,5 +52,23 @@ func TestMaintenanceRoute(t *testing.T) {
 	c.mu.Unlock()
 	if r.Maintenance != "" {
 		t.Fatal("a load's route kept the maintenance page")
+	}
+}
+
+// Every brace in a maintenance page is escaped for Caddy's replacer, and
+// nothing else changes.
+func TestMaintenancePageIsLiteralForTheReplacer(t *testing.T) {
+	c := &Client{cfg: Config{ListenAddr: ":443"}, log: zap.NewNop(), routes: map[string]route{}}
+	c.cfg.AdminAddr = "127.0.0.1:1" // reload fails; the route is still recorded
+	c.client = &http.Client{Timeout: time.Second}
+	page := `<p>{env.HOME} {file./etc/hostname} {http.request.header.Cookie} \{x\} a\b</p>`
+	_ = c.SetMaintenance("app.apps.example.org", []string{"shop.example.com"}, page)
+	got := c.routes["app.apps.example.org"].Maintenance
+	want := `<p>\{env.HOME\} \{file./etc/hostname\} \{http.request.header.Cookie\} \\{x\\} a\b</p>`
+	if got != want {
+		t.Fatalf("escaped page:\n got %s\nwant %s", got, want)
+	}
+	if literalBody("plain <p>text</p>") != "plain <p>text</p>" {
+		t.Fatal("a page without braces changed")
 	}
 }
