@@ -14,10 +14,47 @@ import (
 func withACMEDir(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	old, oldRec := acmeAccountPath, acmeRecordPath
-	acmeAccountPath = func(name string) string { return filepath.Join(dir, name, ".privasys", "acme-account.sealed") }
+	old, oldLegacy, oldRec := acmeAccountPath, legacyACMEAccountPath, acmeRecordPath
+	acmeAccountPath = func(name string) string { return filepath.Join(dir, "manager-acme", name+".sealed") }
+	legacyACMEAccountPath = func(name string) string {
+		return filepath.Join(dir, "volumes", name, ".privasys", "acme-account.sealed")
+	}
 	acmeRecordPath = filepath.Join(dir, "manager-acme-accounts.json")
-	t.Cleanup(func() { acmeAccountPath, acmeRecordPath = old, oldRec })
+	t.Cleanup(func() { acmeAccountPath, legacyACMEAccountPath, acmeRecordPath = old, oldLegacy, oldRec })
+}
+
+// An account sealed on the app's volume (tdx-v0.2.164) moves to the
+// manager's /data at its next use, opens as the same account, and the
+// volume copy goes. A volume root the app cannot write to (immutable for
+// holder folders) is never written.
+func TestAVolumeSealedAccountMovesToTheManager(t *testing.T) {
+	withACMEDir(t)
+	branch := deriveDirectBranch(oldDEK)
+	want, _ := directtls.AccountKey(branch)
+	legacy := legacyACMEAccountPath("app")
+	if err := sealAccountUnder(legacy, "abcd", want, [][]byte{branch}); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordACMEAccount("abcd", want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := acmeAccountKey("app", "abcd", [][]byte{branch})
+	if err != nil || !sameKey(got, want) {
+		t.Fatalf("after the move: %v", err)
+	}
+	if _, err := os.Stat(acmeAccountPath("app")); err != nil {
+		t.Fatalf("not moved: %v", err)
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatal("the volume copy stayed")
+	}
+	// A first load writes nothing under the volume.
+	if _, err := acmeAccountKey("other", "ef01", [][]byte{deriveDirectBranch(newDEK)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Dir(legacyACMEAccountPath("other"))); !os.IsNotExist(err) {
+		t.Fatal("a first load wrote on the app's volume")
+	}
 }
 
 const (

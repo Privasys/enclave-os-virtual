@@ -44,11 +44,47 @@ import (
 // acmeSealInfo is the HKDF label of the key that seals the account key.
 const acmeSealInfo = "privasys-acme-account-seal/v1"
 
-// acmeAccountPath is where a container's sealed account key lives: on its
-// own encrypted volume, in a directory only root reads. A variable so tests
-// can point it elsewhere.
+// acmeAccountPath is where a container's sealed account key lives: on the
+// manager's /data, outside anything the app can reach. The envelope is
+// sealed under a key derived from the app's own volume key, so the file
+// opens only in this app's measured enclave OS wherever it is kept. (Kept
+// on the app's volume at first, it could not be written where the runtime
+// makes the volume root immutable, for holder folders, and the app could
+// delete it.) A variable so tests can point it elsewhere.
 var acmeAccountPath = func(name string) string {
+	return filepath.Join("/data/manager-acme", name+".sealed")
+}
+
+// legacyACMEAccountPath is where tdx-v0.2.164 sealed it, on the app's own
+// volume: moved to acmeAccountPath at its next use.
+var legacyACMEAccountPath = func(name string) string {
 	return filepath.Join(volume.MountBase, name, ".privasys", "acme-account.sealed")
+}
+
+// migrateACMEAccount moves a container's sealed account from its volume to
+// the manager's /data, once. The sealed bytes are copied as they are (the
+// same envelopes, opened later by the same branches); the volume copy goes
+// once the new one is written.
+func migrateACMEAccount(name string) error {
+	path := acmeAccountPath(name)
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	legacy := legacyACMEAccountPath(name)
+	s, err := readSealedAccount(legacy)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := writeSealedAccount(path, s); err != nil {
+		return err
+	}
+	_ = os.Remove(legacy)
+	return nil
 }
 
 // acmeRecordPath is the runtime's own record of which apps have a sealed
@@ -146,8 +182,10 @@ func ForgetACMEAccount(name, appIDHex string) error {
 	if err := writeACMERecord(rec); err != nil {
 		return err
 	}
-	if err := os.Remove(acmeAccountPath(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	for _, p := range []string{acmeAccountPath(name), legacyACMEAccountPath(name)} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
 }
@@ -269,6 +307,9 @@ func acmeAccountKey(name, appIDHex string, branches [][]byte) (*ecdsa.PrivateKey
 	if len(branches) == 0 || len(branches[0]) == 0 {
 		return nil, errors.New("launcher: direct domains need a vault-backed volume, so the ACME account survives upgrades")
 	}
+	if err := migrateACMEAccount(name); err != nil {
+		return nil, err
+	}
 	recorded, hasRecord, err := recordedACMEAccount(appIDHex)
 	if err != nil {
 		return nil, err
@@ -344,6 +385,9 @@ func (l *Launcher) carryACMEAccount(name, oldKeyHex, newKeyHex string) error {
 		return nil
 	}
 	appIDHex := hex.EncodeToString(l.appIDs[name])
+	if err := migrateACMEAccount(name); err != nil {
+		return err
+	}
 	path := acmeAccountPath(name)
 	s, err := readSealedAccount(path)
 	switch {
@@ -411,6 +455,9 @@ func (l *Launcher) retireACMEAccount(name string) error {
 		return nil
 	}
 	appIDHex := hex.EncodeToString(l.appIDs[name])
+	if err := migrateACMEAccount(name); err != nil {
+		return err
+	}
 	path := acmeAccountPath(name)
 	if s, err := readSealedAccount(path); err == nil {
 		newWrap, err := acmeWrapKey(next, appIDHex)
