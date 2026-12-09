@@ -42,7 +42,7 @@ func TestAVolumeSealedAccountMovesToTheManager(t *testing.T) {
 	if err != nil || !sameKey(got, want) {
 		t.Fatalf("after the move: %v", err)
 	}
-	if _, err := os.Stat(acmeAccountPath("app")); err != nil {
+	if _, err := os.Stat(acmeAccountPath("abcd")); err != nil {
 		t.Fatalf("not moved: %v", err)
 	}
 	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
@@ -83,7 +83,7 @@ func TestTheFirstLoadSealsTodaysAccount(t *testing.T) {
 	if err != nil || !sameKey(got, want) {
 		t.Fatalf("first load: %v", err)
 	}
-	if _, err := os.Stat(acmeAccountPath("app")); err != nil {
+	if _, err := os.Stat(acmeAccountPath("abcd")); err != nil {
 		t.Fatalf("nothing sealed: %v", err)
 	}
 	again, err := acmeAccountKey("app", "abcd", [][]byte{branch, nil})
@@ -157,9 +157,20 @@ func TestASealedAccountThatDoesNotOpenIsRefused(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "refusing to make another account") {
 		t.Fatalf("a foreign key: %v", err)
 	}
-	// Another app id does not open it either (it is the GCM aad and in the KDF).
-	if _, err := acmeAccountKey("app", "beef", [][]byte{deriveDirectBranch(oldDEK)}); err == nil {
+	// Another app id never reaches it: the file is keyed by the app id, and
+	// the id is the GCM aad and in the KDF. That app gets its own file.
+	s, err := readSealedAccount(acmeAccountPath("abcd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openSealedAccount(s, [][]byte{deriveDirectBranch(oldDEK)}, "beef"); err == nil {
 		t.Fatal("another app id opened the account")
+	}
+	if _, err := acmeAccountKey("app", "beef", [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
+		t.Fatalf("another app's own account: %v", err)
+	}
+	if acmeAccountPath("beef") == acmeAccountPath("abcd") {
+		t.Fatal("two apps share a file")
 	}
 }
 
@@ -171,7 +182,7 @@ func TestADeletedSealedAccountIsRefused(t *testing.T) {
 	if _, err := acmeAccountKey("app", "abcd", [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(acmeAccountPath("app")); err != nil {
+	if err := os.Remove(acmeAccountPath("abcd")); err != nil {
 		t.Fatal(err)
 	}
 	for _, dek := range []string{oldDEK, newDEK} {
@@ -194,7 +205,7 @@ func TestASwappedSealedAccountIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	other, _ := directtls.AccountKey(deriveDirectBranch(newDEK))
-	if err := sealAccountUnder(acmeAccountPath("app"), "abcd", other, [][]byte{branch}); err != nil {
+	if err := sealAccountUnder(acmeAccountPath("abcd"), "abcd", other, [][]byte{branch}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := acmeAccountKey("app", "abcd", [][]byte{branch}); err == nil || !strings.Contains(err.Error(), "not the one this runtime recorded") {
@@ -227,7 +238,36 @@ func TestARotationWithNoDirectDomainsWritesNothing(t *testing.T) {
 	if err := l.carryACMEAccount("app", oldDEK, newDEK); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(acmeAccountPath("app")); !os.IsNotExist(err) {
+	if _, err := os.Stat(acmeAccountPath("abcd")); !os.IsNotExist(err) {
 		t.Fatalf("a file was written: %v", err)
+	}
+}
+
+// Another app given a container name a deleted app used finds that app's
+// file on the volume: it is never adopted (it opens under no key of the
+// newcomer) and never removed; the newcomer seals its own account under its
+// own app id.
+func TestAStaleFileOfAnotherAppIsNeverAdopted(t *testing.T) {
+	withACMEDir(t)
+	oldApp, _ := directtls.AccountKey(deriveDirectBranch(oldDEK))
+	if err := sealAccountUnder(legacyACMEAccountPath("app"), "abcd", oldApp, [][]byte{deriveDirectBranch(oldDEK)}); err != nil {
+		t.Fatal(err)
+	}
+	branch := deriveDirectBranch(newDEK)
+	want, _ := directtls.AccountKey(branch)
+	got, err := acmeAccountKey("app", "ef01", [][]byte{branch})
+	if err != nil || !sameKey(got, want) {
+		t.Fatalf("newcomer: %v", err)
+	}
+	if _, err := os.Stat(legacyACMEAccountPath("app")); err != nil {
+		t.Fatal("the other app's file was removed")
+	}
+	if _, err := os.Stat(acmeAccountPath("abcd")); !os.IsNotExist(err) {
+		t.Fatal("the other app's file was moved")
+	}
+	// A file under the app's own id that its branches do not open is
+	// refused, never replaced.
+	if _, err := acmeAccountKey("app", "ef01", [][]byte{deriveDirectBranch(oldDEK)}); err == nil {
+		t.Fatal("an account that opens under no key of this volume was accepted")
 	}
 }
