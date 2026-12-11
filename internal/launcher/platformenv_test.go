@@ -6,17 +6,21 @@ import (
 )
 
 func TestPlatformEnvIsTheRuntimes(t *testing.T) {
-	l := &Launcher{cfg: Config{Issuer: "https://privasys.id/", Audience: "privasys-platform-test"}}
-	env := map[string]string{ConfigureGrantEnv: "0", "PRIVASYS_ISSUER": "https://evil.example", "PRIVASYS_AUDIENCE": "x"}
+	l := &Launcher{cfg: Config{Issuer: "https://privasys.id/", Audience: "privasys-platform-test", MgmtURL: "https://api.developer.privasys.org/"}}
+	env := map[string]string{ConfigureGrantEnv: "0", "PRIVASYS_ISSUER": "https://evil.example", "PRIVASYS_AUDIENCE": "x", ControlPlaneURLEnv: "https://evil.example"}
 	l.stampPlatformEnv(env)
-	if env[ConfigureGrantEnv] != "1" || env["PRIVASYS_ISSUER"] != "https://privasys.id" || env["PRIVASYS_AUDIENCE"] != "privasys-platform-test" {
+	if env[ConfigureGrantEnv] != "1" || env["PRIVASYS_ISSUER"] != "https://privasys.id" || env["PRIVASYS_AUDIENCE"] != "privasys-platform-test" || env[ControlPlaneURLEnv] != "https://api.developer.privasys.org" {
 		t.Fatalf("env = %v", env)
 	}
-	// No issuer or audience configured: none given, whatever was there.
-	env = map[string]string{"PRIVASYS_ISSUER": "https://evil.example", "PRIVASYS_AUDIENCE": "x"}
+	// No issuer, audience or control plane configured: none given, whatever
+	// was there.
+	env = map[string]string{"PRIVASYS_ISSUER": "https://evil.example", "PRIVASYS_AUDIENCE": "x", ControlPlaneURLEnv: "https://evil.example"}
 	(&Launcher{}).stampPlatformEnv(env)
 	if _, ok := env["PRIVASYS_ISSUER"]; ok {
 		t.Fatalf("issuer kept: %v", env)
+	}
+	if _, ok := env[ControlPlaneURLEnv]; ok {
+		t.Fatalf("control plane kept: %v", env)
 	}
 	if _, ok := env["PRIVASYS_AUDIENCE"]; ok {
 		t.Fatalf("audience kept: %v", env)

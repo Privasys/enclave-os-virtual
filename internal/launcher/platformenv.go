@@ -8,6 +8,10 @@ import "strings"
 // client's copy through untouched.
 const ConfigureGrantEnv = "PRIVASYS_CONFIGURE_GRANT"
 
+// ControlPlaneURLEnv is the control plane's base URL, set by the runtime from
+// the image's pinned values, never by the app.
+const ControlPlaneURLEnv = "PRIVASYS_CONTROL_PLANE_URL"
+
 // stampPlatformEnv writes the platform facts the runtime itself vouches for
 // into env, overwriting whatever is there: nothing from the load request or
 // host metadata can set the capability marker.
@@ -24,6 +28,14 @@ func (l *Launcher) stampPlatformEnv(env map[string]string) {
 	delete(env, "PRIVASYS_AUDIENCE")
 	if l.cfg.Audience != "" {
 		env["PRIVASYS_AUDIENCE"] = l.cfg.Audience
+	}
+	// The control plane this enclave runs with, checked against the image's
+	// pinned values at boot: the standard RA-TLS client fetches its
+	// attestation-server token there (GET /api/v1/keyvaults/operated). None
+	// for an enclave that has no control plane.
+	delete(env, ControlPlaneURLEnv)
+	if l.cfg.MgmtURL != "" {
+		env[ControlPlaneURLEnv] = strings.TrimRight(l.cfg.MgmtURL, "/")
 	}
 	// Compiled in: this build strips and sets the configure grant header.
 	env[ConfigureGrantEnv] = "1"
