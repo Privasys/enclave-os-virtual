@@ -118,3 +118,29 @@ func (l *Launcher) recordMovedPredecessor(ctx context.Context, req RotateRequest
 			zap.String("name", req.Name), zap.Error(err))
 	}
 }
+
+// keyExpiryRead is replaced in tests.
+var keyExpiryRead = vaultkey.KeyExpiry
+
+// fillPredecessorExpiries retries the expiry read of recorded predecessors
+// whose expiry was not read at the renewal, and records it when it succeeds:
+// without it such a predecessor could only ever be shown gone by its vaults.
+func (l *Launcher) fillPredecessorExpiries(ctx context.Context, name string, cfg vaultkey.Config, imageDigest, appID []byte, recorded []vaultkey.Predecessor) []vaultkey.Predecessor {
+	out := slices.Clone(recorded)
+	for i, p := range out {
+		if p.ExpiresAt != 0 {
+			continue
+		}
+		pc := vaultkey.Config{Endpoints: p.Endpoints, Threshold: p.Threshold, MrenclaveHex: p.Mrenclave,
+			AttestationServerURL: p.AttestationServer, MgmtURL: cfg.MgmtURL, EnclaveID: cfg.EnclaveID, EnclaveToken: cfg.EnclaveToken}
+		exp, err := keyExpiryRead(ctx, l.log, pc, p.Handle, imageDigest, appID)
+		if err != nil || exp == 0 {
+			continue
+		}
+		out[i].ExpiresAt = exp
+		if err := recordKeyPredecessor(hex.EncodeToString(appID), out[i], time.Now()); err != nil {
+			l.log.Warn("a recorded predecessor's expiry was read but not saved", zap.String("container", name), zap.Error(err))
+		}
+	}
+	return out
+}

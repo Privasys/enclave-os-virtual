@@ -25,6 +25,7 @@ func (l *Launcher) readKeyExportable(ctx context.Context, name string, cfg vault
 		l.log.Warn("key predecessors not read: OID 6.2 left out", zap.String("container", name), zap.Error(err))
 		return nil
 	}
+	recorded = l.fillPredecessorExpiries(rctx, name, cfg, imageDigest, appID, recorded)
 	v, err := keyExportableRead(rctx, l.log, cfg, handle, imageDigest, appID, recorded, time.Now())
 	if err != nil {
 		l.log.Warn("key exportability not read: OID 6.2 left out",
