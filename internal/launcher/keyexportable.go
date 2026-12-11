@@ -37,13 +37,47 @@ func (l *Launcher) readKeyExportable(ctx context.Context, name string, cfg vault
 	return &v
 }
 
-// setKeyExportable records 6.2 for a container after its key changed
-// generation (a rotation, a renewal or a re-home), dropping a value that no
-// longer describes the key it runs on. Must be called with l.mu held.
-func (l *Launcher) setKeyExportable(name string, v *bool) {
-	if v == nil {
-		delete(l.keyExportable, name)
-		return
-	}
-	l.keyExportable[name] = v
+// keyExportableApplied is called after a 6.2 read is applied or dropped;
+// tests use it to wait for the read. Nil in production.
+var keyExportableApplied func(name string)
+
+// refreshKeyExportable reads 6.2 for the key generation a container now runs
+// on (a load, a rotation, a renewal or a re-home) without holding the
+// launcher lock. The read asks every vault of the group, and earlier
+// generations too, with a timeout of minutes: under the lock, one slow vault
+// stalled every launcher call for each container in turn (m1, 2026-12-11:
+// about 15 minutes after a boot). Until the read answers, 6.2 is left out,
+// never a value for an earlier generation. A result is applied only if no
+// newer read or unload came for the container meanwhile, and its serving
+// extensions are then re-minted.
+//
+// Must be called with l.mu held.
+func (l *Launcher) refreshKeyExportable(name string, cfg vaultkey.Config, handle string, imageDigest, appID []byte) {
+	delete(l.keyExportable, name)
+	l.exportableReads++
+	n := l.exportableReads
+	l.exportablePending[name] = n
+	imageDigest = append([]byte(nil), imageDigest...)
+	appID = append([]byte(nil), appID...)
+	cfg.Endpoints = append([]string(nil), cfg.Endpoints...)
+	go func() {
+		v := l.readKeyExportable(context.Background(), name, cfg, handle, imageDigest, appID)
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if hook := keyExportableApplied; hook != nil {
+			defer hook(name)
+		}
+		if l.exportablePending[name] != n {
+			return // a newer generation, or the container was unloaded
+		}
+		delete(l.exportablePending, name)
+		if v == nil {
+			return
+		}
+		l.keyExportable[name] = v
+		if err := l.remintServingExtensions(name); err != nil {
+			l.log.Warn("OID 6.2 read, but the serving extensions were not re-minted; it lands on the next issuance",
+				zap.String("container", name), zap.Error(err))
+		}
+	}()
 }
