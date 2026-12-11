@@ -24,6 +24,7 @@ import (
 	"enclave-os-mini/clients/go/ratls"
 
 	"github.com/Privasys/enclave-os-virtual/internal/apppolicy"
+	"github.com/Privasys/enclave-os-virtual/internal/auth"
 	"github.com/Privasys/enclave-os-virtual/internal/launcher"
 )
 
@@ -216,6 +217,10 @@ func (s *Server) answerRedelivery(w http.ResponseWriter, name, appID string, seq
 // lets a reader compare what the control plane says is signed with what this
 // manager enforces.
 func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
+	if !r.Context().Value(authResultKey).(*auth.AuthResult).HasMonitoringAccess() {
+		s.jsonError(w, http.StatusForbidden, "monitoring role required")
+		return
+	}
 	if s.policy == nil {
 		s.jsonError(w, http.StatusNotImplemented, "owner-approved app policy is not configured on this runtime")
 		return
