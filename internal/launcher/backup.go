@@ -20,23 +20,15 @@ import (
 const backupTimeout = 6 * time.Hour
 
 // BackupRequest asks for a content backup of a running, vault-backed
-// container's volume, or for its list of backups. The vault addressing fields
-// mirror RotateRequest's: deployment plumbing the platform re-supplies,
-// untrusted (each vault is verified by attestation at dial time), never secret.
-// The target's bucket credentials are secret and live only in this request and
-// the job that uses them.
+// container's volume, or for its list of backups. It names no key and no
+// vault: a backup always uses the key the volume was loaded with, as the
+// launcher recorded it (backupBases, kept current across rotations by
+// noteKeyMoved), never one a caller names. Older callers still send
+// app_id, key_handle and vault_* fields; JSON decoding ignores them. The
+// target's bucket credentials are secret and live only in this request and the
+// job that uses them.
 type BackupRequest struct {
-	Name  string `json:"name"`
-	AppId string `json:"app_id,omitempty"`
-
-	// KeyHandle is the volume's current vault key handle: the owner's key, which
-	// opens the volume and from which the repository password is derived
-	// (backup.RepositoryPassword). One key per app for both.
-	KeyHandle string `json:"key_handle"`
-
-	VaultEndpoints         []string `json:"vault_endpoints,omitempty"`
-	VaultMrenclave         string   `json:"vault_mrenclave,omitempty"`
-	VaultAttestationServer string   `json:"vault_attestation_server,omitempty"`
+	Name string `json:"name"`
 
 	Target    backup.Target    `json:"target"`
 	Retention backup.Retention `json:"retention,omitempty"`
@@ -99,14 +91,12 @@ type scheduledBackup struct {
 	nextRun time.Time
 }
 
-// backupRequestFor builds the job request a schedule runs, from the app's load.
-func backupRequestFor(req LoadRequest, p BackupPolicy) BackupRequest {
-	return BackupRequest{
-		Name: req.Name, AppId: req.AppId, KeyHandle: req.KeyHandle,
-		VaultEndpoints: req.VaultEndpoints, VaultMrenclave: req.VaultMrenclave,
-		VaultAttestationServer: req.VaultAttestationServer,
-		Target:                 p.Target, Retention: p.Retention, Description: "scheduled",
-	}
+// backupRequestFor builds the job request a schedule runs. It carries no key
+// config: the job reads the volume's recorded one when it starts, so a
+// schedule armed before a rotation backs up with the key the volume opens with
+// now.
+func backupRequestFor(name string, p BackupPolicy) BackupRequest {
+	return BackupRequest{Name: name, Target: p.Target, Retention: p.Retention, Description: "scheduled"}
 }
 
 // firstRunDelay spreads the first scheduled backup after a load over up to the
@@ -145,7 +135,7 @@ func (l *Launcher) armBackupScheduleLocked(req LoadRequest, p *BackupPolicy) {
 	if prev := l.backupSchedules[req.Name]; prev != nil && prev.nextRun.Before(next) {
 		next = prev.nextRun // a policy change keeps the current cadence
 	}
-	l.backupSchedules[req.Name] = &scheduledBackup{policy: *p, req: backupRequestFor(req, *p), nextRun: next}
+	l.backupSchedules[req.Name] = &scheduledBackup{policy: *p, req: backupRequestFor(req.Name, *p), nextRun: next}
 	l.log.Info("backup schedule armed", zap.String("container", req.Name),
 		zap.Duration("interval", interval), zap.Time("first_run", next))
 }
@@ -217,44 +207,59 @@ type BackupJob struct {
 // under the launcher lock so the job itself runs without it.
 type backupContext struct {
 	digest []byte
-	appID  []byte
-	cfg    vaultkey.Config
+	// appIDRaw and handle are the volume's recorded app id and key handle.
+	appIDRaw string
+	appID    []byte
+	handle   string
+	cfg      vaultkey.Config
 }
 
-func (l *Launcher) backupContextFor(req BackupRequest) (*backupContext, error) {
-	if l.volMgr == nil {
+// resolveBackupKeyFn is vaultkey.ResolveOrProvision; tests replace it.
+var resolveBackupKeyFn = vaultkey.ResolveOrProvision
+
+// backupVolumesAvailable reports whether this host can reach volumes for a
+// backup; tests replace it.
+var backupVolumesAvailable = func(l *Launcher) bool { return l.volMgr != nil }
+
+// backupContextFor captures what a backup of name needs. The key handle, the
+// vaults and the app id are the ones the volume was loaded with (backupBases,
+// moved by noteKeyMoved after a rotation or renewal): a backup request names
+// none of them, so a caller can never point a backup at a key or a vault of
+// its choosing.
+func (l *Launcher) backupContextFor(name string) (*backupContext, error) {
+	if !backupVolumesAvailable(l) {
 		return nil, fmt.Errorf("launcher: backup: volumes are not available on this host")
 	}
-	if req.Name == "" || req.KeyHandle == "" {
-		return nil, fmt.Errorf("launcher: backup: name and key_handle are required")
+	if name == "" {
+		return nil, fmt.Errorf("launcher: backup: name is required")
 	}
 	l.mu.RLock()
-	persistent := l.persistentVolume[req.Name]
-	digest := append([]byte(nil), l.imageDigests[req.Name]...)
+	persistent := l.persistentVolume[name]
+	digest := append([]byte(nil), l.imageDigests[name]...)
 	l.mu.RUnlock()
 	// The keys are released to this app's attested identity, so the app must
 	// be loaded: its image digest is part of what the vaults check.
 	if !persistent {
-		return nil, fmt.Errorf("launcher: backup: %q is not a loaded vault-backed app", req.Name)
+		return nil, fmt.Errorf("launcher: backup: %q is not a loaded vault-backed app", name)
 	}
 	if len(digest) == 0 {
-		return nil, fmt.Errorf("launcher: backup: no image digest recorded for %q", req.Name)
+		return nil, fmt.Errorf("launcher: backup: no image digest recorded for %q", name)
 	}
-	if err := l.checkApprovedConstellation(req.AppId, req.VaultMrenclave, req.VaultEndpoints); err != nil {
+	l.backupMu.Lock()
+	base, recorded := l.backupBases[name]
+	l.backupMu.Unlock()
+	if !recorded || base.KeyHandle == "" {
+		return nil, fmt.Errorf("launcher: backup: %q has no recorded volume key config; redeploy it before backing it up", name)
+	}
+	if err := l.checkApprovedConstellation(base.AppId, base.VaultMrenclave, base.VaultEndpoints); err != nil {
 		return nil, fmt.Errorf("launcher: backup: vault constellation: %w", err)
 	}
 	return &backupContext{
-		digest: digest,
-		appID:  oids.IDBytes(req.AppId),
-		cfg: vaultkey.Config{
-			Endpoints:                req.VaultEndpoints,
-			MrenclaveHex:             req.VaultMrenclave,
-			AttestationServerURL:     req.VaultAttestationServer,
-			PinnedAttestationServers: l.pinnedVaultServers(),
-			MgmtURL:                  l.cfg.MgmtURL,
-			EnclaveID:                l.cfg.EnclaveID,
-			EnclaveToken:             l.cfg.EnclaveToken,
-		},
+		digest:   digest,
+		appIDRaw: base.AppId,
+		appID:    oids.IDBytes(base.AppId),
+		handle:   base.KeyHandle,
+		cfg:      l.volumeVaultConfig(base),
 	}, nil
 }
 
@@ -262,7 +267,7 @@ func (l *Launcher) backupContextFor(req BackupRequest) (*backupContext, error) {
 // job per container at a time; jobs on different containers queue behind each
 // other (one snapshot and one upload per host at a time).
 func (l *Launcher) StartBackup(req BackupRequest) (*BackupJob, error) {
-	bc, err := l.backupContextFor(req)
+	bc, err := l.backupContextFor(req.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +298,7 @@ func (l *Launcher) StartBackup(req BackupRequest) (*BackupJob, error) {
 		} else {
 			job.State, job.Snapshot = "succeeded", &res.Snapshot
 		}
-		report := BackupReport{AppID: req.AppId, Container: req.Name, Job: job.copy(), StoredBytes: -1}
+		report := BackupReport{AppID: bc.appIDRaw, Container: req.Name, Job: job.copy(), StoredBytes: -1}
 		if res != nil {
 			report.Snapshots, report.StoredBytes = res.Snapshots, res.StoredBytes
 		}
@@ -355,7 +360,7 @@ func (l *Launcher) runBackup(ctx context.Context, req BackupRequest, bc *backupC
 	l.backupRun.Lock()
 	defer l.backupRun.Unlock()
 
-	dek, password, err := l.backupKeys(ctx, req, bc)
+	dek, password, err := l.backupKeys(ctx, bc)
 	if err != nil {
 		return nil, err
 	}
@@ -375,8 +380,8 @@ func (l *Launcher) runBackup(ctx context.Context, req BackupRequest, bc *backupC
 // backupKeys fetches the app's key from the vaults again (the manager drops it
 // after opening the volume), under the same policy as at load, and derives the
 // repository password from it. Never creates a key: the owner did.
-func (l *Launcher) backupKeys(ctx context.Context, req BackupRequest, bc *backupContext) (dek, password string, err error) {
-	dek, _, _, err = vaultkey.ResolveOrProvision(ctx, l.log, bc.cfg, req.KeyHandle, "", bc.digest, bc.appID)
+func (l *Launcher) backupKeys(ctx context.Context, bc *backupContext) (dek, password string, err error) {
+	dek, _, _, err = resolveBackupKeyFn(ctx, l.log, bc.cfg, bc.handle, "", bc.digest, bc.appID)
 	if err != nil {
 		return "", "", fmt.Errorf("launcher: backup: app key: %w", err)
 	}
@@ -389,11 +394,11 @@ func (l *Launcher) backupKeys(ctx context.Context, req BackupRequest, bc *backup
 
 // ListBackups returns the snapshots in a container's backup repository.
 func (l *Launcher) ListBackups(ctx context.Context, req BackupRequest) ([]backup.Snapshot, error) {
-	bc, err := l.backupContextFor(req)
+	bc, err := l.backupContextFor(req.Name)
 	if err != nil {
 		return nil, err
 	}
-	_, password, err := l.backupKeys(ctx, req, bc)
+	_, password, err := l.backupKeys(ctx, bc)
 	if err != nil {
 		return nil, err
 	}
@@ -401,17 +406,13 @@ func (l *Launcher) ListBackups(ctx context.Context, req BackupRequest) ([]backup
 }
 
 // BackupMoveRequest asks for the container's backup repository to be copied to
-// another bucket (the owner changing its redundancy). Like BackupRequest, the
-// vault addressing is untrusted plumbing and the targets' credentials secret.
+// another bucket (the owner changing its redundancy). Like BackupRequest, it
+// names no key and no vault (older callers' fields are ignored); the targets'
+// credentials are secret.
 type BackupMoveRequest struct {
-	Name                   string        `json:"name"`
-	AppId                  string        `json:"app_id,omitempty"`
-	KeyHandle              string        `json:"key_handle"`
-	VaultEndpoints         []string      `json:"vault_endpoints,omitempty"`
-	VaultMrenclave         string        `json:"vault_mrenclave,omitempty"`
-	VaultAttestationServer string        `json:"vault_attestation_server,omitempty"`
-	From                   backup.Target `json:"from"`
-	To                     backup.Target `json:"to"`
+	Name string        `json:"name"`
+	From backup.Target `json:"from"`
+	To   backup.Target `json:"to"`
 }
 
 // StartBackupMove starts copying a container's repository to another bucket
@@ -420,10 +421,7 @@ type BackupMoveRequest struct {
 // writes to the copy from then on; the platform deletes the source once it has
 // switched over too.
 func (l *Launcher) StartBackupMove(req BackupMoveRequest) (*BackupJob, error) {
-	breq := BackupRequest{Name: req.Name, AppId: req.AppId, KeyHandle: req.KeyHandle,
-		VaultEndpoints: req.VaultEndpoints, VaultMrenclave: req.VaultMrenclave,
-		VaultAttestationServer: req.VaultAttestationServer, Target: req.From}
-	bc, err := l.backupContextFor(breq)
+	bc, err := l.backupContextFor(req.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -446,7 +444,7 @@ func (l *Launcher) StartBackupMove(req BackupMoveRequest) (*BackupJob, error) {
 		err := func() error {
 			l.backupRun.Lock()
 			defer l.backupRun.Unlock()
-			_, password, err := l.backupKeys(ctx, breq, bc)
+			_, password, err := l.backupKeys(ctx, bc)
 			if err != nil {
 				return err
 			}
@@ -465,12 +463,22 @@ func (l *Launcher) StartBackupMove(req BackupMoveRequest) (*BackupJob, error) {
 				s.policy.Target, s.req.Target = req.To, req.To
 			}
 		}
-		report := BackupReport{AppID: req.AppId, Container: req.Name, Job: job.copy(), StoredBytes: -1}
+		report := BackupReport{AppID: bc.appIDRaw, Container: req.Name, Job: job.copy(), StoredBytes: -1}
 		reporter := l.backupReporter
 		l.backupMu.Unlock()
 		l.sendBackupReport(reporter, report)
 	}()
 	return started, nil
+}
+
+// backupRunnerAPI is what the launcher asks of the backup runner
+// (*backup.Runner); tests replace it.
+type backupRunnerAPI interface {
+	Backup(ctx context.Context, app, password string, t backup.Target, keep backup.Retention, source, description string) (*backup.Result, error)
+	ChangePassword(ctx context.Context, app, oldPassword, newPassword string, t backup.Target) error
+	Move(ctx context.Context, app, password string, from, to backup.Target) error
+	Restore(ctx context.Context, app, password string, t backup.Target, snapshotID, dest string) (*backup.Snapshot, error)
+	List(ctx context.Context, app, password string, t backup.Target) ([]backup.Snapshot, error)
 }
 
 // BackupStatus returns the container's latest backup job, if any.

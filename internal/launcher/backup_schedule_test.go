@@ -37,7 +37,7 @@ func TestArmBackupSchedule(t *testing.T) {
 	if s == nil {
 		t.Fatal("schedule not armed")
 	}
-	if s.req.Description != "scheduled" || s.req.KeyHandle != "h" || s.req.AppId != "id" {
+	if s.req.Description != "scheduled" || s.req.Name != "app" {
 		t.Fatalf("job request = %+v", s.req)
 	}
 	if base := l.backupBases["app"]; base.KeyCreationGrant != "" || base.Backup != nil {

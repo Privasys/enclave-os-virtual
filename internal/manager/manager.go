@@ -1564,7 +1564,7 @@ func (s *Server) handleBackupStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleListBackups lists the snapshots in the container's backup repository.
-// Body: launcher.BackupRequest (vault addressing + target; retention ignored).
+// Body: launcher.BackupRequest (target; retention ignored).
 func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
 	req, ok := s.decodeBackupRequest(w, r)
 	if !ok {

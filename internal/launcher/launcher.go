@@ -547,7 +547,7 @@ type Launcher struct {
 	// Content backups of vault-backed volumes (backup.go): the kopia runner,
 	// one backup at a time per host (backupRun), and the latest job per
 	// container (backupJobs, under backupMu).
-	backupRunner   *backup.Runner
+	backupRunner   backupRunnerAPI
 	backupRun      sync.Mutex
 	backupMu       sync.Mutex
 	backupJobs     map[string]*BackupJob
