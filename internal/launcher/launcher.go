@@ -603,6 +603,12 @@ type Launcher struct {
 	// servers are configured.
 	attestationServersHash [32]byte
 	hasAttestationServers  bool
+	// pinnedAttestationServers are the attestation servers given at boot
+	// (Config.AttestationServers at New, the image's pinned server on an
+	// Enclave OS image), without empties or repeats. They are always in
+	// cfg.AttestationServers: SetAttestationServers may only add to them.
+	// Never changed after New, so read without l.mu.
+	pinnedAttestationServers []string
 
 	// attestationTokens holds optional Bearer tokens for each attestation
 	// server URL.  Tokens are runtime secrets and are NOT hashed into the
@@ -862,6 +868,15 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 		keyMargins:         make(map[string]KeyMargin),
 		backupSchedules:    make(map[string]*scheduledBackup),
 		readyCh:            make(chan struct{}),
+	}
+
+	for _, u := range cfg.AttestationServers {
+		if u != "" && !slices.Contains(l.pinnedAttestationServers, u) {
+			l.pinnedAttestationServers = append(l.pinnedAttestationServers, u)
+		}
+	}
+	if len(l.pinnedAttestationServers) == 0 {
+		log.Warn("no boot-pinned attestation server: attested callers are refused")
 	}
 
 	// Compute attestation servers hash (sorted, newline-joined, SHA-256)
@@ -1484,22 +1499,37 @@ type AttestationServer struct {
 	Token string `json:"token,omitempty"`
 }
 
-// SetAttestationServers replaces the attestation server list (URLs and
-// optional bearer tokens) and recomputes the attestation hash + OID
-// extensions so that the change is visible in subsequent RA-TLS certificates.
+// SetAttestationServers sets the attestation servers beyond the boot-pinned
+// ones (URLs and optional bearer tokens, a token for a pinned server
+// included) and recomputes the attestation hash + OID extensions so that the
+// change is visible in subsequent RA-TLS certificates. The boot-pinned
+// servers always stay, first: a list that leaves one out only adds to them,
+// never removes or replaces them.
 //
-// Returns (server_count, hex-encoded hash of canonical URL list).
+// Returns (server_count, hex-encoded hash of canonical URL list), both of the
+// resulting full list.
 func (l *Launcher) SetAttestationServers(servers []AttestationServer) (int, string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// Rebuild URL list and token map.
-	urls := make([]string, 0, len(servers))
+	// Rebuild URL list and token map: the pinned servers, then the others.
+	urls := slices.Clone(l.pinnedAttestationServers)
 	tokens := make(map[string]string, len(servers))
 	for _, s := range servers {
-		urls = append(urls, s.URL)
+		if s.URL == "" {
+			continue
+		}
+		if !slices.Contains(urls, s.URL) {
+			urls = append(urls, s.URL)
+		}
 		if s.Token != "" {
 			tokens[s.URL] = s.Token
+		}
+	}
+	for _, p := range l.pinnedAttestationServers {
+		if !slices.ContainsFunc(servers, func(s AttestationServer) bool { return s.URL == p }) {
+			l.log.Warn("attestation servers update left out a boot-pinned server; it is kept",
+				zap.String("server", p))
 		}
 	}
 	l.cfg.AttestationServers = urls

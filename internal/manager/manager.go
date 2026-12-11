@@ -1949,9 +1949,12 @@ func (s *Server) handleSetConfigComplete(w http.ResponseWriter, r *http.Request)
 }
 
 // handleSetAttestationServers handles PUT /api/v1/attestation-servers.
-// It replaces the attestation server list (URLs and optional bearer tokens)
-// and triggers a recomputation of the Merkle tree and OID extensions so that
-// the change is visible in subsequent RA-TLS certificates.
+// It sets the attestation servers added to the boot-pinned ones (URLs and
+// optional bearer tokens): the pinned servers always stay, whatever the list
+// names, so a PUT can add servers and set tokens but never remove or replace
+// a pinned one. It then triggers a recomputation of the Merkle tree and OID
+// extensions so that the change is visible in subsequent RA-TLS
+// certificates; the count and hash answered are the full list's.
 func (s *Server) handleSetAttestationServers(w http.ResponseWriter, r *http.Request) {
 	result := r.Context().Value(authResultKey).(*auth.AuthResult)
 

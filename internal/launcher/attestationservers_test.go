@@ -1,7 +1,10 @@
 package launcher
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"slices"
+	"strings"
 	"testing"
 
 	"go.uber.org/zap"
@@ -19,5 +22,42 @@ func TestPlatformAttestationServersListsEveryServer(t *testing.T) {
 	}
 	if got := New(Config{}, zap.NewNop()).PlatformAttestationServers(); len(got) != 0 {
 		t.Fatalf("no server configured: %v", got)
+	}
+}
+
+// A PUT of the attestation servers can add servers and set tokens, never
+// remove or replace a boot-pinned one, and the hash covers the full list.
+func TestSetAttestationServersKeepsPinned(t *testing.T) {
+	const pinned = "https://as.pinned.example/verify"
+	l := New(Config{AttestationServers: []string{pinned}}, zap.NewNop())
+	bootHash := l.attestationServersHash
+
+	n, hash := l.SetAttestationServers([]AttestationServer{{URL: "https://as.other.example/verify", Token: "o"}})
+	want := []string{pinned, "https://as.other.example/verify"}
+	if !slices.Equal(l.cfg.AttestationServers, want) || n != 2 {
+		t.Fatalf("replacing the pinned server: %v (%d), want %v", l.cfg.AttestationServers, n, want)
+	}
+	sorted := slices.Clone(want)
+	slices.Sort(sorted)
+	if sum := sha256.Sum256([]byte(strings.Join(sorted, "\n"))); hash != hex.EncodeToString(sum[:]) || l.attestationServersHash != sum {
+		t.Fatalf("hash %s does not cover the full list", hash)
+	}
+	got := l.PlatformAttestationServers()
+	if len(got) != 2 || got[0].URL != pinned || got[1] != (AttestationServer{URL: "https://as.other.example/verify", Token: "o"}) {
+		t.Fatalf("platform servers after the PUT: %v", got)
+	}
+
+	// Naming the pinned server sets its token; a repeat is listed once.
+	l.SetAttestationServers([]AttestationServer{{URL: pinned, Token: "p"}, {URL: pinned}, {URL: ""}})
+	if !slices.Equal(l.cfg.AttestationServers, []string{pinned}) || l.AttestationToken(pinned) != "p" {
+		t.Fatalf("pinned server with a token: %v, token %q", l.cfg.AttestationServers, l.AttestationToken(pinned))
+	}
+	if l.attestationServersHash != bootHash || !l.hasAttestationServers {
+		t.Fatal("the pinned list alone does not hash as at boot")
+	}
+
+	// An empty list removes nothing.
+	if n, _ := l.SetAttestationServers(nil); n != 1 || !slices.Equal(l.cfg.AttestationServers, []string{pinned}) {
+		t.Fatalf("an empty list: %v", l.cfg.AttestationServers)
 	}
 }
