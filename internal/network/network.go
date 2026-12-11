@@ -91,6 +91,22 @@ func ManagerURL() string {
 	return fmt.Sprintf("http://%s:%d", GatewayIP, ManagerPort)
 }
 
+// bridgeNet is Subnet parsed once; gatewayAddr is GatewayIP parsed once.
+var (
+	_, bridgeNet, _ = net.ParseCIDR(Subnet)
+	gatewayAddr     = net.ParseIP(GatewayIP)
+)
+
+// IsContainerAddr reports whether ip is a container's own address: one in the
+// bridge subnet other than the gateway. The gateway is the host's address on
+// the bridge (Caddy dials the manager there), so it is never a container's.
+// That holds only while the kernel drops a packet arriving on the bridge with
+// the gateway, or any other host address, as its source (checkSourceFilters,
+// without which Setup refuses to start).
+func IsContainerAddr(ip net.IP) bool {
+	return ip != nil && bridgeNet.Contains(ip) && !ip.Equal(gatewayAddr)
+}
+
 // hostVeth is the host-side veth name for a container port. Kept short and
 // unique (<=15 chars: "pv" + up to 5 digits = 7).
 func hostVeth(port int) string { return fmt.Sprintf("pv%d", port) }

@@ -799,8 +799,22 @@ func (s *Server) handler() http.Handler {
 //
 // On success the *auth.AuthResult is stored in the request context,
 // accessible via authResultKey.
+//
+// Operator routes are the control plane's, which reaches the manager through
+// Caddy on the host (loopback or the gateway address). A container also
+// reaches this listener, over the bridge, for its own container-token routes;
+// it never reaches an operator route, whatever bearer it holds. The source is
+// judged from the connection (r.RemoteAddr) alone, before the token is read.
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if isContainerSource(r.RemoteAddr) {
+			s.log.Warn("operator route called from a container; refused",
+				zap.String("remote", r.RemoteAddr),
+				zap.String("method", r.Method),
+				zap.String("path", r.URL.Path))
+			s.jsonError(w, http.StatusForbidden, "operator routes are not reachable from a container")
+			return
+		}
 		// Extract bearer token.
 		authHeader := r.Header.Get("Authorization")
 		if authHeader == "" {
@@ -964,6 +978,29 @@ func isLocalInterfaceAddr(ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+// isContainerSource reports whether a connection's remote address (ip:port, as
+// in r.RemoteAddr) may be a container's, which is what requireAuth refuses:
+//   - an address in the bridge subnet other than the gateway;
+//   - an IPv6 link-local address. A container's only IPv6 path to this
+//     listener would be link-local over the bridge, and no host caller (Caddy
+//     at the gateway, probes at loopback) ever uses one. Setup keeps IPv6 off
+//     the bridge; this refuses it here too should that ever lapse;
+//   - an address that does not parse, so the check never fails open.
+func isContainerSource(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return true
+	}
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i] // an IPv6 zone
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return true
+	}
+	return network.IsContainerAddr(ip) || (ip.To4() == nil && ip.IsLinkLocalUnicast())
 }
 
 // isInEnclaveCaller returns true for a loopback caller (the host) or one from

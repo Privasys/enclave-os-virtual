@@ -16,8 +16,8 @@ import (
 // gateway and direct legs, dials the manager from loopback or a host address.
 // A container reaches the manager straight over the bridge, with no TLS and
 // no marker, so nothing about its request says which leg it came on. It gets
-// the platform routes only (its own container-token routes, the egress
-// tunnel and the bearer-authenticated management API), never an app host,
+// the platform routes only (its own container-token routes and the egress
+// tunnel; requireAuth refuses it every operator route), never an app host,
 // the session relay or the gateway mux: a container that wants a sibling
 // app goes out through the gateway like any other client.
 func (s *Server) bridgeGate(full, platform http.Handler) http.Handler {

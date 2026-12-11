@@ -4,6 +4,7 @@
 package network
 
 import (
+	"net"
 	"strings"
 	"testing"
 )
@@ -83,5 +84,30 @@ func TestForwardDropsIsolateContainers(t *testing.T) {
 		if !seen {
 			t.Errorf("missing FORWARD rule: %s", k)
 		}
+	}
+}
+
+func TestIsContainerAddr(t *testing.T) {
+	for _, c := range []struct {
+		ip   string
+		want bool
+	}{
+		{"10.88.0.2", true},
+		{"10.88.255.254", true},
+		{ContainerIP(8081), true},
+		{"::ffff:10.88.1.2", true},
+		{GatewayIP, false},
+		{"::ffff:10.88.0.1", false},
+		{"127.0.0.1", false},
+		{"::1", false},
+		{"10.89.0.2", false},
+		{"10.200.0.5", false},
+	} {
+		if got := IsContainerAddr(net.ParseIP(c.ip)); got != c.want {
+			t.Errorf("IsContainerAddr(%s) = %v, want %v", c.ip, got, c.want)
+		}
+	}
+	if IsContainerAddr(nil) {
+		t.Error("IsContainerAddr(nil) = true")
 	}
 }
