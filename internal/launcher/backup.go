@@ -2,7 +2,10 @@ package launcher
 
 import (
 	"context"
+	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"time"
@@ -206,6 +209,7 @@ type BackupJob struct {
 // backupContext is what a backup needs from the loaded container, captured
 // under the launcher lock so the job itself runs without it.
 type backupContext struct {
+	name   string
 	digest []byte
 	// appIDRaw and handle are the volume's recorded app id and key handle.
 	appIDRaw string
@@ -255,6 +259,7 @@ func (l *Launcher) backupContextFor(name string) (*backupContext, error) {
 		return nil, fmt.Errorf("launcher: backup: vault constellation: %w", err)
 	}
 	return &backupContext{
+		name:     name,
 		digest:   digest,
 		appIDRaw: base.AppId,
 		appID:    oids.IDBytes(base.AppId),
@@ -379,17 +384,69 @@ func (l *Launcher) runBackup(ctx context.Context, req BackupRequest, bc *backupC
 
 // backupKeys fetches the app's key from the vaults again (the manager drops it
 // after opening the volume), under the same policy as at load, and derives the
-// repository password from it. Never creates a key: the owner did.
+// repository password from it. Never creates a key: the owner did. The key
+// must be the one the volume opens with (checkBackupKey): no password is
+// derived, and so nothing is read or uploaded, from any other key.
 func (l *Launcher) backupKeys(ctx context.Context, bc *backupContext) (dek, password string, err error) {
 	dek, _, _, err = resolveBackupKeyFn(ctx, l.log, bc.cfg, bc.handle, "", bc.digest, bc.appID)
 	if err != nil {
 		return "", "", fmt.Errorf("launcher: backup: app key: %w", err)
+	}
+	if err := l.checkBackupKey(bc.name, dek); err != nil {
+		return "", "", err
 	}
 	password, err = backup.RepositoryPassword(dek)
 	if err != nil {
 		return "", "", fmt.Errorf("launcher: backup: %w", err)
 	}
 	return dek, password, nil
+}
+
+// volumeKeyCheckInfo labels the one-way check value of a volume key.
+const volumeKeyCheckInfo = "privasys-volume-key-check/v1"
+
+// volumeKeyCheck is a one-way check value of a volume key: the SHA-256 of an
+// HKDF branch of it, so that holding the value reveals nothing of the key nor
+// of any other branch derived from it. nil for no key.
+func volumeKeyCheck(keyHex string) []byte {
+	if keyHex == "" {
+		return nil
+	}
+	secret, err := hex.DecodeString(keyHex)
+	if err != nil || len(secret) == 0 {
+		secret = []byte(keyHex)
+	}
+	branch, err := hkdf.Key(sha256.New, secret, nil, volumeKeyCheckInfo, 32)
+	if err != nil {
+		return nil
+	}
+	sum := sha256.Sum256(branch)
+	return sum[:]
+}
+
+// checkBackupKey refuses a key that is not the one name's volume opens with
+// now, as recorded at load and moved by a rotation.
+func (l *Launcher) checkBackupKey(name, keyHex string) error {
+	l.mu.RLock()
+	want := l.volumeKeyChecks[name]
+	l.mu.RUnlock()
+	if len(want) == 0 {
+		return fmt.Errorf("launcher: backup: no key is recorded for %q's volume; redeploy it before backing it up", name)
+	}
+	if subtle.ConstantTimeCompare(volumeKeyCheck(keyHex), want) != 1 {
+		return fmt.Errorf("launcher: backup: the key resolved for %q is not the key its volume opens with; nothing was read or uploaded", name)
+	}
+	return nil
+}
+
+// restoreNeverCreates is the key creation grant a load passes to the vaults: a
+// restore never creates a key, since a backup only opens with the app's
+// existing one, so it passes none.
+func restoreNeverCreates(req LoadRequest) string {
+	if req.Restore != nil {
+		return ""
+	}
+	return req.KeyCreationGrant
 }
 
 // ListBackups returns the snapshots in a container's backup repository.

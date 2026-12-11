@@ -122,6 +122,7 @@ func recordedBackupLauncher(t *testing.T) (*Launcher, *fakeVault, *fakeRunner) {
 	l.mu.Lock()
 	l.persistentVolume["app"] = true
 	l.imageDigests["app"] = make([]byte, 32)
+	l.volumeKeyChecks["app"] = volumeKeyCheck(recordedKey)
 	l.mu.Unlock()
 	l.armBackupSchedule(LoadRequest{
 		Name: "app", AppId: recordedAppID, KeyHandle: recordedHandle,
@@ -250,4 +251,78 @@ func waitJob(t *testing.T, l *Launcher, name string) *BackupJob {
 	}
 	t.Fatal("job did not finish")
 	return nil
+}
+
+// A resolved key that is not the one the volume opens with is refused before
+// any password is derived: nothing is listed, moved or uploaded.
+func TestBackupRefusesAnotherKeyBeforeUpload(t *testing.T) {
+	l, vault, runner := recordedBackupLauncher(t)
+	vault.key = otherKey
+
+	if _, err := l.ListBackups(context.Background(), BackupRequest{Name: "app"}); err == nil ||
+		!strings.Contains(err.Error(), "not the key its volume opens with") {
+		t.Fatalf("list: %v", err)
+	}
+	if _, err := l.StartBackup(BackupRequest{Name: "app"}); err != nil {
+		t.Fatalf("backup start: %v", err)
+	}
+	if j := waitJob(t, l, "app"); j.State != "failed" || !strings.Contains(j.Error, "not the key its volume opens with") {
+		t.Fatalf("backup job %+v", j)
+	}
+	if _, err := l.StartBackupMove(BackupMoveRequest{Name: "app"}); err != nil {
+		t.Fatalf("move start: %v", err)
+	}
+	if j := waitJob(t, l, "app"); j.Kind != "move" || j.State != "failed" || !strings.Contains(j.Error, "not the key its volume opens with") {
+		t.Fatalf("move job %+v", j)
+	}
+	if got := runner.ops(); len(got) != 0 {
+		t.Fatalf("the runner was reached with another key: %v", got)
+	}
+}
+
+// A volume with no recorded key check value is never backed up.
+func TestBackupRefusesWithoutRecordedKeyCheck(t *testing.T) {
+	l, _, runner := recordedBackupLauncher(t)
+	l.mu.Lock()
+	delete(l.volumeKeyChecks, "app")
+	l.mu.Unlock()
+	if _, err := l.ListBackups(context.Background(), BackupRequest{Name: "app"}); err == nil ||
+		!strings.Contains(err.Error(), "no key is recorded") {
+		t.Fatalf("list: %v", err)
+	}
+	if got := runner.ops(); len(got) != 0 {
+		t.Fatalf("runner reached: %v", got)
+	}
+}
+
+func TestVolumeKeyCheck(t *testing.T) {
+	a, b := volumeKeyCheck(recordedKey), volumeKeyCheck(otherKey)
+	if len(a) != 32 || string(a) == string(b) {
+		t.Fatalf("check values %x / %x", a, b)
+	}
+	if string(a) != string(volumeKeyCheck(recordedKey)) {
+		t.Fatal("not deterministic")
+	}
+	if strings.Contains(string(a), recordedKey) || string(a) == string(oneWayBranchForTest(recordedKey)) {
+		t.Fatal("the check value is not one-way")
+	}
+	if volumeKeyCheck("") != nil {
+		t.Fatal("a check value for no key")
+	}
+}
+
+// oneWayBranchForTest is the raw HKDF branch, which the check value must not
+// equal (it is hashed once more).
+func oneWayBranchForTest(keyHex string) []byte {
+	return deriveSovereignBranch(keyHex)
+}
+
+// A restore never creates a key: the backup only opens with the existing one.
+func TestRestoreNeverCreatesAKey(t *testing.T) {
+	if got := restoreNeverCreates(LoadRequest{KeyCreationGrant: "g", Restore: &RestoreSpec{SnapshotID: "latest"}}); got != "" {
+		t.Fatalf("a restore passes grant %q", got)
+	}
+	if got := restoreNeverCreates(LoadRequest{KeyCreationGrant: "g"}); got != "g" {
+		t.Fatalf("a plain load passes grant %q", got)
+	}
 }

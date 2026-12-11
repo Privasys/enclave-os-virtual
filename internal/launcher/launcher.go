@@ -672,6 +672,12 @@ type Launcher struct {
 	// die with the VM and silently defeat its purpose.
 	sovereignBranches map[string][]byte
 
+	// volumeKeyChecks holds, per vault-backed container, a one-way check
+	// value of the key its volume opens with now (volumeKeyCheck): set at load
+	// and moved by a rotation. A backup, list or move refuses a resolved key
+	// whose check value differs. Never the key itself.
+	volumeKeyChecks map[string][]byte
+
 	// holderWrapKeys holds, per container, the key wrapping each holder's
 	// folder key (holderfolders.go), derived at load from a one-way branch of
 	// the same DEK. Same rule: vault-backed volumes only.
@@ -854,6 +860,7 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 		keptIdentity:       make(map[string]*vaultkey.Identity),
 		attestationTokens:  make(map[string]string),
 		sovereignBranches:  make(map[string][]byte),
+		volumeKeyChecks:    make(map[string][]byte),
 		holderWrapKeys:     make(map[string][]byte),
 		holderNextWrapKeys: make(map[string][]byte),
 		directBranches:     make(map[string][]byte),
@@ -1962,6 +1969,7 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 	var sovereignBranch []byte
 	var holderBranch, holderWrap []byte
 	var directBranch []byte
+	var keyCheck []byte
 	if req.Storage != "" {
 		if l.volMgr == nil {
 			return nil, fmt.Errorf("launcher: encrypted storage requested but no 'containers' VG available")
@@ -2015,7 +2023,7 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 					BeforeProvision: func() error {
 						return l.volMgr.Reserve(req.Name, req.Storage)
 					},
-				}, req.KeyHandle, req.KeyCreationGrant, digest, oids.IDBytes(req.AppId))
+				}, req.KeyHandle, restoreNeverCreates(req), digest, oids.IDBytes(req.AppId))
 				vcancel()
 			}
 			if err != nil {
@@ -2044,6 +2052,7 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 			sovereignBranch = deriveSovereignBranch(keyHex)
 			holderBranch = deriveHolderBranch(keyHex)
 			directBranch = deriveDirectBranch(keyHex)
+			keyCheck = volumeKeyCheck(keyHex)
 		}
 		// A restore creates the volume afresh with the app's existing key: the
 		// data the key implies is about to come from the backup, not the disk.
@@ -2239,6 +2248,11 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 	}
 	if holderWrap != nil {
 		l.holderWrapKeys[req.Name] = holderWrap
+	}
+	if keyCheck != nil {
+		l.volumeKeyChecks[req.Name] = keyCheck
+	} else {
+		delete(l.volumeKeyChecks, req.Name)
 	}
 	if directBranch != nil {
 		l.directBranches[req.Name] = directBranch
@@ -2439,6 +2453,7 @@ func (l *Launcher) unload(ctx context.Context, name string, keepOpen bool) error
 	// A removed app never advertises a policy it no longer enforces.
 	delete(l.appPolicy, name)
 	delete(l.sovereignBranches, name)
+	delete(l.volumeKeyChecks, name)
 	delete(l.holderWrapKeys, name)
 	delete(l.holderNextWrapKeys, name)
 	delete(l.storageFacts, name)
@@ -2705,6 +2720,8 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		// OID 6.2 follows the generation the app now runs on.
 		l.refreshKeyExportable(req.Name, newCfg, req.NewHandle, digest, appID)
 		l.noteKeyMoved(req.Name, req.NewHandle, newEndpoints, newMre, newAtt)
+		// Backups now resolve the new handle: they must find the new key.
+		l.volumeKeyChecks[req.Name] = volumeKeyCheck(newDEK)
 		l.recomputeAttestation()
 		if err := l.remintServingExtensions(req.Name); err != nil {
 			l.log.Warn("rotate add: rewrite extensions failed", zap.String("name", req.Name), zap.Error(err))
@@ -2765,6 +2782,7 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		// OID 6.2 follows the generation the app now runs on.
 		l.refreshKeyExportable(req.Name, newCfg, req.NewHandle, digest, appID)
 		l.noteKeyMoved(req.Name, req.NewHandle, newEndpoints, newMre, newAtt)
+		l.volumeKeyChecks[req.Name] = volumeKeyCheck(newHex) // the same key, checked above
 		l.recomputeAttestation()
 		if err := l.remintServingExtensions(req.Name); err != nil {
 			l.log.Warn("renew: rewrite extensions failed", zap.String("name", req.Name), zap.Error(err))
