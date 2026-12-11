@@ -139,6 +139,7 @@ All Privasys OIDs live under the arc `1.3.6.1.4.1.65230`, in the Privasys OID sc
 | `1.3.6.1.4.1.65230.4.3` | Workload Image Ref | Full OCI image reference string |
 | `1.3.6.1.4.1.65230.5.1` | Workload Config Merkle Root | SHA-256 root of a per-container config tree |
 | `1.3.6.1.4.1.65230.6.1` | Workload Key Source | Where the container's volume key comes from: `"vault:<handle>"` for a vault-backed volume, otherwise `"generated"`; present only when an encrypted volume is attached |
+| `1.3.6.1.4.1.65230.6.2` | Workload Storage | What durable storage the manager attached, never what the app claims: a comma-separated list of `volume`, `holder-folders`, `immutable-root`; omitted for a plain volume |
 | `1.3.6.1.4.1.65230.7.1` | Attested Dependency Set | Canonical encoding of the workload's direct dependencies, written by the runtime |
 | `1.3.6.1.4.1.65230.7.3` | Attested App Policy | Sequence number and SHA-256 of the owner-signed app policy the container enforces |
 | `1.3.6.1.4.1.65230.7.4` | Direct Domain Keys | Each direct domain with the SHA-256 of its public certificate's key, see [docs/direct-domains.md](docs/direct-domains.md) |
