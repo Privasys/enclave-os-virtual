@@ -25,6 +25,13 @@ on:
 permissions:
   contents: read
 
+# The SDK commits the tests build against: the same as build-tdx.yml and
+# build-tdx-gpu.yml, so the tests run the code the images ship. Bump all three
+# together.
+env:
+  RA_TLS_CLIENTS_REF: 69358de81d1a74d39fa86e5945d41f0fa5dbb13f
+  VAULTS_CLIENT_REF: 02aab8525ec603128788a5eac4acf046b45158a2
+
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -44,8 +51,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh repo clone Privasys/ra-tls-clients "$GITHUB_WORKSPACE/../../platform/ra-tls-clients" -- --depth 1
-          gh repo clone Privasys/enclave-vaults-client "$GITHUB_WORKSPACE/../../platform/enclave-vaults-client" -- --depth 1
+          # Pinned commits, never whatever main holds today: ra-tls-clients
+          # is the manager's attestation verifier.
+          clone_at() {
+            git init -q "$2"
+            git -C "$2" fetch -q --depth 1 "https://github.com/Privasys/$1" "$3"
+            git -C "$2" checkout -q --detach FETCH_HEAD
+            echo "$1 at $(git -C "$2" rev-parse HEAD)"
+          }
+          clone_at ra-tls-clients "$GITHUB_WORKSPACE/../../platform/ra-tls-clients" "$RA_TLS_CLIENTS_REF"
+          clone_at enclave-vaults-client "$GITHUB_WORKSPACE/../../platform/enclave-vaults-client" "$VAULTS_CLIENT_REF"
 
       # The manager targets Linux and several packages use Linux-only syscalls
       # (O_DIRECT, Statfs) plus purego dlopen, so this only builds on Linux.
