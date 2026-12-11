@@ -146,7 +146,9 @@ func reconstructDEK(ctx context.Context, log *zap.Logger, cfg Config, loc *vault
 			Threshold:            loc.Threshold,
 			MrenclaveHex:         loc.Mrenclave,
 			AttestationServerURL: loc.AttestationServer,
-			AttestationToken:     bearer,
+			// Checked against the image's pin (pinLocator).
+			PinnedAttestationServers: []string{loc.AttestationServer},
+			AttestationToken:         bearer,
 		}, loc.Handle, "" /* reconstruct only: no grant */, nil, appID)
 		if err != nil {
 			lastErr = err
@@ -191,7 +193,9 @@ func firstBootDEK(ctx context.Context, log *zap.Logger, cfg Config, token string
 		Threshold:            dk.Threshold,
 		MrenclaveHex:         dk.Mrenclave,
 		AttestationServerURL: dk.AttestationServer,
-		AttestationToken:     payload.AttestationToken,
+		// Checked against the image's pin above.
+		PinnedAttestationServers: []string{dk.AttestationServer},
+		AttestationToken:         payload.AttestationToken,
 	}, dk.Handle, dk.Grant, nil, appID)
 	if err != nil {
 		return "", fmt.Errorf("dek: provision: %w", err)

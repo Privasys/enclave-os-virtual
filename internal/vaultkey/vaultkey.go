@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	ratls "enclave-os-mini/clients/go/ratls"
@@ -57,9 +58,17 @@ type Config struct {
 	Threshold int
 	// MrenclaveHex pins the vault enclave build (64 hex chars).
 	MrenclaveHex string
-	// AttestationServerURL is the quote-verification endpoint used to
-	// verify each vault's quote (e.g. "https://as.privasys.org/verify").
+	// AttestationServerURL is the quote-verification endpoint the request
+	// names to verify each vault's quote (e.g.
+	// "https://as.privasys.org/verify"). It is asked in addition to
+	// PinnedAttestationServers, never instead of them.
 	AttestationServerURL string
+	// PinnedAttestationServers are the platform's own attestation servers,
+	// pinned at boot (the image's pinned server). Each vault's quote must be
+	// verified by every one of them, and by AttestationServerURL when that
+	// names another. Required: a Config without them is refused, so a server
+	// the request names is never the only one asked.
+	PinnedAttestationServers []string
 	// MgmtURL, EnclaveID and EnclaveToken let the manager fetch a
 	// short-lived OIDC bearer for the attestation-server quote
 	// verification (the manager has no OIDC key of its own; the platform
@@ -125,10 +134,39 @@ func (c Config) validate() error {
 	if c.AttestationServerURL == "" {
 		return errors.New("vaultkey: attestation server URL is required")
 	}
+	if _, err := c.attestationServers(); err != nil {
+		return err
+	}
 	if c.AttestationToken == "" && (c.MgmtURL == "" || c.EnclaveID == "" || c.EnclaveToken == "") {
 		return errors.New("vaultkey: either AttestationToken or MgmtURL+EnclaveID+EnclaveToken is required (for the attestation-server quote verification)")
 	}
 	return nil
+}
+
+// errNoPinnedServer refuses a vault call without the platform's own
+// attestation servers.
+var errNoPinnedServer = errors.New("vaultkey: no pinned attestation server; a vault is never verified by the request's server alone")
+
+// attestationServers is every server each vault's quote is verified by: the
+// pinned ones first, then AttestationServerURL unless it is one of them,
+// each once. With no pinned server, or an empty one, it refuses.
+func (c Config) attestationServers() ([]string, error) {
+	if len(c.PinnedAttestationServers) == 0 {
+		return nil, errNoPinnedServer
+	}
+	out := make([]string, 0, len(c.PinnedAttestationServers)+1)
+	for _, u := range c.PinnedAttestationServers {
+		if u == "" {
+			return nil, errors.New("vaultkey: a pinned attestation server is empty")
+		}
+		if !slices.Contains(out, u) {
+			out = append(out, u)
+		}
+	}
+	if c.AttestationServerURL != "" && !slices.Contains(out, c.AttestationServerURL) {
+		out = append(out, c.AttestationServerURL)
+	}
+	return out, nil
 }
 
 // FetchAttestationToken gets a short-lived OIDC bearer from the management
@@ -181,34 +219,83 @@ func fetchAttestationToken(ctx context.Context, cfg Config) (string, error) {
 }
 
 // dialOptions builds the per-vault dial options: pin the vault
-// MRENCLAVE, verify its quote at the attestation server, and present a
-// freshly minted challenge-bound client identity carrying the
-// container's image digest (OID 3.2) so the vault's Principal::Tee
-// profile matches.
+// MRENCLAVE, verify its quote at every attestation server
+// (Config.attestationServers), and present a freshly minted
+// challenge-bound client identity carrying the container's image digest
+// (OID 3.2) so the vault's Principal::Tee profile matches.
+//
+// The vault client verifies VaultPolicy, which names one server: the first
+// pinned one. Every other server is asked on the same connection, right after
+// the handshake and before the client's own check, by the Connect hook; any
+// one refusing closes the connection, so nothing is sent to the vault.
 func dialOptions(cfg Config, imageDigest, appID []byte, attToken string) (vault.DialOptions, error) {
 	mre, err := hex.DecodeString(cfg.MrenclaveHex)
 	if err != nil {
 		return vault.DialOptions{}, fmt.Errorf("vaultkey: bad mrenclave hex: %w", err)
 	}
+	servers, err := cfg.attestationServers()
+	if err != nil {
+		return vault.DialOptions{}, err
+	}
+	// Each attestation server requires an OIDC bearer; the manager fetched
+	// one from mgmt-service (it has no OIDC key of its own).
+	quoteChecks := make([]*ratls.QuoteVerificationConfig, len(servers))
+	for i, u := range servers {
+		quoteChecks[i] = &ratls.QuoteVerificationConfig{Endpoint: u, Token: attToken}
+	}
+	policy := &ratls.VerificationPolicy{
+		TEE:               ratls.TeeTypeSGX,
+		MRENCLAVE:         mre,
+		QuoteVerification: quoteChecks[0],
+	}
 	certFn := clientCertificateFn(imageDigest, appID)
 	// Challenge mode (the SDK default): the vault's evidence is bound to this
 	// connection's exporter value and a fresh context, and the vault requires
 	// our own evidence for the presented identity (clientEvidenceFn).
-	return vault.DialOptions{
-		VaultPolicy: &ratls.VerificationPolicy{
-			TEE:       ratls.TeeTypeSGX,
-			MRENCLAVE: mre,
-			QuoteVerification: &ratls.QuoteVerificationConfig{
-				Endpoint: cfg.AttestationServerURL,
-				// The attestation server requires an OIDC bearer; the
-				// manager fetched one from mgmt-service (it has no OIDC
-				// key of its own).
-				Token: attToken,
-			},
-		},
+	opts := vault.DialOptions{
+		VaultPolicy:          policy,
 		GetClientCertificate: certFn,
 		ClientEvidence:       clientEvidenceFn(),
-	}, nil
+	}
+	if len(quoteChecks) > 1 {
+		opts.Connect = verifiedConnect(policy, quoteChecks[1:])
+	}
+	return opts, nil
+}
+
+// certVerifier is the part of *ratls.Client verifiedBy uses.
+type certVerifier interface {
+	VerifyCertificate(*ratls.VerificationPolicy) (ratls.CertInfo, error)
+}
+
+// verifiedBy verifies a connection's certificate and evidence against policy
+// once per attestation server in checks, every one of which must confirm.
+func verifiedBy(c certVerifier, policy *ratls.VerificationPolicy, checks []*ratls.QuoteVerificationConfig) error {
+	for _, q := range checks {
+		p := *policy
+		p.QuoteVerification = q
+		if _, err := c.VerifyCertificate(&p); err != nil {
+			return fmt.Errorf("attestation server %s: %w", q.Endpoint, err)
+		}
+	}
+	return nil
+}
+
+// verifiedConnect is a vault.DialOptions.Connect that opens the RA-TLS
+// connection as the vault client would and has every server in checks verify
+// it; one refusing closes the connection.
+func verifiedConnect(policy *ratls.VerificationPolicy, checks []*ratls.QuoteVerificationConfig) func(string, int, *ratls.Options) (*ratls.Client, error) {
+	return func(host string, port int, o *ratls.Options) (*ratls.Client, error) {
+		rc, err := ratls.Connect(host, port, o)
+		if err != nil {
+			return nil, err
+		}
+		if err := verifiedBy(rc, policy, checks); err != nil {
+			rc.Close()
+			return nil, err
+		}
+		return rc, nil
+	}
 }
 
 // encodeShare builds the per-vault CreateKey material payload.

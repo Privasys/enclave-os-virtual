@@ -147,7 +147,7 @@ func fleet(t *testing.T, vaults map[string]*fakeVault) {
 }
 
 func cfgOf(eps ...string) Config {
-	return Config{Endpoints: eps, Threshold: 2, MrenclaveHex: testMre, AttestationServerURL: "https://as.test", AttestationToken: "t"}
+	return Config{Endpoints: eps, Threshold: 2, MrenclaveHex: testMre, AttestationServerURL: "https://as.test", PinnedAttestationServers: []string{"https://as.test"}, AttestationToken: "t"}
 }
 
 const policy = `{"version":1,"principals":{"owner":"o"},"operations":[],"future_field":{"kept":true}}`

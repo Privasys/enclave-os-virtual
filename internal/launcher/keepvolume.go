@@ -58,12 +58,13 @@ var vaultCallTimeoutPart0 = vaultCallTimeout
 // volumeVaultConfig addresses the group holding req's volume key.
 func (l *Launcher) volumeVaultConfig(req LoadRequest) vaultkey.Config {
 	return vaultkey.Config{
-		Endpoints:            req.VaultEndpoints,
-		MrenclaveHex:         req.VaultMrenclave,
-		AttestationServerURL: req.VaultAttestationServer,
-		MgmtURL:              l.cfg.MgmtURL,
-		EnclaveID:            l.cfg.EnclaveID,
-		EnclaveToken:         l.cfg.EnclaveToken,
+		Endpoints:                req.VaultEndpoints,
+		MrenclaveHex:             req.VaultMrenclave,
+		AttestationServerURL:     req.VaultAttestationServer,
+		PinnedAttestationServers: l.pinnedVaultServers(),
+		MgmtURL:                  l.cfg.MgmtURL,
+		EnclaveID:                l.cfg.EnclaveID,
+		EnclaveToken:             l.cfg.EnclaveToken,
 	}
 }
 

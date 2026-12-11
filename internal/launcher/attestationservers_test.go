@@ -1,12 +1,15 @@
 package launcher
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
 	"go.uber.org/zap"
 )
 
@@ -59,5 +62,41 @@ func TestSetAttestationServersKeepsPinned(t *testing.T) {
 	// An empty list removes nothing.
 	if n, _ := l.SetAttestationServers(nil); n != 1 || !slices.Equal(l.cfg.AttestationServers, []string{pinned}) {
 		t.Fatalf("an empty list: %v", l.cfg.AttestationServers)
+	}
+}
+
+// A runtime vault call keeps the boot-pinned servers whatever server the
+// request names: the request's is asked in addition (vaultkey), and a server
+// a PUT added is not made a pinned one. A recorded predecessor's group is
+// verified by the same pinned servers.
+func TestVaultCallsKeepPinnedServers(t *testing.T) {
+	const pinned = "https://as.pinned.example/verify"
+	l := New(Config{AttestationServers: []string{pinned}}, zap.NewNop())
+	l.SetAttestationServers([]AttestationServer{{URL: "https://as.added.example/verify"}})
+	cfg := l.volumeVaultConfig(LoadRequest{VaultAttestationServer: "https://as.request.example/verify"})
+	if !slices.Equal(cfg.PinnedAttestationServers, []string{pinned}) || cfg.AttestationServerURL != "https://as.request.example/verify" {
+		t.Fatalf("pinned %v, request's %q", cfg.PinnedAttestationServers, cfg.AttestationServerURL)
+	}
+	cfg.PinnedAttestationServers[0] = "changed"
+	if l.pinnedAttestationServers[0] != pinned {
+		t.Fatal("a vault config shares the launcher's pinned list")
+	}
+
+	prevPath, prevRead := keyPredecessorPath, keyExpiryRead
+	keyPredecessorPath = filepath.Join(t.TempDir(), "pred.json")
+	t.Cleanup(func() { keyPredecessorPath, keyExpiryRead = prevPath, prevRead })
+	var seen []string
+	keyExpiryRead = func(_ context.Context, _ *zap.Logger, c vaultkey.Config, _ string, _, _ []byte) (uint64, error) {
+		seen = c.PinnedAttestationServers
+		return 0, nil
+	}
+	p := vaultkey.Predecessor{Handle: "h/v2", Endpoints: []string{"x:1"}, Mrenclave: "00", AttestationServer: "https://as.old.example/verify"}
+	l.fillPredecessorExpiries(context.Background(), "c", l.volumeVaultConfig(LoadRequest{}), nil, make([]byte, 16), []vaultkey.Predecessor{p})
+	if !slices.Equal(seen, []string{pinned}) {
+		t.Fatalf("a predecessor's group is verified by %v", seen)
+	}
+
+	if got := New(Config{}, zap.NewNop()).volumeVaultConfig(LoadRequest{VaultAttestationServer: "https://as.request.example/verify"}); len(got.PinnedAttestationServers) != 0 {
+		t.Fatalf("no boot-pinned server, yet pinned %v", got.PinnedAttestationServers)
 	}
 }

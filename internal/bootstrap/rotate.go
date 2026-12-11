@@ -192,7 +192,9 @@ func RotateDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device stri
 		Threshold:            threshold,
 		MrenclaveHex:         b.Mrenclave,
 		AttestationServerURL: b.attestationServer(loc),
-		AttestationToken:     b.AttestationToken,
+		// Checked against the image's pin (checkAttestationServer, pinLocator).
+		PinnedAttestationServers: []string{b.attestationServer(loc)},
+		AttestationToken:         b.AttestationToken,
 	}, loc.Handle, loc.Handle, b.Grant, nil, appID)
 	if err != nil {
 		return fmt.Errorf("rotate: create the new DEK: %w", err)

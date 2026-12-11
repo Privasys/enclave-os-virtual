@@ -119,7 +119,9 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 		Threshold:            threshold,
 		MrenclaveHex:         b.Mrenclave,
 		AttestationServerURL: b.attestationServer(loc),
-		AttestationToken:     b.AttestationToken,
+		// Checked against the image's pin (checkAttestationServer, pinLocator).
+		PinnedAttestationServers: []string{b.attestationServer(loc)},
+		AttestationToken:         b.AttestationToken,
 	}
 	newHex, origin, _, err := vaultkey.Renew(ctx, log, src, dst, loc.Handle, b.Handle, b.Grant, oldDEK, nil, appID, false)
 	if err != nil {
@@ -165,10 +167,12 @@ func sourceConfig(ctx context.Context, cfg Config, loc *vaultLocator, b *RotateB
 		Threshold:            loc.Threshold,
 		MrenclaveHex:         loc.Mrenclave,
 		AttestationServerURL: loc.AttestationServer,
-		AttestationToken:     bearer,
-		Gone:                 b.SourceGone,
-		Destroyed:            b.SourceDestroyed,
-		VerifyMark:           cfg.VerifyLastingApproval,
+		// Checked against the image's pin (pinLocator).
+		PinnedAttestationServers: []string{loc.AttestationServer},
+		AttestationToken:         bearer,
+		Gone:                     b.SourceGone,
+		Destroyed:                b.SourceDestroyed,
+		VerifyMark:               cfg.VerifyLastingApproval,
 	}, nil
 }
 

@@ -876,7 +876,7 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 		}
 	}
 	if len(l.pinnedAttestationServers) == 0 {
-		log.Warn("no boot-pinned attestation server: attested callers are refused")
+		log.Warn("no boot-pinned attestation server: attested callers and runtime vault calls are refused")
 	}
 
 	// Compute attestation servers hash (sorted, newline-joined, SHA-256)
@@ -1382,12 +1382,13 @@ func (l *Launcher) resolveSessionRelayKey(ctx context.Context, req LoadRequest, 
 	ctx, cancel := context.WithTimeout(ctx, vaultCallTimeout)
 	defer cancel()
 	seedHex, _, _, err := vaultkey.ResolveOrProvision(ctx, l.log, vaultkey.Config{
-		Endpoints:            req.VaultEndpoints,
-		MrenclaveHex:         req.VaultMrenclave,
-		AttestationServerURL: req.VaultAttestationServer,
-		MgmtURL:              l.cfg.MgmtURL,
-		EnclaveID:            l.cfg.EnclaveID,
-		EnclaveToken:         l.cfg.EnclaveToken,
+		Endpoints:                req.VaultEndpoints,
+		MrenclaveHex:             req.VaultMrenclave,
+		AttestationServerURL:     req.VaultAttestationServer,
+		PinnedAttestationServers: l.pinnedVaultServers(),
+		MgmtURL:                  l.cfg.MgmtURL,
+		EnclaveID:                l.cfg.EnclaveID,
+		EnclaveToken:             l.cfg.EnclaveToken,
 	}, req.SessionRelayKeyHandle, req.SessionRelayKeyGrant, imageDigest, oids.IDBytes(req.AppId))
 	if err != nil {
 		l.log.Warn("session-relay identity key: vault resolve failed; keeping ephemeral key (restarts force re-auth)",
@@ -1562,6 +1563,14 @@ func (l *Launcher) SetAttestationServers(servers []AttestationServer) (int, stri
 	)
 
 	return len(urls), hashHex
+}
+
+// pinnedVaultServers are the attestation servers that verify every vault this
+// launcher calls at runtime: the boot-pinned ones, a copy. A request's
+// VaultAttestationServer is asked in addition to them, never instead
+// (vaultkey.Config.PinnedAttestationServers); with none, vaultkey refuses.
+func (l *Launcher) pinnedVaultServers() []string {
+	return slices.Clone(l.pinnedAttestationServers)
 }
 
 // PlatformAttestationServers returns every configured attestation server, the
@@ -1797,12 +1806,13 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		}
 		vctx, vcancel := context.WithTimeout(ctx, vaultCallTimeout)
 		credBytes, err := vaultkey.Export(vctx, l.log, vaultkey.Config{
-			Endpoints:            req.VaultEndpoints,
-			MrenclaveHex:         req.VaultMrenclave,
-			AttestationServerURL: req.VaultAttestationServer,
-			MgmtURL:              l.cfg.MgmtURL,
-			EnclaveID:            l.cfg.EnclaveID,
-			EnclaveToken:         l.cfg.EnclaveToken,
+			Endpoints:                req.VaultEndpoints,
+			MrenclaveHex:             req.VaultMrenclave,
+			AttestationServerURL:     req.VaultAttestationServer,
+			PinnedAttestationServers: l.pinnedVaultServers(),
+			MgmtURL:                  l.cfg.MgmtURL,
+			EnclaveID:                l.cfg.EnclaveID,
+			EnclaveToken:             l.cfg.EnclaveToken,
 		}, req.RegistrySecretHandle, reqDigest, oids.IDBytes(req.AppId))
 		vcancel()
 		if err != nil {
@@ -1981,9 +1991,10 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 			if keyHex == "" {
 				vctx, vcancel := context.WithTimeout(ctx, vaultCallTimeout)
 				keyHex, origin, reconstructed, err = vaultkey.ResolveOrProvision(vctx, l.log, vaultkey.Config{
-					Endpoints:            req.VaultEndpoints,
-					MrenclaveHex:         req.VaultMrenclave,
-					AttestationServerURL: req.VaultAttestationServer,
+					Endpoints:                req.VaultEndpoints,
+					MrenclaveHex:             req.VaultMrenclave,
+					AttestationServerURL:     req.VaultAttestationServer,
+					PinnedAttestationServers: l.pinnedVaultServers(),
 					// The manager fetches the attestation-server bearer from
 					// mgmt-service (it has no OIDC key); reuse the MGMT_URL +
 					// ENCLAVE_ID + ENCLAVE_TOKEN it already holds for
@@ -2018,12 +2029,13 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 			// lock (refreshKeyExportable); left out until then, and if the
 			// read fails: never a default.
 			keyExportableCfg = &vaultkey.Config{
-				Endpoints:            req.VaultEndpoints,
-				MrenclaveHex:         req.VaultMrenclave,
-				AttestationServerURL: req.VaultAttestationServer,
-				MgmtURL:              l.cfg.MgmtURL,
-				EnclaveID:            l.cfg.EnclaveID,
-				EnclaveToken:         l.cfg.EnclaveToken,
+				Endpoints:                req.VaultEndpoints,
+				MrenclaveHex:             req.VaultMrenclave,
+				AttestationServerURL:     req.VaultAttestationServer,
+				PinnedAttestationServers: l.pinnedVaultServers(),
+				MgmtURL:                  l.cfg.MgmtURL,
+				EnclaveID:                l.cfg.EnclaveID,
+				EnclaveToken:             l.cfg.EnclaveToken,
 			}
 			// One-way branch for version-bound sovereign sealing keys
 			// (S_N). Derived here, while the DEK is in hand, so serving
@@ -2621,12 +2633,13 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 	appID := oids.IDBytes(req.AppId)
 	mkCfg := func(endpoints []string, mrenclave, attServer string) vaultkey.Config {
 		return vaultkey.Config{
-			Endpoints:            endpoints,
-			MrenclaveHex:         mrenclave,
-			AttestationServerURL: attServer,
-			MgmtURL:              l.cfg.MgmtURL,
-			EnclaveID:            l.cfg.EnclaveID,
-			EnclaveToken:         l.cfg.EnclaveToken,
+			Endpoints:                endpoints,
+			MrenclaveHex:             mrenclave,
+			AttestationServerURL:     attServer,
+			PinnedAttestationServers: l.pinnedVaultServers(),
+			MgmtURL:                  l.cfg.MgmtURL,
+			EnclaveID:                l.cfg.EnclaveID,
+			EnclaveToken:             l.cfg.EnclaveToken,
 		}
 	}
 	oldCfg := mkCfg(req.VaultEndpoints, req.VaultMrenclave, req.VaultAttestationServer)
