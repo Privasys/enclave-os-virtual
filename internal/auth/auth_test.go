@@ -231,3 +231,39 @@ func TestCollectRoles_Empty(t *testing.T) {
 		t.Fatalf("expected no roles, got %v", roles)
 	}
 }
+
+// A route naming a container is permitted when every image the name stands
+// for is in the claim; a name with no image on the host falls back to the
+// claim's names; no claim permits everything.
+func TestIsTargetPermitted(t *testing.T) {
+	r := &AuthResult{Role: "manager", Containers: []ContainerPermission{
+		{Name: "postgres", Digest: "sha256:abc123"},
+		{Name: "myapp", Digest: "sha256:def456"},
+	}}
+	pg := "registry.example.com/pg@sha256:abc123"
+	app := "registry.example.com/app@sha256:def456"
+	evil := "registry.example.com/evil@sha256:evil999"
+	for _, c := range []struct {
+		name   string
+		target string
+		images []string
+		want   bool
+	}{
+		{"running a permitted image", "postgres", []string{pg}, true},
+		{"permitted image under another name", "db", []string{pg}, true},
+		{"running an image the claim lacks", "postgres", []string{evil}, false},
+		{"listed name running another image", "myapp", []string{evil}, false},
+		{"running permitted, loading another", "myapp", []string{app, evil}, false},
+		{"running and loading permitted images", "myapp", []string{app, pg}, true},
+		{"no image, listed name", "postgres", nil, true},
+		{"no image, unlisted name", "evil", nil, false},
+	} {
+		if got := r.IsTargetPermitted(c.target, c.images); got != c.want {
+			t.Errorf("%s: IsTargetPermitted(%q, %v) = %v, want %v", c.name, c.target, c.images, got, c.want)
+		}
+	}
+	open := &AuthResult{Role: "manager"}
+	if !open.IsTargetPermitted("anything", []string{evil}) || !open.IsTargetPermitted("anything", nil) {
+		t.Error("nil Containers must permit every target")
+	}
+}

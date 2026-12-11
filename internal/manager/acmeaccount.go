@@ -22,6 +22,9 @@ func (s *Server) handleForgetACMEAccount(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	name := r.PathValue("name")
+	if !s.permitsContainer(w, result, name) {
+		return
+	}
 	appID := s.launcher.AppIDOf(name)
 	if name == "" || appID == "" {
 		s.jsonError(w, http.StatusConflict, "container carries no app id, so it has no ACME account")

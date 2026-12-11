@@ -3747,6 +3747,34 @@ func detectTEEBackend() string {
 	return "tdx"
 }
 
+// ImagesOf returns the image refs the container name stands for on this host
+// now: the one it runs (or its containerd stub was created for) and the one a
+// load of it on its way brings, each once. Empty when neither exists. Like
+// StatusReport it does not take l.mu, so a stop is never held up behind a load
+// that holds it.
+func (l *Launcher) ImagesOf(name string) []string {
+	if l == nil {
+		return nil
+	}
+	var out []string
+	add := func(img string) {
+		if img != "" && !slices.Contains(out, img) {
+			out = append(out, img)
+		}
+	}
+	if l.mgr != nil {
+		if mc, ok := l.mgr.Get(name); ok {
+			add(mc.Spec.Image)
+		}
+	}
+	l.failMu.Lock()
+	if p, ok := l.loading[name]; ok {
+		add(p.image)
+	}
+	l.failMu.Unlock()
+	return out
+}
+
 // AppIDOf returns the platform app id (32-char hex) of a loaded container, or
 // "" when the container is unknown or carries none. Signed app policy is
 // addressed by app id, so this is how a container name resolves to one.

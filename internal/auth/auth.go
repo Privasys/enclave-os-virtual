@@ -20,8 +20,10 @@
 //	 ]
 //	}
 //
-// If the claim is present, load/unload operations are restricted to
-// the listed containers. If absent, all operations are permitted
+// If the claim is present, a load must bring a listed digest, and every
+// operator route that names a container (unload, freeze, key rotation,
+// volumes, backups and the rest) acts only on a container whose images are
+// listed (IsTargetPermitted). If absent, all operations are permitted
 // (implicit trust from the signing key holder). A claim that is present but
 // is not a list of such objects refuses the token: it never reads as absent.
 package auth
@@ -98,6 +100,31 @@ func (r *AuthResult) IsContainerPermitted(imageRef string) bool {
 		}
 	}
 	return false
+}
+
+// IsTargetPermitted checks whether an operator route may act on the container
+// called name, given images, the image refs that name stands for on this host
+// (the one it runs, a load of it on its way, its persisted entry). If
+// Containers is nil, everything is permitted.
+//
+// The claim lists what the token may run, by digest, as a load checks it: a
+// container is permitted when every image it stands for is (an operation on a
+// name acts on all of them). Only a name with no image on the host (nothing
+// loaded, loading or persisted, such as a leftover volume) falls back to the
+// claim's names.
+func (r *AuthResult) IsTargetPermitted(name string, images []string) bool {
+	if r.Containers == nil {
+		return true
+	}
+	if len(images) == 0 {
+		return r.IsUnloadPermitted(name)
+	}
+	for _, img := range images {
+		if !r.IsContainerPermitted(img) {
+			return false
+		}
+	}
+	return true
 }
 
 // IsUnloadPermitted checks whether unloading a container by name is

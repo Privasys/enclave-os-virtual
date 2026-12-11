@@ -1171,6 +1171,10 @@ func (s *Server) handleLoadContainer(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusForbidden, "container image not permitted by token policy")
 		return
 	}
+	// A load replaces whatever runs under its name: that must be permitted too.
+	if !s.permitsReplacing(w, result, req.Name) {
+		return
+	}
 
 	s.log.Info("load container request",
 		zap.String("name", req.Name),
@@ -1297,12 +1301,7 @@ func (s *Server) handleUnloadContainer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Enforce containers claim policy.
-	if !result.IsUnloadPermitted(name) {
-		s.log.Warn("container unload not permitted by token policy",
-			zap.String("name", name),
-			zap.String("subject", result.Subject),
-		)
-		s.jsonError(w, http.StatusForbidden, "container unload not permitted by token policy")
+	if !s.permitsContainer(w, result, name) {
 		return
 	}
 
@@ -1385,6 +1384,9 @@ func (s *Server) handleFreezeContainer(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "container name is required")
 		return
 	}
+	if !s.permitsContainer(w, result, name) {
+		return
+	}
 	var req struct {
 		Frozen bool   `json:"frozen"`
 		Reason string `json:"reason"`
@@ -1449,6 +1451,9 @@ func (s *Server) handleResizeVolume(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "volume name is required")
 		return
 	}
+	if !s.permitsContainer(w, result, name) {
+		return
+	}
 	var req struct {
 		Size string `json:"size"`
 	}
@@ -1478,6 +1483,9 @@ func (s *Server) decodeBackupRequest(w http.ResponseWriter, r *http.Request) (la
 	req.Name = volumeNameParam(r)
 	if req.Name == "" {
 		s.jsonError(w, http.StatusBadRequest, "volume name is required")
+		return req, false
+	}
+	if !s.permitsContainer(w, result, req.Name) {
 		return req, false
 	}
 	return req, true
@@ -1521,6 +1529,9 @@ func (s *Server) handleStartBackupMove(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "volume name is required")
 		return
 	}
+	if !s.permitsContainer(w, result, req.Name) {
+		return
+	}
 	job, err := s.launcher.StartBackupMove(req)
 	if err != nil {
 		code := http.StatusBadRequest
@@ -1540,7 +1551,11 @@ func (s *Server) handleBackupStatus(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusForbidden, "manager role required for backup operations")
 		return
 	}
-	job := s.launcher.BackupStatus(volumeNameParam(r))
+	name := volumeNameParam(r)
+	if !s.permitsContainer(w, result, name) {
+		return
+	}
+	job := s.launcher.BackupStatus(name)
 	if job == nil {
 		s.jsonError(w, http.StatusNotFound, "no backup job for this volume since the manager started")
 		return
@@ -1573,6 +1588,9 @@ func (s *Server) handleSetBackupPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := volumeNameParam(r)
+	if !s.permitsContainer(w, result, name) {
+		return
+	}
 	var body struct {
 		Policy *launcher.BackupPolicy `json:"policy"`
 	}
@@ -1603,6 +1621,9 @@ func (s *Server) handleDeleteVolume(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusBadRequest, "volume name is required")
 		return
 	}
+	if !s.permitsContainer(w, result, name) {
+		return
+	}
 	if err := s.launcher.VolumeDelete(name); err != nil {
 		code := http.StatusInternalServerError
 		if strings.Contains(err.Error(), "is loaded") {
@@ -1626,6 +1647,9 @@ func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if name == "" {
 		s.jsonError(w, http.StatusBadRequest, "container name is required")
+		return
+	}
+	if !s.permitsContainer(w, result, name) {
 		return
 	}
 	var req launcher.RotateRequest
@@ -1889,6 +1913,9 @@ func (s *Server) handleSetDependencies(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if name == "" {
 		s.jsonError(w, http.StatusBadRequest, "container name is required")
+		return
+	}
+	if !s.permitsContainer(w, result, name) {
 		return
 	}
 	var req struct {

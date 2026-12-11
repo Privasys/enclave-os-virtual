@@ -20,13 +20,17 @@ import (
 
 // handleDirectStatus handles GET /api/v1/containers/{name}/direct.
 func (s *Server) handleDirectStatus(w http.ResponseWriter, r *http.Request) {
-	if !r.Context().Value(authResultKey).(*auth.AuthResult).HasMonitoringAccess() {
+	result := r.Context().Value(authResultKey).(*auth.AuthResult)
+	if !result.HasMonitoringAccess() {
 		s.jsonError(w, http.StatusForbidden, "monitoring role required")
 		return
 	}
 	name := r.PathValue("name")
 	if name == "" {
 		s.jsonError(w, http.StatusBadRequest, "container name is required")
+		return
+	}
+	if !s.permitsContainer(w, result, name) {
 		return
 	}
 	if !s.launcher.DirectSupported() {
