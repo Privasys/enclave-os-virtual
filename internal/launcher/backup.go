@@ -255,7 +255,9 @@ func (l *Launcher) backupContextFor(name string) (*backupContext, error) {
 	if !recorded || base.KeyHandle == "" {
 		return nil, fmt.Errorf("launcher: backup: %q has no recorded volume key config; redeploy it before backing it up", name)
 	}
-	if err := l.checkApprovedConstellation(base.AppId, base.VaultMrenclave, base.VaultEndpoints); err != nil {
+	// The recorded config passed the lenient load check; a backup needs the
+	// owner to have approved where the key lives.
+	if err := l.requireApprovedConstellation(base.AppId, base.VaultMrenclave, base.VaultEndpoints); err != nil {
 		return nil, fmt.Errorf("launcher: backup: vault constellation: %w", err)
 	}
 	return &backupContext{

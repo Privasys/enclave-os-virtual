@@ -124,6 +124,8 @@ func recordedBackupLauncher(t *testing.T) (*Launcher, *fakeVault, *fakeRunner) {
 	l.imageDigests["app"] = make([]byte, 32)
 	l.volumeKeyChecks["app"] = volumeKeyCheck(recordedKey)
 	l.mu.Unlock()
+	// The owner approved the constellation the volume was loaded from.
+	l.SetApprovedConstellations(approvedFor{AppIDHex(recordedAppID): {Mrenclave: recordedMrenclave, Endpoints: recordedEndpoints}})
 	l.armBackupSchedule(LoadRequest{
 		Name: "app", AppId: recordedAppID, KeyHandle: recordedHandle,
 		VaultEndpoints: recordedEndpoints, VaultMrenclave: recordedMrenclave,
@@ -324,5 +326,78 @@ func TestRestoreNeverCreatesAKey(t *testing.T) {
 	}
 	if got := restoreNeverCreates(LoadRequest{KeyCreationGrant: "g"}); got != "g" {
 		t.Fatalf("a plain load passes grant %q", got)
+	}
+}
+
+// A backup needs the owner to have approved where the volume's key lives: no
+// policy source, no app id, no approved constellation, or a recorded
+// constellation the owner did not approve all refuse, before any vault call.
+func TestBackupRequiresAnApprovedConstellation(t *testing.T) {
+	cases := map[string]func(l *Launcher){
+		"no signed policy on the host": func(l *Launcher) { l.SetApprovedConstellations(nil) },
+		"no approved constellation":    func(l *Launcher) { l.SetApprovedConstellations(approvedFor{}) },
+		"no app id recorded": func(l *Launcher) {
+			l.backupMu.Lock()
+			base := l.backupBases["app"]
+			base.AppId = ""
+			l.backupBases["app"] = base
+			l.backupMu.Unlock()
+		},
+		"recorded vaults not the approved ones": func(l *Launcher) {
+			l.noteKeyMoved("app", recordedHandle, []string{"other:8443"}, recordedMrenclave, recordedAttServer)
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			l, vault, runner := recordedBackupLauncher(t)
+			setup(l)
+			if _, err := l.ListBackups(context.Background(), BackupRequest{Name: "app"}); err == nil ||
+				!strings.Contains(err.Error(), "vault constellation") {
+				t.Fatalf("list: %v", err)
+			}
+			if _, err := l.StartBackup(BackupRequest{Name: "app"}); err == nil {
+				t.Fatal("backup started")
+			}
+			if _, err := l.StartBackupMove(BackupMoveRequest{Name: "app"}); err == nil {
+				t.Fatal("move started")
+			}
+			if len(vault.recorded()) != 0 || len(runner.ops()) != 0 {
+				t.Fatalf("vault %v / runner %v reached", vault.recorded(), runner.ops())
+			}
+		})
+	}
+}
+
+// The strict check (backups, restores) refuses where the load check lets a
+// load through, and agrees with it otherwise.
+func TestRequireApprovedConstellation(t *testing.T) {
+	l := New(Config{}, zap.NewNop())
+	const appID = "11112222333344445555666677778888"
+	if err := l.requireApprovedConstellation(appID, "abc", []string{"v1"}); err == nil {
+		t.Fatal("accepted with no signed policy on the host")
+	}
+	l.SetApprovedConstellations(approvedFor{appID: {Mrenclave: "abc", Endpoints: []string{"v1", "v2"}}})
+	if err := l.requireApprovedConstellation(appID, "abc", []string{"v2", "v1"}); err != nil {
+		t.Fatalf("the approved constellation was refused: %v", err)
+	}
+	for name, c := range map[string]struct {
+		app, mre  string
+		endpoints []string
+	}{
+		"empty app id":              {"", "abc", []string{"v1", "v2"}},
+		"no approved constellation": {"99999999999999999999999999999999", "abc", []string{"v1", "v2"}},
+		"another vault":             {appID, "abc", []string{"v1", "evil"}},
+		"another measurement":       {appID, "def", []string{"v1", "v2"}},
+	} {
+		if err := l.requireApprovedConstellation(c.app, c.mre, c.endpoints); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// Loads stay lenient where nothing is approved.
+	if err := l.checkApprovedConstellation("", "x", []string{"y"}); err != nil {
+		t.Errorf("a load with no app id was refused: %v", err)
+	}
+	if err := l.checkApprovedConstellation("99999999999999999999999999999999", "x", []string{"y"}); err != nil {
+		t.Errorf("a load of an app with no approved constellation was refused: %v", err)
 	}
 }

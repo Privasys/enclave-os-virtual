@@ -1987,8 +1987,15 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		}
 		if req.KeyHandle != "" {
 			// The owner's approved constellation wins over the request's: a
-			// key must not be created or reconstructed anywhere else.
-			if err := l.checkApprovedConstellation(req.AppId, req.VaultMrenclave, req.VaultEndpoints); err != nil {
+			// key must not be created or reconstructed anywhere else. A
+			// restore also needs one: it fills the volume from the app's
+			// repository with a key the request names, so that key must come
+			// from where the owner said it lives.
+			check := l.checkApprovedConstellation
+			if req.Restore != nil {
+				check = l.requireApprovedConstellation
+			}
+			if err := check(req.AppId, req.VaultMrenclave, req.VaultEndpoints); err != nil {
 				return nil, fmt.Errorf("vault constellation: %w", err)
 			}
 			// A replacing load rebuilt and tested this key against the open
@@ -3941,20 +3948,44 @@ func (l *Launcher) SetApprovedConstellations(src ApprovedConstellations) {
 
 // checkApprovedConstellation refuses a load whose vault constellation is not
 // the one this app's owner approved. An app with no approved constellation is
-// unaffected: there is nothing to contradict.
+// unaffected: there is nothing to contradict. Loads keep this lenient rule
+// because a first deploy, and every app whose owner has not signed a
+// constellation, has none yet; backups and restores use
+// requireApprovedConstellation.
 func (l *Launcher) checkApprovedConstellation(appIDRaw, mrenclave string, endpoints []string) error {
+	return l.matchApprovedConstellation(appIDRaw, mrenclave, endpoints, false)
+}
+
+// requireApprovedConstellation is checkApprovedConstellation for backups and
+// restores, which move an app's data out of, or into, its volume: it also
+// refuses when the app id is empty or the owner approved no constellation for
+// the app, since then nothing the owner signed says where the key lives.
+func (l *Launcher) requireApprovedConstellation(appIDRaw, mrenclave string, endpoints []string) error {
+	return l.matchApprovedConstellation(appIDRaw, mrenclave, endpoints, true)
+}
+
+func (l *Launcher) matchApprovedConstellation(appIDRaw, mrenclave string, endpoints []string, required bool) error {
 	l.approvedMu.Lock()
 	src := l.approvedConstellations
 	l.approvedMu.Unlock()
 	if src == nil {
+		if required {
+			return fmt.Errorf("signed app policy is not available on this host, so no owner-approved constellation is known")
+		}
 		return nil
 	}
 	appID := AppIDHex(appIDRaw)
 	if appID == "" {
+		if required {
+			return fmt.Errorf("the container has no app id, so no owner-approved constellation applies")
+		}
 		return nil
 	}
 	approved := src.ConstellationFor(appID)
 	if !approved.Valid() {
+		if required {
+			return fmt.Errorf("this app's owner has approved no constellation for its data key; sign one in the app policy first")
+		}
 		return nil
 	}
 	if !approved.Matches(mrenclave, endpoints) {
