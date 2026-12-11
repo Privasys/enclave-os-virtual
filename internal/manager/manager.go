@@ -336,10 +336,11 @@ func New(cfg Config, log *zap.Logger, l *launcher.Launcher, v *auth.Verifier) *S
 		_, ok := s.lookupAppHost(host)
 		return ok
 	})
-	// Ingress mutual-RA-TLS verifier. It resolves the attestation server from
-	// the launcher (updated at runtime via PUT /api/v1/attestation-servers) and
-	// permits dev-image callers only when this VM itself runs a dev image.
-	s.ingress = newIngressVerifier(s.log, l.PrimaryAttestationServer, cfg.ImageProfile == "dev")
+	// Ingress mutual-RA-TLS verifier. It asks every attestation server the
+	// launcher holds (the boot-pinned ones, plus any PUT
+	// /api/v1/attestation-servers added) and permits dev-image callers only
+	// when this VM itself runs a dev image.
+	s.ingress = newIngressVerifier(s.log, l.PlatformAttestationServers, cfg.ImageProfile == "dev")
 	s.publicLimiter = newPublicLimiter()
 	// Spend-token gate: verifies against the same IdP the sealed relay
 	// trusts, asks mgmt (enclave bearer) whether the payer may spend.

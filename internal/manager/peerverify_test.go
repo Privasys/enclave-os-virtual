@@ -1,18 +1,22 @@
 package manager
 
 import (
+	"crypto/x509"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	ratls "enclave-os-mini/clients/go/ratls"
 
+	"github.com/Privasys/enclave-os-virtual/internal/launcher"
 	"go.uber.org/zap"
 )
 
 func newTestVerifier() *ingressVerifier {
-	return newIngressVerifier(zap.NewNop(), func() (string, string) { return "", "" }, false)
+	return newIngressVerifier(zap.NewNop(), func() []launcher.AttestationServer { return nil }, false)
 }
 
 // TestStripPeerHeadersRemovesNamespace proves every X-Privasys-Peer-* header is
@@ -252,38 +256,162 @@ func TestVerdictTableRefusesWhenFull(t *testing.T) {
 	}
 }
 
-// An owner who names their own attestation server has their callers' quotes
-// verified there, with no platform credential and the restricted client;
-// every other host keeps the platform's verifier and its token; and a URL
-// the owner may not name refuses the callers instead of falling back to the
-// platform's verifier.
-func TestOwnerAttestationServerIsPerHost(t *testing.T) {
-	v := newIngressVerifier(zap.NewNop(), func() (string, string) { return "https://as.platform.example/verify", "platform-token" }, false)
+// An owner who names their own attestation server has it asked in addition to
+// every platform server, with no platform credential and the restricted
+// client; every other host has the platform's servers alone, each with its
+// token; and a URL the owner may not name refuses the callers instead of
+// leaving them to the platform's servers.
+func TestOwnerAttestationServerIsAddedNotReplacing(t *testing.T) {
+	v := newIngressVerifier(zap.NewNop(), func() []launcher.AttestationServer {
+		return []launcher.AttestationServer{
+			{URL: "https://as.platform.example/verify", Token: "platform-token"},
+			{URL: "https://as2.platform.example/verify", Token: "token-2"},
+		}
+	}, false)
 	set := &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: "deadbeef"}}}
 	v.setPolicy("owned.example", set, nil, "https://as.owner.example/verify")
 	v.setPolicy("plain.example", set, nil, "")
 	v.setPolicy("bad.example", set, nil, "http://169.254.169.254/verify")
+	v.setPolicy("same.example", set, nil, "https://as.platform.example/verify")
+
+	platform := func(t *testing.T, checks []quoteCheck) {
+		t.Helper()
+		if len(checks) < 2 {
+			t.Fatalf("%d checks, want the two platform servers first", len(checks))
+		}
+		for i, want := range []struct{ url, token string }{{"https://as.platform.example/verify", "platform-token"}, {"https://as2.platform.example/verify", "token-2"}} {
+			q := checks[i]
+			if q.owner || q.cfg.Endpoint != want.url || q.cfg.Token != want.token || q.cfg.HTTPClient != nil {
+				t.Errorf("check %d: endpoint %q, token %q, owner %v", i, q.cfg.Endpoint, q.cfg.Token, q.owner)
+			}
+		}
+	}
 
 	p, _ := v.policyFor("owned.example")
-	q, err := v.quoteVerification(p)
+	checks, err := v.quoteVerifications(p)
 	if err != nil {
 		t.Fatalf("owner's server: %v", err)
 	}
-	if q.Endpoint != "https://as.owner.example/verify" || q.Token != "" || q.HTTPClient != v.ownerClient || q.HTTPClient == nil {
-		t.Errorf("owner's server: endpoint %q, token %q, restricted client %v", q.Endpoint, q.Token, q.HTTPClient == v.ownerClient)
+	platform(t, checks)
+	if len(checks) != 3 {
+		t.Fatalf("owner's server: %d checks, want 3", len(checks))
+	}
+	if q := checks[2]; !q.owner || q.cfg.Endpoint != "https://as.owner.example/verify" || q.cfg.Token != "" || q.cfg.HTTPClient != v.ownerClient || q.cfg.HTTPClient == nil {
+		t.Errorf("owner's server: endpoint %q, token %q, restricted client %v", q.cfg.Endpoint, q.cfg.Token, q.cfg.HTTPClient == v.ownerClient)
 	}
 
 	p, _ = v.policyFor("plain.example")
-	if q, err = v.quoteVerification(p); err != nil {
-		t.Fatalf("platform's verifier: %v", err)
+	if checks, err = v.quoteVerifications(p); err != nil {
+		t.Fatalf("platform's servers: %v", err)
 	}
-	if q.Endpoint != "https://as.platform.example/verify" || q.Token != "platform-token" || q.HTTPClient != nil {
-		t.Errorf("platform's verifier: endpoint %q, token %q", q.Endpoint, q.Token)
+	platform(t, checks)
+	if len(checks) != 2 {
+		t.Fatalf("platform's servers: %d checks, want 2", len(checks))
+	}
+
+	// An owner naming one of the platform's servers has it asked once, with its token.
+	p, _ = v.policyFor("same.example")
+	if checks, err = v.quoteVerifications(p); err != nil {
+		t.Fatal(err)
+	}
+	platform(t, checks)
+	if len(checks) != 2 {
+		t.Fatalf("an owner naming a platform server: %d checks, want 2", len(checks))
 	}
 
 	p, _ = v.policyFor("bad.example")
-	if _, err = v.quoteVerification(p); err == nil {
+	if _, err = v.quoteVerifications(p); err == nil {
 		t.Fatal("an unusable owner's server fell back instead of refusing")
+	}
+}
+
+// With no platform attestation server, every caller is refused, whether or
+// not the owner named a server of their own.
+func TestNoPlatformServerRefuses(t *testing.T) {
+	v := newTestVerifier()
+	set := &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: "deadbeef"}}}
+	v.setPolicy("owned.example", set, nil, "https://as.owner.example/verify")
+	v.setPolicy("plain.example", set, nil, "")
+	for _, h := range []string{"owned.example", "plain.example"} {
+		p, _ := v.policyFor(h)
+		if _, err := v.quoteVerifications(p); err != errNoPlatformServer {
+			t.Errorf("%s: %v, want errNoPlatformServer", h, err)
+		}
+	}
+	// verifyEvidence refuses an owner-only list too, without asking anyone.
+	p, _ := v.policyFor("owned.example")
+	asked := stubVerifyEvidence(t, nil)
+	owner := quoteCheck{cfg: &ratls.QuoteVerificationConfig{Endpoint: "https://as.owner.example/verify"}, owner: true}
+	if _, err := v.verifyEvidence("owned.example", p, nil, nil, &ratls.VerificationPolicy{}, []quoteCheck{owner}); err != errNoPlatformServer {
+		t.Fatalf("owner-only checks: %v", err)
+	}
+	if len(*asked) != 0 {
+		t.Fatalf("servers asked with no platform server: %v", *asked)
+	}
+}
+
+// stubVerifyEvidence replaces ratls.VerifyEvidence with one that records the
+// attestation server each call names and fails for those in refuse.
+func stubVerifyEvidence(t *testing.T, refuse map[string]bool) *[]string {
+	t.Helper()
+	asked := &[]string{}
+	old := verifyEvidenceFn
+	t.Cleanup(func() { verifyEvidenceFn = old })
+	verifyEvidenceFn = func(_ *x509.Certificate, _ *ratls.Evidence, pol *ratls.VerificationPolicy) (ratls.CertInfo, error) {
+		url := pol.QuoteVerification.Endpoint
+		*asked = append(*asked, url)
+		if refuse[url] {
+			return ratls.CertInfo{}, fmt.Errorf("%s refused", url)
+		}
+		return ratls.CertInfo{}, nil
+	}
+	return asked
+}
+
+// Every server is asked, the platform's first, and a caller is admitted only
+// when all of them verify it; any one refusing refuses the caller, and the
+// owner's server's detail is not handed back.
+func TestEveryAttestationServerMustConfirm(t *testing.T) {
+	v := newIngressVerifier(zap.NewNop(), func() []launcher.AttestationServer {
+		return []launcher.AttestationServer{{URL: "https://p1/verify", Token: "t1"}, {URL: "https://p2/verify", Token: "t2"}}
+	}, false)
+	set := &ratls.DependencySet{Entries: []ratls.DependencyEntry{{AppID: "deadbeef"}}}
+	v.setPolicy("owned.example", set, nil, "https://as.owner.example/verify")
+	p, _ := v.policyFor("owned.example")
+	checks, err := v.quoteVerifications(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := &ratls.VerificationPolicy{TEE: ratls.TeeTypeTDX}
+	all := []string{"https://p1/verify", "https://p2/verify", "https://as.owner.example/verify"}
+
+	asked := stubVerifyEvidence(t, nil)
+	if _, err := v.verifyEvidence("owned.example", p, nil, nil, base, checks); err != nil {
+		t.Fatalf("every server verified: %v", err)
+	}
+	if !slices.Equal(*asked, all) {
+		t.Fatalf("asked %v, want %v", *asked, all)
+	}
+	if base.QuoteVerification != nil {
+		t.Fatal("the caller's base policy was changed")
+	}
+	if len(p.slots) != 0 || len(v.ownerSlots) != 0 {
+		t.Fatal("a finished verification kept its slots")
+	}
+
+	for _, refused := range all {
+		stubVerifyEvidence(t, map[string]bool{refused: true})
+		_, err := v.verifyEvidence("owned.example", p, nil, nil, base, checks)
+		if err == nil {
+			t.Fatalf("%s refused, the caller was admitted", refused)
+		}
+		if refused == "https://as.owner.example/verify" {
+			if err != errOwnerServerRefused {
+				t.Fatalf("owner's server refused: %v", err)
+			}
+		} else if !strings.Contains(err.Error(), refused) {
+			t.Fatalf("%s refused: %v", refused, err)
+		}
 	}
 }
 
@@ -345,17 +473,25 @@ func TestOwnerServerVerificationsAreBounded(t *testing.T) {
 	for i := 0; i < ownerHostSlots; i++ {
 		a.slots <- struct{}{}
 	}
-	if _, err := v.verifyEvidence("a.example", a, nil, nil, nil); err != errOwnerServerBusy {
+	asked := stubVerifyEvidence(t, nil)
+	checks := []quoteCheck{
+		{cfg: &ratls.QuoteVerificationConfig{Endpoint: "https://as.platform.example/verify"}},
+		{cfg: &ratls.QuoteVerificationConfig{Endpoint: "https://as.owner.example/verify"}, owner: true},
+	}
+	if _, err := v.verifyEvidence("a.example", a, nil, nil, nil, checks); err != errOwnerServerBusy {
 		t.Fatalf("a host with every slot in flight: %v", err)
 	}
 	for i := 0; i < ownerSlotsMax; i++ {
 		v.ownerSlots <- struct{}{}
 	}
-	if _, err := v.verifyEvidence("b.example", b, nil, nil, nil); err != errOwnerServerBusy {
+	if _, err := v.verifyEvidence("b.example", b, nil, nil, nil, checks); err != errOwnerServerBusy {
 		t.Fatalf("the manager with every slot in flight: %v", err)
 	}
 	if len(b.slots) != 0 {
 		t.Fatal("a refused verification kept its host slot")
+	}
+	if len(*asked) != 0 {
+		t.Fatalf("a busy refusal asked %v", *asked)
 	}
 }
 

@@ -37,6 +37,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -239,10 +240,11 @@ type LoadRequest struct {
 	// app, and a paying user, of its choosing.
 	IngressAllowedPlatforms []string `json:"ingress_allowed_platforms,omitempty"`
 	// IngressAttestationServer is the owner's own attestation server for the
-	// callers above: when set, their quotes are verified there, with no
-	// platform credential, instead of by the platform's verifier. A URL the
-	// owner may not name fails the callers closed; it never falls back to
-	// the platform's verifier.
+	// callers above: when set, their quotes are verified there too, with no
+	// platform credential, in addition to every platform server; a caller
+	// is admitted only when all of them verify it. A URL the owner may not
+	// name fails the callers closed; it never leaves them to the platform's
+	// servers alone.
 	IngressAttestationServer string `json:"ingress_attestation_server,omitempty"`
 
 	// Dependencies is the container's DIRECT attested dependency set,
@@ -1532,27 +1534,38 @@ func (l *Launcher) SetAttestationServers(servers []AttestationServer) (int, stri
 	return len(urls), hashHex
 }
 
-// PrimaryAttestationServer returns the first configured attestation server URL
-// and its bearer token, used to verify a caller's TDX quote signature on the
-// ingress mutual-RA-TLS path. Returns ("", "") when none is configured.
-func (l *Launcher) PrimaryAttestationServer() (url, token string) {
+// PlatformAttestationServers returns every configured attestation server, the
+// boot-pinned ones first, each with its bearer token. The ingress
+// mutual-RA-TLS verifier asks each of them to verify a caller's TDX quote
+// signature, and admits the caller only when all of them do. Returns nil when
+// none is configured.
+func (l *Launcher) PlatformAttestationServers() []AttestationServer {
 	l.mu.RLock()
-	servers := l.cfg.AttestationServers
+	urls := slices.Clone(l.cfg.AttestationServers)
 	l.mu.RUnlock()
-	if len(servers) == 0 {
-		return "", ""
+	out := make([]AttestationServer, 0, len(urls))
+	var mgmtTok string
+	fetched := false
+	for _, u := range urls {
+		if u == "" || slices.ContainsFunc(out, func(s AttestationServer) bool { return s.URL == u }) {
+			continue
+		}
+		tok := l.AttestationToken(u)
+		if tok == "" {
+			// The static token map / OIDC token source has nothing for this
+			// server; fetch a short-lived attestation-server bearer from
+			// mgmt-service with the per-enclave credential, exactly as the
+			// vault path does (the attestation server requires an OIDC bearer
+			// and the manager has no OIDC key of its own). Cached briefly so
+			// ingress verification does not fetch on every request.
+			if !fetched {
+				mgmtTok, fetched = l.ingressAttestationToken(), true
+			}
+			tok = mgmtTok
+		}
+		out = append(out, AttestationServer{URL: u, Token: tok})
 	}
-	tok := l.AttestationToken(servers[0])
-	if tok == "" {
-		// The static token map / OIDC token source has nothing for this server;
-		// fetch a short-lived attestation-server bearer from mgmt-service with
-		// the per-enclave credential, exactly as the vault path does (the
-		// attestation server requires an OIDC bearer and the manager has no OIDC
-		// key of its own). Cached briefly so ingress verification does not fetch
-		// on every request.
-		tok = l.ingressAttestationToken()
-	}
-	return servers[0], tok
+	return out
 }
 
 // ingressAttestationToken returns a cached, mgmt-fetched attestation-server
@@ -3716,8 +3729,9 @@ type IngressPolicy struct {
 	// Platforms is the owner's platform allow-list, enforced on every
 	// caller's quote (see LoadRequest.IngressAllowedPlatforms).
 	Platforms []string
-	// AttestationServer is the owner's own attestation server, or "" for
-	// the platform's verifier (see LoadRequest.IngressAttestationServer).
+	// AttestationServer is the owner's own attestation server, asked in
+	// addition to the platform's, or "" when the owner named none (see
+	// LoadRequest.IngressAttestationServer).
 	AttestationServer string
 }
 

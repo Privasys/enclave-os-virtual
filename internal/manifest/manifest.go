@@ -91,8 +91,8 @@ type Container struct {
 	// caller set.
 	IngressAllowedPlatforms []string `yaml:"ingress_allowed_platforms,omitempty"`
 	// IngressAttestationServer is the owner's own attestation server: when
-	// set, the callers' quotes are verified there instead of by the
-	// platform's verifier (see package ownerattest). Manager-owned and NOT
+	// set, the callers' quotes are verified there as well as by every
+	// platform server (see package ownerattest). Manager-owned and NOT
 	// measured, like the caller set.
 	IngressAttestationServer string `yaml:"ingress_attestation_server,omitempty"`
 

@@ -84,10 +84,11 @@ func (pv *peerVerdict) current() bool {
 type ingressVerifier struct {
 	log *zap.Logger
 
-	// attServer resolves the attestation server URL + bearer token used to
-	// verify a caller's TDX quote signature (the Intel DCAP check). Without it,
-	// verification fails closed.
-	attServer func() (url, token string)
+	// platformServers resolves the platform's attestation servers (URL and
+	// bearer token each) that verify a caller's TDX quote signature (the
+	// Intel DCAP check). Every one of them is asked; with none, verification
+	// fails closed.
+	platformServers func() []launcher.AttestationServer
 	// ownerClient sends a caller's quote to an owner's own attestation
 	// server (see package ownerattest).
 	ownerClient *http.Client
@@ -119,9 +120,8 @@ const (
 	// expired ones; verdictSweepInterval bounds how often that happens.
 	verdictSweepAbove    = 4096
 	verdictSweepInterval = time.Second
-	// verdictMax caps a host's table when the platform's verifier checks its
-	// callers; ownerVerdictMax when the owner's own server does, whose
-	// verdicts cost the owner nothing to fake.
+	// verdictMax caps a host's table when the platform's servers alone check
+	// its callers; ownerVerdictMax when the owner's own server is asked too.
 	verdictMax      = 8192
 	ownerVerdictMax = 1024
 	// ownerHostSlots and ownerSlotsMax bound the verifications in flight to
@@ -181,14 +181,15 @@ const anyCallerAppID = "*"
 type ingressPolicy struct {
 	set       *ratls.DependencySet
 	platforms []string
-	// attServer is the owner's attestation server, "" for the platform's.
-	// attServerErr is why the URL the owner named cannot be used: the
-	// host's callers are then refused, never sent to the platform's
-	// verifier instead.
+	// attServer is the owner's attestation server, "" when they named none.
+	// It is asked in addition to the platform's servers, never instead of
+	// them. attServerErr is why the URL the owner named cannot be used: the
+	// host's callers are then refused, never verified by the platform's
+	// servers alone.
 	attServer    string
 	attServerErr error
 	// slots bounds this host's verifications in flight to the owner's
-	// server (nil on the platform's verifier).
+	// server (nil when the owner named none).
 	slots chan struct{}
 }
 
@@ -228,10 +229,10 @@ func (p *ingressPolicy) admitsAnyCaller() bool {
 	return false
 }
 
-func newIngressVerifier(log *zap.Logger, attServer func() (string, string), allowDebugImages bool) *ingressVerifier {
+func newIngressVerifier(log *zap.Logger, platformServers func() []launcher.AttestationServer, allowDebugImages bool) *ingressVerifier {
 	v := &ingressVerifier{
 		log:              log.Named("ingress-verify"),
-		attServer:        attServer,
+		platformServers:  platformServers,
 		ownerClient:      ownerattest.Client(),
 		allowDebugImages: allowDebugImages,
 		policies:         make(map[string]*ingressPolicy),
@@ -246,7 +247,8 @@ func newIngressVerifier(log *zap.Logger, attServer func() (string, string), allo
 // a host. Called by the launcher via the manager's RegisterIngressPolicy.
 // A wildcard entry without a platform allow-list is dropped here, loudly:
 // the host keeps mutual auth for its pinned entries and admits nobody else.
-// attServer is the owner's own attestation server, "" for the platform's.
+// attServer is the owner's own attestation server, asked in addition to the
+// platform's, "" when they named none.
 func (v *ingressVerifier) setPolicy(host string, policy *ratls.DependencySet, platforms []string, attServer string) {
 	h := strings.ToLower(host)
 	v.mu.Lock()
@@ -434,24 +436,24 @@ func (v *ingressVerifier) verifyPeerEvidence(req *peerEvidenceRequest) error {
 		}
 	}
 
-	quoteCheck, err := v.quoteVerification(policy)
+	checks, err := v.quoteVerifications(policy)
 	if err != nil {
 		return err
 	}
-	// Step 1: quote signature (Intel DCAP, via the attestation server) and the
-	// binding of report_data to the caller's leaf key, the client context and
-	// this connection's exporter value, with no measurement pinned. The
-	// owner's platform allow-list, when set, is enforced here on EVERY caller
-	// (the attestation server checks it too): it is what makes a caller's
-	// self-asserted app id worth anything on the wildcard path, and an owner
-	// who lists platforms lists the ones their pinned callers run on.
+	// Step 1: quote signature (Intel DCAP, via every attestation server in
+	// checks) and the binding of report_data to the caller's leaf key, the
+	// client context and this connection's exporter value, with no
+	// measurement pinned. The owner's platform allow-list, when set, is
+	// enforced here on EVERY caller (each attestation server checks it too):
+	// it is what makes a caller's self-asserted app id worth anything on the
+	// wildcard path, and an owner who lists platforms lists the ones their
+	// pinned callers run on.
 	base := &ratls.VerificationPolicy{
 		TEE:                ratls.TeeTypeTDX,
-		QuoteVerification:  quoteCheck,
 		AllowDebugImages:   v.allowDebugImages,
 		AllowedPlatformIDs: policy.platforms,
 	}
-	info, err := v.verifyEvidence(host, policy, cert, ev, base)
+	info, err := v.verifyEvidence(host, policy, cert, ev, base, checks)
 	if err != nil {
 		return err
 	}
@@ -530,57 +532,94 @@ var errOwnerServerBusy = fmt.Errorf("the app's attestation server is busy; retry
 // presented the evidence.
 var errOwnerServerRefused = fmt.Errorf("caller evidence was not verified by the app's attestation server")
 
-// verifyEvidence runs ratls.VerifyEvidence for a host. On the platform's
-// verifier it is a plain call. On the owner's server it first takes one of
-// the host's slots and one of the manager's, without waiting, so a server
-// that stalls holds up only its own host's callers.
-func (v *ingressVerifier) verifyEvidence(host string, p *ingressPolicy, cert *x509.Certificate, ev *ratls.Evidence, base *ratls.VerificationPolicy) (ratls.CertInfo, error) {
-	if p.attServer == "" {
-		info, err := ratls.VerifyEvidence(cert, ev, base)
-		if err != nil {
-			return info, fmt.Errorf("caller evidence verification failed: %w", err)
+// verifyEvidenceFn is ratls.VerifyEvidence (tests replace it).
+var verifyEvidenceFn = ratls.VerifyEvidence
+
+// verifyEvidence runs ratls.VerifyEvidence for a host once per attestation
+// server in checks, and admits the caller only when every one of them
+// verifies it: the platform's servers first, then the owner's. When the
+// owner's server is among them, one of the host's slots and one of the
+// manager's are taken first, without waiting, so a server that stalls holds
+// up only its own host's callers and a busy refusal sends nothing anywhere.
+func (v *ingressVerifier) verifyEvidence(host string, p *ingressPolicy, cert *x509.Certificate, ev *ratls.Evidence, base *ratls.VerificationPolicy, checks []quoteCheck) (ratls.CertInfo, error) {
+	if len(checks) == 0 || checks[0].owner {
+		return ratls.CertInfo{}, errNoPlatformServer
+	}
+	if slices.ContainsFunc(checks, func(c quoteCheck) bool { return c.owner }) {
+		select {
+		case p.slots <- struct{}{}:
+			defer func() { <-p.slots }()
+		default:
+			return ratls.CertInfo{}, errOwnerServerBusy
 		}
-		return info, nil
+		select {
+		case v.ownerSlots <- struct{}{}:
+			defer func() { <-v.ownerSlots }()
+		default:
+			return ratls.CertInfo{}, errOwnerServerBusy
+		}
 	}
-	select {
-	case p.slots <- struct{}{}:
-		defer func() { <-p.slots }()
-	default:
-		return ratls.CertInfo{}, errOwnerServerBusy
+	var first ratls.CertInfo
+	for i, c := range checks {
+		pol := *base
+		pol.QuoteVerification = c.cfg
+		info, err := verifyEvidenceFn(cert, ev, &pol)
+		if err != nil {
+			if c.owner {
+				v.log.Info("the owner's attestation server did not verify a caller",
+					zap.String("host", host), zap.Error(err))
+				return ratls.CertInfo{}, errOwnerServerRefused
+			}
+			return ratls.CertInfo{}, fmt.Errorf("caller evidence verification failed: %w", err)
+		}
+		if i == 0 {
+			first = info
+		}
 	}
-	select {
-	case v.ownerSlots <- struct{}{}:
-		defer func() { <-v.ownerSlots }()
-	default:
-		return ratls.CertInfo{}, errOwnerServerBusy
-	}
-	info, err := ratls.VerifyEvidence(cert, ev, base)
-	if err != nil {
-		v.log.Info("the owner's attestation server did not verify a caller",
-			zap.String("host", host), zap.Error(err))
-		return info, errOwnerServerRefused
-	}
-	return info, nil
+	return first, nil
 }
 
-// quoteVerification is where a host's callers' quotes are verified: the
-// owner's own attestation server when they named one, called with no
-// credential and the ownerattest client, else the platform's verifier with
-// its token. An owner's server that cannot be used refuses the callers; it
-// never falls back to the platform's verifier, which the owner chose not to
-// trust.
-func (v *ingressVerifier) quoteVerification(p *ingressPolicy) (*ratls.QuoteVerificationConfig, error) {
-	if p.attServer != "" {
-		if p.attServerErr != nil {
-			return nil, fmt.Errorf("the app's attestation server cannot be used: %w", p.attServerErr)
+// quoteCheck is one attestation server a caller's quote is sent to. owner
+// marks the owner's own server: called with no credential and the
+// ownerattest client, and what it says is not handed to the caller.
+type quoteCheck struct {
+	cfg   *ratls.QuoteVerificationConfig
+	owner bool
+}
+
+// errNoPlatformServer refuses a caller when the platform has no attestation
+// server: the owner's own server alone never admits anyone.
+var errNoPlatformServer = fmt.Errorf("no platform attestation server configured; cannot verify caller quote signature")
+
+// quoteVerifications lists every attestation server a host's callers' quotes
+// are verified by: each of the platform's servers with its token, and then
+// the owner's own server when they named one (unless it is one of the
+// platform's), called with no credential and the ownerattest client. The
+// owner's server is added to the platform's, never put in their place. With
+// no platform server, or an owner's server that cannot be used, the callers
+// are refused.
+func (v *ingressVerifier) quoteVerifications(p *ingressPolicy) ([]quoteCheck, error) {
+	if p.attServer != "" && p.attServerErr != nil {
+		return nil, fmt.Errorf("the app's attestation server cannot be used: %w", p.attServerErr)
+	}
+	var checks []quoteCheck
+	seen := make(map[string]bool)
+	if v.platformServers != nil {
+		for _, s := range v.platformServers() {
+			if s.URL == "" || seen[s.URL] {
+				continue
+			}
+			seen[s.URL] = true
+			checks = append(checks, quoteCheck{cfg: &ratls.QuoteVerificationConfig{Endpoint: s.URL, Token: s.Token}})
 		}
-		return &ratls.QuoteVerificationConfig{Endpoint: p.attServer, HTTPClient: v.ownerClient}, nil
 	}
-	url, token := v.attServer()
-	if url == "" {
-		return nil, fmt.Errorf("no attestation server configured; cannot verify caller quote signature")
+	if len(checks) == 0 {
+		return nil, errNoPlatformServer
 	}
-	return &ratls.QuoteVerificationConfig{Endpoint: url, Token: token}, nil
+	if p.attServer != "" && !seen[p.attServer] {
+		checks = append(checks, quoteCheck{cfg: &ratls.QuoteVerificationConfig{Endpoint: p.attServer, HTTPClient: v.ownerClient}, owner: true})
+	}
+	return checks, nil
 }
 
 // handlePeerEvidence is POST /api/v1/peer-evidence: Caddy forwards a caller's

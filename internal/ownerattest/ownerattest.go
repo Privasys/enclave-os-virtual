@@ -1,6 +1,7 @@
-// Package ownerattest is an app owner's own attestation server: the service
-// that verifies the quotes of the app's attested callers instead of the
-// platform's, so the owner does not have to trust the platform's verifier.
+// Package ownerattest is an app owner's own attestation server: a service
+// that verifies the quotes of the app's attested callers in addition to the
+// platform's servers, so the owner does not have to trust the platform's
+// verifier alone. A caller is admitted only when every server verifies it.
 //
 // The owner names the URL and the runtime sends it the caller's quote from
 // inside the enclave, so the request is held to what the owner can
