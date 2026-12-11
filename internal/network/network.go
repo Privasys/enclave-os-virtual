@@ -185,7 +185,12 @@ func Setup(log *zap.Logger) error {
 			}
 		}
 	}
-	checkSourceFilters(log)
+	if err := checkSourceFilters(); err != nil {
+		return fmt.Errorf("network: %w", err)
+	}
+	if err := guardIPv6(); err != nil {
+		return fmt.Errorf("network: %w", err)
+	}
 	if err := writeResolvConf(); err != nil {
 		return fmt.Errorf("network: resolv.conf: %w", err)
 	}
