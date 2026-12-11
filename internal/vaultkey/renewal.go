@@ -29,6 +29,9 @@ import (
 type constellation struct {
 	members   []string // sorted member ids
 	billingID string
+	// narrowable: every member lists vault.CapabilityCarryNarrow, read over
+	// its own pinned connection, so a renewal may ask for a narrower policy.
+	narrowable bool
 }
 
 func (c constellation) same(o constellation) bool {
@@ -41,6 +44,7 @@ func (c constellation) same(o constellation) bool {
 // no longer supported.
 func identify(ctx context.Context, cfg Config, opts vault.DialOptions) (constellation, error) {
 	var out constellation
+	var ids []vault.VaultIdentity
 	billing := map[string]bool{}
 	for _, ep := range cfg.Endpoints {
 		c, err := dial(ctx, ep, opts)
@@ -61,6 +65,7 @@ func identify(ctx context.Context, cfg Config, opts vault.DialOptions) (constell
 		if id.MemberID == "" {
 			return constellation{}, fmt.Errorf("vaultkey: %s reports no member id", ep)
 		}
+		ids = append(ids, id)
 		out.members = append(out.members, strings.ToLower(id.MemberID))
 		billing[id.BillingID] = true
 		out.billingID = id.BillingID
@@ -69,6 +74,7 @@ func identify(ctx context.Context, cfg Config, opts vault.DialOptions) (constell
 	case len(billing) != 1:
 		return constellation{}, errors.New("vaultkey: the vaults of one constellation report different billing configurations")
 	}
+	out.narrowable = vault.AllHaveCapability(ids, vault.CapabilityCarryNarrow)
 	slices.Sort(out.members)
 	if len(slices.Compact(slices.Clone(out.members))) != len(out.members) {
 		return constellation{}, errors.New("vaultkey: two endpoints report the same member id")
@@ -150,14 +156,88 @@ func readCarried(ctx context.Context, cfg Config, opts vault.DialOptions, handle
 // with oldHandle as predecessor. Another one: the policy is carried. Returns
 // the hex key dst holds under newHandle (the caller compares it with material:
 // a retried renewal finds newHandle created already) and its origin.
-func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, newHandle, grant string, material, imageDigest, appID []byte) (string, string, error) {
-	plan, err := planCarry(ctx, log, src, dst, oldHandle, imageDigest, appID, true)
+//
+// With narrow, the new generation takes the GRANT's policy instead of the
+// carried one, which the vaults accept only if it narrows the carried policy
+// (the app key export roles roll). It is asked only when every target member
+// lists carry-narrow-v1 (otherwise the renewal carries as before, so no
+// member keeps a different policy), and only after checkNarrowPolicy: the
+// narrowed policy must still let this enclave open its key. narrowed reports
+// whether this call created the new generation narrowed.
+func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, newHandle, grant string, material, imageDigest, appID []byte, narrow bool) (string, string, bool, error) {
+	plan, narrowed, err := planRenewal(ctx, log, src, dst, oldHandle, grant, imageDigest, appID, narrow)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	dst.Material = material
-	hexKey, origin, _, err := resolveOrProvision(ctx, log, dst, newHandle, grant, imageDigest, appID, plan)
-	return hexKey, origin, err
+	hexKey, origin, existed, err := resolveOrProvision(ctx, log, dst, newHandle, grant, imageDigest, appID, plan)
+	if err != nil && narrowed {
+		// The vaults refused the narrowed create (the grant's policy is not a
+		// strict narrowing of the carried one, for one). A refused narrowing
+		// must never cost the renewal, which keeps the key away from its
+		// expiry: renew as before, carried, and say it was not narrowed.
+		if log != nil {
+			log.Warn("narrowed renewal refused by the vaults; renewing with the carried policy", zap.String("handle", oldHandle), zap.Error(err))
+		}
+		plan, perr := planCarry(ctx, log, src, dst, oldHandle, imageDigest, appID, true)
+		if perr != nil {
+			return "", "", false, perr
+		}
+		hexKey, origin, _, err = resolveOrProvision(ctx, log, dst, newHandle, grant, imageDigest, appID, plan)
+		return hexKey, origin, false, err
+	}
+	// A retry that finds newHandle already created did not create it now, and
+	// cannot tell which policy it was created with: it reports not narrowed, so
+	// the platform leaves the app for a later renewal rather than wrongly
+	// counting it as moved to the new rules.
+	return hexKey, origin, narrowed && !existed, err
+}
+
+// planRenewal is planCarry for a renewal, narrowed when asked and allowed.
+func planRenewal(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, grant string, imageDigest, appID []byte, narrow bool) (renewalFor, bool, error) {
+	if !narrow || len(src.Gone) > 0 {
+		plan, err := planCarry(ctx, log, src, dst, oldHandle, imageDigest, appID, true)
+		return plan, false, err
+	}
+	p, err := newRenewalPair(ctx, src, dst, imageDigest, appID)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := p.identify(ctx, src, dst); err != nil {
+		return nil, false, err
+	}
+	if !p.target.narrowable {
+		if log != nil {
+			log.Warn("renewal not narrowed: a target vault does not list carry-narrow-v1; carrying the policy as before", zap.String("handle", oldHandle))
+		}
+		plan, err := planCarry(ctx, log, src, dst, oldHandle, imageDigest, appID, true)
+		return plan, false, err
+	}
+	// A narrowing this enclave cannot accept is not taken, and the renewal
+	// goes on carried: it must never be lost to the narrowing.
+	if err := narrowAcceptable(grant, imageDigest, appID); err != nil {
+		if log != nil {
+			log.Error("renewal not narrowed: the grant's policy would not keep this app's key open to it; carrying the policy as before", zap.String("handle", oldHandle), zap.Error(err))
+		}
+		plan, err := planCarry(ctx, log, src, dst, oldHandle, imageDigest, appID, true)
+		return plan, false, err
+	}
+	got, err := readCarried(ctx, src, p.srcOpts, oldHandle, p.source.billingID)
+	if err != nil {
+		return nil, false, err
+	}
+	plan, err := carriedPlan(oldHandle, got, p.target, true)
+	if err != nil {
+		return nil, false, err
+	}
+	return func(key []byte) (*vault.Renewal, error) {
+		r, err := plan(key)
+		if err != nil {
+			return nil, err
+		}
+		r.Narrow = true
+		return r, nil
+	}, true, nil
 }
 
 // Rotate creates a fresh key at newHandle on dst under the current policy of

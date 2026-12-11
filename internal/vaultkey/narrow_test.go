@@ -1,0 +1,165 @@
+package vaultkey
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	vault "github.com/Privasys/enclave-vaults-client/go/vault"
+	"github.com/Privasys/enclave-os-virtual/internal/tdx"
+	"go.uber.org/zap"
+)
+
+var (
+	narrowDigest = []byte{0xAB, 0xCD}
+	narrowApp    = []byte{0x01, 0x23}
+	me           = tdx.Measurement{MRTD: strings.Repeat("aa", 48), RTMR1: strings.Repeat("bb", 48), RTMR2: strings.Repeat("cc", 48)}
+)
+
+// narrowPolicy is a grant policy: rule 0 (when keep) and a TEE for the given
+// measurement, image digest and app id.
+func narrowPolicy(keepRule0 bool, m tdx.Measurement, digest, app []byte) json.RawMessage {
+	rule0 := ""
+	if keepRule0 {
+		rule0 = `{"ops":["ExportKey"],"principals":["AnyTee"]},`
+	}
+	return json.RawMessage(`{"version":1,"principals":{"owner":{"Oidc":{"issuer":"i","sub":"o"}},"tees":[{"Tee":{"name":"p",` +
+		`"measurements":[{"Tdx":{"mrtd":"` + m.MRTD + `","rtmr1":"` + m.RTMR1 + `","rtmr2":"` + m.RTMR2 + `"}}],"attestation_servers":[],` +
+		`"required_oids":[{"oid":"1.3.6.1.4.1.65230.4.2","value":"` + hex.EncodeToString(digest) + `"},{"oid":"1.3.6.1.4.1.65230.4.1","value":"` + hex.EncodeToString(app) + `"}],` +
+		`"acceptable_tcb_statuses":null}}]},"operations":[` + rule0 + `{"ops":["UpdatePolicy"],"principals":["Owner"]}]}`)
+}
+
+func grantWith(p json.RawMessage) string {
+	payload, _ := json.Marshal(map[string]any{"policy": p})
+	return "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
+}
+
+func withOwnMeasurement(t *testing.T, m tdx.Measurement) {
+	t.Helper()
+	prev := ownMeasurement
+	ownMeasurement = func() (tdx.Measurement, error) { return m, nil }
+	t.Cleanup(func() { ownMeasurement = prev })
+}
+
+func narrowFleet(t *testing.T, caps ...[]string) map[string]*fakeVault {
+	t.Helper()
+	vs := map[string]*fakeVault{}
+	for i, ep := range []string{"a", "b", "c"} {
+		v := source([]string{"m1", "m2", "m3"}[i])
+		if i < len(caps) {
+			v.caps = caps[i]
+		}
+		vs[ep] = v
+	}
+	fleet(t, vs)
+	return vs
+}
+
+var canNarrow = []string{vault.CapabilityCarryNarrow}
+
+// Every member able to narrow, and a grant that keeps this enclave: the new
+// generation is created carried, named after its predecessor, with narrow.
+func TestRenewNarrowsWhenEveryMemberCanAndTheAppKeepsItsKey(t *testing.T) {
+	withOwnMeasurement(t, me)
+	vs := narrowFleet(t, canNarrow, canNarrow, canNarrow)
+	c := cfgOf("a", "b", "c")
+	_, _, narrowed, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
+	if err != nil || !narrowed {
+		t.Fatalf("narrowed %v, %v", narrowed, err)
+	}
+	for ep, v := range vs {
+		r := v.created["k/v2"]
+		if r == nil || !r.Narrow || r.Predecessor != "k/v1" || string(r.Policy) != policy {
+			t.Fatalf("%s: create = %+v", ep, r)
+		}
+	}
+}
+
+// One member without carry-narrow-v1: no narrowing anywhere, the renewal goes
+// on as before, and it says so.
+func TestRenewDoesNotNarrowAMixedGroup(t *testing.T) {
+	withOwnMeasurement(t, me)
+	vs := narrowFleet(t, canNarrow, nil, canNarrow)
+	c := cfgOf("a", "b", "c")
+	_, _, narrowed, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
+	if err != nil || narrowed {
+		t.Fatalf("narrowed %v, %v", narrowed, err)
+	}
+	for ep, v := range vs {
+		if r := v.created["k/v2"]; r == nil || r.Narrow {
+			t.Fatalf("%s: create = %+v", ep, r)
+		}
+	}
+}
+
+// A grant policy that would lock the app out of its own key is not taken: the
+// renewal goes on carried, never narrowed, and never fails for it.
+func TestRenewCarriesWhenTheNarrowingWouldLockTheAppOut(t *testing.T) {
+	other := tdx.Measurement{MRTD: strings.Repeat("dd", 48), RTMR1: me.RTMR1, RTMR2: me.RTMR2}
+	for name, p := range map[string]json.RawMessage{
+		"rule 0 dropped":       narrowPolicy(false, me, narrowDigest, narrowApp),
+		"another measurement":  narrowPolicy(true, other, narrowDigest, narrowApp),
+		"another image digest": narrowPolicy(true, me, []byte{0x99}, narrowApp),
+		"another app id":       narrowPolicy(true, me, narrowDigest, []byte{0x77}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			withOwnMeasurement(t, me)
+			vs := narrowFleet(t, canNarrow, canNarrow, canNarrow)
+			c := cfgOf("a", "b", "c")
+			_, _, narrowed, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", grantWith(p), material, narrowDigest, narrowApp, true)
+			if err != nil || narrowed {
+				t.Fatalf("narrowed %v, %v", narrowed, err)
+			}
+			for ep, v := range vs {
+				if r := v.created["k/v2"]; r == nil || r.Narrow {
+					t.Fatalf("%s: create = %+v", ep, r)
+				}
+			}
+		})
+	}
+}
+
+// The vaults refusing the narrowed create (the template differs from the old
+// key in some way they do not count as narrower): the renewal is done carried,
+// answers not narrowed, and does not fail.
+func TestRenewFallsBackWhenTheVaultsRefuseTheNarrowing(t *testing.T) {
+	withOwnMeasurement(t, me)
+	vs := narrowFleet(t, canNarrow, canNarrow, canNarrow)
+	for _, v := range vs {
+		v.refuseNarrow = true
+	}
+	c := cfgOf("a", "b", "c")
+	_, _, narrowed, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
+	if err != nil || narrowed {
+		t.Fatalf("narrowed %v, %v", narrowed, err)
+	}
+	for ep, v := range vs {
+		if r := v.created["k/v2"]; r == nil || r.Narrow || r.Predecessor != "k/v1" {
+			t.Fatalf("%s: create = %+v", ep, r)
+		}
+	}
+}
+
+// Measurements are compared without regard to case, as the stored keys may
+// write hex either way.
+func TestNarrowPolicyComparesMeasurementsInAnyCase(t *testing.T) {
+	upper := tdx.Measurement{MRTD: strings.ToUpper(me.MRTD), RTMR1: strings.ToUpper(me.RTMR1), RTMR2: strings.ToUpper(me.RTMR2)}
+	p, err := grantPolicy(grantWith(narrowPolicy(true, upper, narrowDigest, narrowApp)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkNarrowPolicy(p, me, narrowDigest, narrowApp); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGrantPolicyNeedsAPolicyClaim(t *testing.T) {
+	for _, g := range []string{"not-a-jwt", "e30.e30.sig", "e30.!!!.sig"} {
+		if _, err := grantPolicy(g); err == nil {
+			t.Fatalf("%q gave a policy", g)
+		}
+	}
+}

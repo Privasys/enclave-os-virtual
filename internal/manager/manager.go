@@ -1600,6 +1600,8 @@ func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
 		s.retirePreviousKey(w, r, req)
 		return
 	}
+	var narrowed bool
+	req.Narrowed = &narrowed
 	if err := s.launcher.RotateVolumeKey(r.Context(), req); err != nil {
 		s.log.Error("volume key rotation failed",
 			zap.String("name", name), zap.String("phase", string(req.Phase)), zap.Error(err))
@@ -1645,7 +1647,12 @@ func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
 		zap.String("name", name), zap.String("phase", string(req.Phase)))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{"name": name, "phase": req.Phase})
+	out := map[string]any{"name": name, "phase": req.Phase}
+	if req.Phase == launcher.RotatePhaseRenew {
+		// The platform moves the app off its legacy key rules only on true.
+		out["narrowed"] = narrowed
+	}
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 // retirePreviousKey runs the renew-retire phase: after a renewal the control

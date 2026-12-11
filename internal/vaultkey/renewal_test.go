@@ -34,6 +34,8 @@ type fakeVault struct {
 	keyType         vault.KeyType     // reported by GetKeyInfo; RawShare when empty
 	keyInfoErr      error             // GetKeyInfo answers this, when set
 	notExportable   bool              // GetKeyInfo reports the key not exportable
+	caps            []string          // capabilities GetVaultIdentity lists
+	refuseNarrow    bool              // CreateKeyRenewal refuses a narrowed create
 }
 
 type fakeConn struct{ v *fakeVault }
@@ -56,6 +58,9 @@ func (c fakeConn) CreateKeyRenewal(_ context.Context, handle string, m []byte, _
 	if c.v.v1 {
 		return 0, vault.ErrUnsupported
 	}
+	if r.Narrow && c.v.refuseNarrow {
+		return 0, errors.New("the grant's policy does not narrow the carried one")
+	}
 	c.v.created[handle] = &r
 	c.v.shares[handle] = m
 	return 1, nil
@@ -74,7 +79,7 @@ func (c fakeConn) GetVaultIdentity(context.Context) (vault.VaultIdentity, error)
 	if c.v.v1 {
 		return vault.VaultIdentity{}, vault.ErrUnsupported
 	}
-	return vault.VaultIdentity{MemberID: c.v.member, BillingID: c.v.billing, MRENCLAVE: testMre}, nil
+	return vault.VaultIdentity{MemberID: c.v.member, BillingID: c.v.billing, MRENCLAVE: testMre, Capabilities: c.v.caps}, nil
 }
 func (c fakeConn) GetKeyInfo(_ context.Context, handle string) (vault.KeyInfo, error) {
 	if c.v.keyInfoErr != nil {
@@ -158,7 +163,7 @@ func TestRenewInPlaceSendsOnlyThePredecessor(t *testing.T) {
 	vs := map[string]*fakeVault{"a": source("m1"), "b": source("m2"), "c": source("m3")}
 	fleet(t, vs)
 	c := cfgOf("a", "b", "c")
-	if _, _, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", "g", material, nil, nil); err != nil {
+	if _, _, _, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", "g", material, nil, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	for ep, v := range vs {
@@ -175,7 +180,7 @@ func TestRenewMoveCarriesThePolicyVerbatim(t *testing.T) {
 		"x": {member: "n1", billing: "b1"}, "y": {member: "n2", billing: "b1"},
 	}
 	fleet(t, vs)
-	if _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b", "c"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil); err != nil {
+	if _, _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b", "c"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, ep := range []string{"x", "y"} {
@@ -207,7 +212,7 @@ func TestMoveRefusesDisagreeingSources(t *testing.T) {
 	stale.versions["k/v1"] = 6
 	vs := map[string]*fakeVault{"a": source("m1"), "b": stale, "x": {member: "n1", billing: "b1"}, "y": {member: "n2", billing: "b1"}}
 	fleet(t, vs)
-	_, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil)
+	_, _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "disagree") {
 		t.Fatalf("err = %v", err)
 	}
@@ -221,7 +226,7 @@ func TestMoveNeedsThresholdSources(t *testing.T) {
 	down.policyErr = errors.New("timeout")
 	vs := map[string]*fakeVault{"a": source("m1"), "b": down, "x": {member: "n1", billing: "b1"}, "y": {member: "n2", billing: "b1"}}
 	fleet(t, vs)
-	if _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil); err == nil {
+	if _, _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false); err == nil {
 		t.Fatal("moved on one source answer with threshold 2")
 	}
 }
@@ -229,7 +234,7 @@ func TestMoveNeedsThresholdSources(t *testing.T) {
 func TestMoveRefusesAnotherBillingConfiguration(t *testing.T) {
 	vs := map[string]*fakeVault{"a": source("m1"), "b": source("m2"), "x": {member: "n1", billing: "prod"}, "y": {member: "n2", billing: "prod"}}
 	fleet(t, vs)
-	_, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil)
+	_, _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "billing") {
 		t.Fatalf("err = %v", err)
 	}
@@ -247,7 +252,7 @@ func TestV1TargetIsRefused(t *testing.T) {
 	vs := map[string]*fakeVault{"a": {v1: true}, "b": {v1: true}}
 	fleet(t, vs)
 	c := cfgOf("a", "b")
-	_, _, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", "g", material, nil, nil)
+	_, _, _, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", "g", material, nil, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "v1 vault build") {
 		t.Fatalf("err = %v", err)
 	}
@@ -259,7 +264,7 @@ func TestV1TargetIsRefused(t *testing.T) {
 func TestV1SourceIsRefused(t *testing.T) {
 	vs := map[string]*fakeVault{"a": v1Source(), "b": v1Source(), "x": {member: "n1", billing: "b1"}, "y": {member: "n2", billing: "b1"}}
 	fleet(t, vs)
-	_, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil)
+	_, _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "v1 vault build") {
 		t.Fatalf("err = %v", err)
 	}
@@ -282,7 +287,7 @@ func TestMixedBuildConstellationIsRefused(t *testing.T) {
 	vs := map[string]*fakeVault{"a": {v1: true}, "b": source("m2")}
 	fleet(t, vs)
 	c := cfgOf("a", "b")
-	if _, _, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", "g", material, nil, nil); err == nil {
+	if _, _, _, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", "g", material, nil, nil, false); err == nil {
 		t.Fatal("renewed on a half-v1 constellation")
 	}
 }
@@ -291,7 +296,7 @@ func TestDuplicateMemberIsRefused(t *testing.T) {
 	vs := map[string]*fakeVault{"a": source("m1"), "b": source("m1")}
 	fleet(t, vs)
 	c := cfgOf("a", "b")
-	if _, _, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", "g", material, nil, nil); err == nil {
+	if _, _, _, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", "g", material, nil, nil, false); err == nil {
 		t.Fatal("two endpoints with one member id accepted")
 	}
 }
@@ -395,7 +400,7 @@ func TestMoveRefusesWhenAnySourceVaultDoesNotAnswer(t *testing.T) {
 	down.policyErr = errors.New("timeout")
 	vs := map[string]*fakeVault{"a": source("m1"), "b": source("m2"), "c": down, "x": {member: "n1", billing: "b1"}, "y": {member: "n2", billing: "b1"}}
 	fleet(t, vs)
-	if _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b", "c"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil); err == nil {
+	if _, _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b", "c"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false); err == nil {
 		t.Fatal("carried a policy with one source vault silent")
 	}
 	if len(vs["x"].created) != 0 {
@@ -469,7 +474,7 @@ func TestATombstoneIsNeverRecreated(t *testing.T) {
 func TestMoveCarriesTheSourceKeyShape(t *testing.T) {
 	vs := map[string]*fakeVault{"a": source("m1"), "b": source("m2"), "x": {member: "n1", billing: "b1"}, "y": {member: "n2", billing: "b1"}}
 	fleet(t, vs)
-	if _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil); err != nil {
+	if _, _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	r := vs["x"].created["k/v2"]
@@ -483,7 +488,7 @@ func TestMoveRefusesSourcesDisagreeingOnTheShape(t *testing.T) {
 	odd.keyType = vault.Aes256GcmKey
 	vs := map[string]*fakeVault{"a": source("m1"), "b": odd, "x": {member: "n1", billing: "b1"}, "y": {member: "n2", billing: "b1"}}
 	fleet(t, vs)
-	if _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil); err == nil || len(vs["x"].created) != 0 {
+	if _, _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false); err == nil || len(vs["x"].created) != 0 {
 		t.Fatalf("err = %v", err)
 	}
 }

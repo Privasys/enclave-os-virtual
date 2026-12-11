@@ -121,7 +121,7 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 		AttestationServerURL: b.attestationServer(loc),
 		AttestationToken:     b.AttestationToken,
 	}
-	newHex, origin, err := vaultkey.Renew(ctx, log, src, dst, loc.Handle, b.Handle, b.Grant, oldDEK, nil, appID)
+	newHex, origin, _, err := vaultkey.Renew(ctx, log, src, dst, loc.Handle, b.Handle, b.Grant, oldDEK, nil, appID, false)
 	if err != nil {
 		return "", "", fmt.Errorf("renew: create the new generation: %w", err)
 	}

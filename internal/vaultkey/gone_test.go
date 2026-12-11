@@ -29,7 +29,7 @@ func goneFleet(t *testing.T, n int) (map[string]*fakeVault, Config, Config) {
 
 func renewGone(src, dst Config, gone ...string) error {
 	src.Gone = gone
-	_, _, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", "g", material, nil, nil)
+	_, _, _, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", "g", material, nil, nil, false)
 	return err
 }
 

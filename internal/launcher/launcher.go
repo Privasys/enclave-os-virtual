@@ -2515,6 +2515,14 @@ type RotateRequest struct {
 	// the backup repository's password from the old key to the new one, so
 	// every backup keeps opening with the app's current key.
 	BackupTarget *backup.Target `json:"backup_target,omitempty"`
+
+	// Narrow, on the renew phase, asks for the new generation on the grant's
+	// narrower policy (the app key export roles roll); see vaultkey.Renew.
+	Narrow bool `json:"narrow,omitempty"`
+
+	// Narrowed, when the caller sets it, receives whether the renew phase
+	// created the new generation narrowed. Never read from the wire.
+	Narrowed *bool `json:"-"`
 }
 
 // RotateVolumeKey performs one phase of a vault-key (KEK) rotation on a
@@ -2669,9 +2677,12 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		// place, read now and carried on a move. A retried renew finds the new
 		// handle already created: it must hold the same value, which the
 		// comparison below checks either way.
-		newHex, newOrigin, err := vaultkey.Renew(ctx, l.log, oldCfg, newCfg, req.OldHandle, req.NewHandle, req.NewKeyCreationGrant, oldDEK, digest, appID)
+		newHex, newOrigin, narrowed, err := vaultkey.Renew(ctx, l.log, oldCfg, newCfg, req.OldHandle, req.NewHandle, req.NewKeyCreationGrant, oldDEK, digest, appID, req.Narrow)
 		if err != nil {
 			return fmt.Errorf("launcher: renew: create the new generation: %w", err)
+		}
+		if req.Narrowed != nil {
+			*req.Narrowed = narrowed
 		}
 		if subtle.ConstantTimeCompare([]byte(newHex), []byte(oldHex)) != 1 {
 			return fmt.Errorf("launcher: renew: %s holds a different key than %s; not switching to it", req.NewHandle, req.OldHandle)
