@@ -2763,9 +2763,15 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 				return fmt.Errorf("launcher: renew: %w", err)
 			}
 		}
-		oldHex, _, _, err := vaultkey.ResolveOrProvision(ctx, l.log, oldCfg, req.OldHandle, "", digest, appID)
+		oldHex, _, _, err := renewResolveFn(ctx, l.log, oldCfg, req.OldHandle, "", digest, appID)
 		if err != nil {
 			return fmt.Errorf("launcher: renew: reconstruct current key: %w", err)
+		}
+		// The old handle and its vaults come from the request: the key they
+		// give must be the one that opens this volume, or the renewal would
+		// record vaults that hold some other key as this volume's.
+		if err := testVolumeKeyFn(l, req.Name, oldHex); err != nil {
+			return fmt.Errorf("launcher: renew: the key at %s does not open this volume; not renewing it: %w", req.OldHandle, err)
 		}
 		oldDEK, err := hex.DecodeString(oldHex)
 		if err != nil {
@@ -2775,7 +2781,7 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		// place, read now and carried on a move. A retried renew finds the new
 		// handle already created: it must hold the same value, which the
 		// comparison below checks either way.
-		newHex, newOrigin, narrowed, err := vaultkey.Renew(ctx, l.log, oldCfg, newCfg, req.OldHandle, req.NewHandle, req.NewKeyCreationGrant, oldDEK, digest, appID, req.Narrow)
+		newHex, newOrigin, narrowed, err := renewFn(ctx, l.log, oldCfg, newCfg, req.OldHandle, req.NewHandle, req.NewKeyCreationGrant, oldDEK, digest, appID, req.Narrow)
 		if err != nil {
 			return fmt.Errorf("launcher: renew: create the new generation: %w", err)
 		}
@@ -2789,9 +2795,8 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		// OID 6.2 follows the generation the app now runs on.
 		l.refreshKeyExportable(req.Name, newCfg, req.NewHandle, digest, appID)
 		l.noteKeyMoved(req.Name, req.NewHandle, newEndpoints, newMre, newAtt)
-		// The key check value is left as it is: a renewal keeps the key, and
-		// nothing here proves that the old handle's key opens this volume.
-		// A renewal from a key that does not leaves backups refusing.
+		// The key check value is left as it is: a renewal keeps the key, which
+		// was tested against the volume's header above.
 		l.recomputeAttestation()
 		if err := l.remintServingExtensions(req.Name); err != nil {
 			l.log.Warn("renew: rewrite extensions failed", zap.String("name", req.Name), zap.Error(err))

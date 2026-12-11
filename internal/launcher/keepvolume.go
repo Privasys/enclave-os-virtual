@@ -71,6 +71,13 @@ func (l *Launcher) volumeVaultConfig(req LoadRequest) vaultkey.Config {
 // rebuildVolumeKeyFn is vaultkey.RebuildVolumeKey; tests replace it.
 var rebuildVolumeKeyFn = vaultkey.RebuildVolumeKey
 
+// renewResolveFn and renewFn are the vault calls of a key renewal; tests
+// replace them.
+var (
+	renewResolveFn = vaultkey.ResolveOrProvision
+	renewFn        = vaultkey.Renew
+)
+
 // volumeOpenFn and testVolumeKeyFn reach the volume manager; tests replace
 // them (the real ones run cryptsetup).
 var (
