@@ -304,3 +304,20 @@ func TestRoutesRefuseWildcardsAndDuplicates(t *testing.T) {
 		t.Fatalf("a refused alias was recorded: %v", c.routes["b.apps.example.org"].Aliases)
 	}
 }
+
+// The getter is told the manager's own name, whose leaf it serves to every
+// SNI this host does not serve; without one the key is absent.
+func TestBuildConfigPassesTheDefaultName(t *testing.T) {
+	getterOf := func(c *Client) map[string]any {
+		pols := c.buildConfig()["apps"].(map[string]any)["tls"].(map[string]any)["automation"].(map[string]any)["policies"].([]map[string]any)
+		return pols[len(pols)-1]["get_certificate"].([]map[string]any)[0]
+	}
+	c := &Client{cfg: Config{ListenAddr: ":443", DefaultName: "m6-mgr.apps.example.org"}, log: zap.NewNop(), routes: map[string]route{}}
+	if got := getterOf(c)["default_name"]; got != "m6-mgr.apps.example.org" {
+		t.Fatalf("default_name = %v, want the manager's name", got)
+	}
+	c.cfg.DefaultName = ""
+	if _, ok := getterOf(c)["default_name"]; ok {
+		t.Fatal("default_name must be absent when the manager has no name")
+	}
+}

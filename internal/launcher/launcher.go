@@ -22,6 +22,7 @@ package launcher
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -923,6 +924,10 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 			CACertPath:    cfg.CACertPath,
 			CAKeyPath:     cfg.CAKeyPath,
 			ExtensionsDir: cfg.ExtensionsDir,
+			// A handshake naming no host served here gets the manager's
+			// own leaf: the name the control plane dials it by, carrying
+			// the platform extensions (writePlatformExtensions).
+			DefaultName: cmp.Or(cfg.ManagerHostname, cfg.PlatformHostname),
 
 			ProxyProtocolFrom: cfg.ProxyProtocolFrom,
 		}

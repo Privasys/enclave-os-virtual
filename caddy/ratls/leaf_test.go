@@ -99,8 +99,9 @@ func TestUnknownNamesShareOneKeyAndLeaveNothingBehind(t *testing.T) {
 	}
 }
 
-// A leaf still names the SNI it was asked for.
-func TestUnknownNameLeafNamesTheSNI(t *testing.T) {
+// Without a default name, a name this host does not serve gets a leaf that
+// names no host, never the name the client sent.
+func TestUnknownNameLeafNamesNoHost(t *testing.T) {
 	g := leafGetter(t, "app.example")
 	cert, err := g.GetCertificate(context.Background(), &tls.ClientHelloInfo{ServerName: "other.example"})
 	if err != nil {
@@ -110,8 +111,11 @@ func TestUnknownNameLeafNamesTheSNI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := leaf.VerifyHostname("other.example"); err != nil {
-		t.Fatal(err)
+	if err := leaf.VerifyHostname("other.example"); err == nil {
+		t.Fatal("the leaf names the client-supplied host")
+	}
+	if len(leaf.DNSNames) != 0 || leaf.Subject.CommonName == "other.example" {
+		t.Fatalf("the leaf names %q / %v, want no host", leaf.Subject.CommonName, leaf.DNSNames)
 	}
 }
 

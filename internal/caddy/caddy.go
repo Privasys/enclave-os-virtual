@@ -66,6 +66,12 @@ type Config struct {
 	// OID extension files (<hostname>.json).
 	ExtensionsDir string
 
+	// DefaultName is the manager's own hostname (one the manager writes the
+	// platform extensions for). The ra_tls getter serves its leaf to every
+	// handshake whose SNI names nothing this host serves (an unknown name,
+	// an IP literal, or none), so no leaf ever names a client-chosen host.
+	DefaultName string
+
 	// DirectStorage is the storage root shared with the manager's ACME
 	// client for direct-domain certificates; empty disables direct domains.
 	// DirectIssuerDir is the CA's directory under certificates/ in it, and
@@ -626,6 +632,9 @@ func (c *Client) buildConfig() map[string]any {
 	}
 	if c.cfg.ExtensionsDir != "" {
 		certGetter["extensions_dir"] = c.cfg.ExtensionsDir
+	}
+	if c.cfg.DefaultName != "" {
+		certGetter["default_name"] = c.cfg.DefaultName
 	}
 	if c.cfg.DirectStorage != "" {
 		certGetter["direct_storage"] = c.cfg.DirectStorage

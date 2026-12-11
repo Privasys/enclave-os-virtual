@@ -9,9 +9,12 @@
 // extensions written by the measured manager (per hostname, in ExtensionsDir).
 // The leaf key lives for 24 hours and is kept across re-mints that only change
 // extension values (a deploy, a configuration change), so a deterministic quote
-// minted for the key stays valid across such a re-mint. Each published hostname
-// has its own key, and every other SNI shares one, served by the
-// "tls.get_certificate.ra_tls" module (RATLSCertGetter).
+// minted for the key stays valid across such a re-mint. The
+// "tls.get_certificate.ra_tls" module (RATLSCertGetter) mints leaves only for
+// names this host serves: every hostname the manager published extensions for
+// (its own names and every loaded app), the direct names, and its default
+// name, each with its own key. Any other SNI, an IP literal or no SNI at all is
+// served the default leaf, never a leaf naming what the client sent.
 //
 // # Evidence
 //
@@ -63,6 +66,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -101,6 +105,11 @@ type RATLSCertGetter struct {
 	// their CA. Both empty disables direct names (see direct.go).
 	DirectStorage   string `json:"direct_storage,omitempty"`
 	DirectIssuerKey string `json:"direct_issuer_key,omitempty"`
+	// DefaultName is the manager's own hostname. Its leaf, with the platform
+	// extensions the manager publishes for it, is served to every handshake
+	// whose SNI names nothing this host serves: an unknown name, an IP
+	// literal, or none. Empty serves instead a leaf that names no host.
+	DefaultName string `json:"default_name,omitempty"`
 
 	attester Attester
 	caCert   *x509.Certificate
@@ -147,6 +156,9 @@ func (g *RATLSCertGetter) Provision(ctx caddy.Context) error {
 	}
 	if g.CAKeyPath == "" {
 		return fmt.Errorf("ra_tls: ca_key_path is required")
+	}
+	if g.DefaultName != "" && (!validSNI(g.DefaultName) || net.ParseIP(g.DefaultName) != nil) {
+		return fmt.Errorf("ra_tls: default_name %q is not a host name", g.DefaultName)
 	}
 
 	caCertPEM, err := os.ReadFile(g.CACertPath)
@@ -228,12 +240,21 @@ func (g *RATLSCertGetter) GetCertificate(_ context.Context, hello *tls.ClientHel
 	// Validity is stamped from the manager's clock, not the host's. The
 	// handshake never waits on or fails over time (see clock.go).
 	now := issueTime()
-	// A name with no app here (the control plane dialling by IP, or any other
-	// client) shares one key and its leaf is not kept, so no table grows with
-	// the names clients send.
-	if !isDirect && !g.hasExtensions(sni) {
-		cert, _, err := g.mint(leafKeyFor(sharedLeafName, now), hello, now)
-		return cert, err
+	// The SNI is client-supplied and arrives before any authentication, so a
+	// leaf signed by the enclave's CA only ever names a host this enclave
+	// serves. Anything else (an unknown name, an IP literal, no SNI: the
+	// control plane dialling by IP, probes, scanners) is served the default
+	// leaf, and no table grows with the names clients send.
+	if !isDirect && !g.serves(sni) {
+		if g.DefaultName == "" {
+			cert, _, err := g.mint(leafKeyFor(sharedLeafName, now), "", hello, now)
+			return cert, err
+		}
+		sni = g.DefaultName
+	}
+	// The default name has one key and one leaf, however a client cases it.
+	if g.DefaultName != "" && strings.EqualFold(sni, g.DefaultName) {
+		sni = g.DefaultName
 	}
 	lk := leafKeyFor(sni, now)
 
@@ -244,7 +265,7 @@ func (g *RATLSCertGetter) GetCertificate(_ context.Context, hello *tls.ClientHel
 		return c.cert, nil
 	}
 
-	cert, notAfter, err := g.mint(lk, hello, now)
+	cert, notAfter, err := g.mint(lk, sni, hello, now)
 	if err != nil {
 		return nil, err
 	}
@@ -254,31 +275,44 @@ func (g *RATLSCertGetter) GetCertificate(_ context.Context, hello *tls.ClientHel
 	return cert, nil
 }
 
-// mint signs a leaf for lk carrying the hostname's OID extensions and no
+// serves reports whether name is one this host mints a leaf of its own for:
+// its default name, or a hostname the manager published extensions for (its
+// own names and every loaded app). Direct names are checked by the caller.
+func (g *RATLSCertGetter) serves(name string) bool {
+	if name == "" || net.ParseIP(name) != nil {
+		return false
+	}
+	if g.DefaultName != "" && strings.EqualFold(name, g.DefaultName) {
+		return true
+	}
+	return g.hasExtensions(name)
+}
+
+// mint signs a leaf for lk naming name, a name this host serves ("" for the
+// leaf that names no host), carrying that name's OID extensions and no
 // evidence. now is the issuing time (see clock.go).
-func (g *RATLSCertGetter) mint(lk *leafKey, hello *tls.ClientHelloInfo, now time.Time) (*tls.Certificate, time.Time, error) {
+func (g *RATLSCertGetter) mint(lk *leafKey, name string, hello *tls.ClientHelloInfo, now time.Time) (*tls.Certificate, time.Time, error) {
 	serialNumber, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("ra_tls: serial number generation failed: %w", err)
 	}
-	hostExts, err := g.loadHostnameExtensions(hello.ServerName)
-	if err != nil {
-		return nil, time.Time{}, err
+	var hostExts []pkix.Extension
+	if name != "" {
+		hostExts, err = g.loadHostnameExtensions(name)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
 	}
 
-	// Resolve the cert name. Empty ServerName means the client did not send
-	// SNI (a Go HTTP client dialling https://IP:port strips IP literals per
-	// RFC 6066); Caddy then keys the lookup on the connection's LocalAddr.IP
-	// and rejects a cert whose SANs do not contain it.
-	certCN := hello.ServerName
+	// The leaf names the host it is minted for, never what the client sent,
+	// plus the local address the connection reached (this host's own): a
+	// client dialling https://IP:port sends no SNI (RFC 6066 forbids IP
+	// literals there) and may check the address against the IP SANs.
+	certCN := name
 	var dnsNames []string
 	var ipSANs []net.IP
-	if certCN != "" {
-		if ip := net.ParseIP(certCN); ip != nil {
-			ipSANs = append(ipSANs, ip)
-		} else {
-			dnsNames = []string{certCN}
-		}
+	if name != "" {
+		dnsNames = []string{name}
 	}
 	if hello.Conn != nil {
 		if local, ok := hello.Conn.LocalAddr().(*net.TCPAddr); ok && local.IP != nil {
@@ -356,6 +390,11 @@ func (g *RATLSCertGetter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.ArgErr()
 			}
 			g.ExtensionsDir = d.Val()
+		case "default_name":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			g.DefaultName = d.Val()
 		case "gpu_evidence_dir":
 			if !d.NextArg() {
 				return d.ArgErr()

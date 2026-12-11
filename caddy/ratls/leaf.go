@@ -28,9 +28,10 @@ const previousRetention = 15 * time.Minute
 // leafPurgeInterval is how often keys past their retention are dropped.
 const leafPurgeInterval = time.Minute
 
-// sharedLeafName names the one key serving every SNI this host has no app for.
-// The SNI is client-supplied and arrives before any authentication, so only a
-// name the manager published holds a key of its own (see GetCertificate).
+// sharedLeafName names the key of the leaf that names no host, served to every
+// SNI this host does not serve when no default name is configured. The SNI is
+// client-supplied and arrives before any authentication, so only a name this
+// host serves holds a key of its own (see GetCertificate).
 const sharedLeafName = ""
 
 // leafKey is the key of one SNI, with the deterministic quote minted for it.
