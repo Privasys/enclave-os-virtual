@@ -2789,7 +2789,9 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		// OID 6.2 follows the generation the app now runs on.
 		l.refreshKeyExportable(req.Name, newCfg, req.NewHandle, digest, appID)
 		l.noteKeyMoved(req.Name, req.NewHandle, newEndpoints, newMre, newAtt)
-		l.volumeKeyChecks[req.Name] = volumeKeyCheck(newHex) // the same key, checked above
+		// The key check value is left as it is: a renewal keeps the key, and
+		// nothing here proves that the old handle's key opens this volume.
+		// A renewal from a key that does not leaves backups refusing.
 		l.recomputeAttestation()
 		if err := l.remintServingExtensions(req.Name); err != nil {
 			l.log.Warn("renew: rewrite extensions failed", zap.String("name", req.Name), zap.Error(err))
