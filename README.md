@@ -123,23 +123,23 @@ build instructions and cloud deployment guides.
 
 ## OID Extensions
 
-All Privasys OIDs live under the arc `1.3.6.1.4.1.65230`:
+All Privasys OIDs live under the arc `1.3.6.1.4.1.65230`, in the Privasys OID scheme version 2. The full reference, with each slot's version 1 number, is the [OID scheme page](https://docs.privasys.org/solutions/enclave-os/attestation/oids). Attestation evidence (the TDX quote, GPU evidence) is not a certificate extension in version 2: it is served after the handshake.
 
 | OID | Name | Description |
 |-----|------|-------------|
-| `1.2.840.113741.1.5.5.1.6` | TDX Quote | Intel TDX attestation quote |
-| `1.2.840.113741.1.13.1.0` | SGX Quote | Intel SGX attestation quote |
-| `1.3.6.1.4.1.65230.1.1` | Platform Config Merkle Root | SHA-256 root of the platform config tree |
-| `1.3.6.1.4.1.65230.2.4` | Runtime Version Hash | SHA-256 of the runtime (containerd) version string |
-| `1.3.6.1.4.1.65230.2.5` | Combined Workloads Hash | SHA-256 covering all container image digests |
-| `1.3.6.1.4.1.65230.2.6` | Data Encryption Key Origin | `"byok:<fingerprint>"` or `"generated"` — proves data-at-rest encryption and key provenance |
-| `1.3.6.1.4.1.65230.2.7` | Attestation Servers Hash | SHA-256 of the attestation server URL list |
-| `1.3.6.1.4.1.65230.2.8` | Image Profile | `"production"` or `"dev"` - baked into the measured rootfs by the mkosi build profile; verifiers reject dev images by default |
-| `1.3.6.1.4.1.65230.3.1` | Container Config Merkle Root | SHA-256 root of a per-container config tree |
-| `1.3.6.1.4.1.65230.3.2` | Container Image Digest | Raw SHA-256 digest of the OCI image |
-| `1.3.6.1.4.1.65230.3.3` | Container Image Ref | Full OCI image reference string |
-| `1.3.6.1.4.1.65230.3.4` | Container Volume Encryption | `"byok:<fingerprint>"` or `"generated"` — present only when encrypted volume is attached |
-| `1.3.6.1.4.1.65230.3.6` | Container App Id | Platform-assigned app identity (`apps.id`, raw 16-byte UUID); pins the app for MR_APP vault sealing — present only when an app-id is supplied |
+| `1.3.6.1.4.1.65230.1.1` | Runtime Version Hash | SHA-256 of the runtime (containerd) version string |
+| `1.3.6.1.4.1.65230.1.2` | Image Profile | `"production"` or `"dev"`, baked into the measured rootfs by the mkosi build profile; verifiers reject dev images by default |
+| `1.3.6.1.4.1.65230.1.3` | Enclave Instance ID | The management-service enclave id of this VM (raw 16-byte UUID) |
+| `1.3.6.1.4.1.65230.2.1` | Config Merkle Root | SHA-256 root of the platform config tree |
+| `1.3.6.1.4.1.65230.2.3` | Attestation Servers Hash | SHA-256 of the attestation server URL list |
+| `1.3.6.1.4.1.65230.2.4` | Combined Workloads Hash | SHA-256 covering all container image digests |
+| `1.3.6.1.4.1.65230.3.1` | Data Encryption Key Origin | Where the data partition's key comes from (`"vault:<handle>"`, or `"byok:<fingerprint>"` on older machines) |
+| `1.3.6.1.4.1.65230.4.1` | Workload App ID | Platform-assigned app identity (`apps.id`, raw 16-byte UUID); pins the app for MR_APP vault sealing |
+| `1.3.6.1.4.1.65230.4.2` | Workload Code Digest | SHA-256 of the OCI image manifest |
+| `1.3.6.1.4.1.65230.4.3` | Workload Image Ref | Full OCI image reference string |
+| `1.3.6.1.4.1.65230.5.1` | Workload Config Merkle Root | SHA-256 root of a per-container config tree |
+| `1.3.6.1.4.1.65230.6.1` | Workload Key Source | Where the container's volume key comes from: `"vault:<handle>"` for a vault-backed volume, otherwise `"generated"`; present only when an encrypted volume is attached |
+| `1.3.6.1.4.1.65230.7.1` | Attested Dependency Set | Canonical encoding of the workload's direct dependencies, written by the runtime |
 | `1.3.6.1.4.1.65230.7.3` | Attested App Policy | Sequence number and SHA-256 of the owner-signed app policy the container enforces |
 | `1.3.6.1.4.1.65230.7.4` | Direct Domain Keys | Each direct domain with the SHA-256 of its public certificate's key, see [docs/direct-domains.md](docs/direct-domains.md) |
 

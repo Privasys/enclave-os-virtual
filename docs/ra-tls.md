@@ -155,6 +155,8 @@ Clients verify an RA-TLS certificate in three steps:
 
 ## X.509 OID Extensions
 
+> **This section uses the OID numbers of scheme version 1**, from before RA-TLS version 2. The runtime now publishes scheme version 2: for example the volume key source is `1.3.6.1.4.1.65230.6.1` (version 1: 3.4), and the TDX quote is served after the handshake instead of as an extension. The [OID scheme page](https://docs.privasys.org/solutions/enclave-os/attestation/oids) is the reference, with each slot's version 1 number. The [README](../README.md#oid-extensions) lists what this runtime publishes today.
+
 Every RA-TLS certificate contains custom non-critical X.509 extensions
 that encode the VM's attestation data and configuration state.
 
