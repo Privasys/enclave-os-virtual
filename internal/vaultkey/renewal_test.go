@@ -33,6 +33,7 @@ type fakeVault struct {
 	shares          map[string][]byte // handle → share payload
 	keyType         vault.KeyType     // reported by GetKeyInfo; RawShare when empty
 	keyInfoErr      error             // GetKeyInfo answers this, when set
+	notExportable   bool              // GetKeyInfo reports the key not exportable
 }
 
 type fakeConn struct{ v *fakeVault }
@@ -91,7 +92,7 @@ func (c fakeConn) GetKeyInfo(_ context.Context, handle string) (vault.KeyInfo, e
 	if kt == "" {
 		kt = vault.RawShare
 	}
-	return vault.KeyInfo{Handle: handle, KeyType: kt, Exportable: true}, nil
+	return vault.KeyInfo{Handle: handle, KeyType: kt, Exportable: !c.v.notExportable}, nil
 }
 // RetireKey applies the vault's member rule: in place (successor held here)
 // this vault must be among the successor's members, on a move it must not.
