@@ -164,11 +164,12 @@ func readCarried(ctx context.Context, cfg Config, opts vault.DialOptions, handle
 // member keeps a different policy), and only after checkNarrowPolicy: the
 // narrowed policy must still let this enclave open its key. narrowed reports
 // whether this call created the new generation narrowed.
-func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, newHandle, grant string, material, imageDigest, appID []byte, narrow bool) (string, string, bool, error) {
-	plan, narrowed, err := planRenewal(ctx, log, src, dst, oldHandle, grant, imageDigest, appID, narrow)
+func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, newHandle, grant string, material, imageDigest, appID []byte, narrow bool) (string, string, NarrowResult, error) {
+	plan, res, err := planRenewal(ctx, log, src, dst, oldHandle, grant, imageDigest, appID, narrow)
 	if err != nil {
-		return "", "", false, err
+		return "", "", NarrowResult{}, err
 	}
+	narrowed := res.Narrowed
 	dst.Material = material
 	hexKey, origin, existed, err := resolveOrProvision(ctx, log, dst, newHandle, grant, imageDigest, appID, plan)
 	if err != nil && narrowed {
@@ -181,37 +182,62 @@ func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, new
 		}
 		plan, perr := planCarry(ctx, log, src, dst, oldHandle, imageDigest, appID, true)
 		if perr != nil {
-			return "", "", false, perr
+			return "", "", NarrowResult{}, perr
 		}
 		hexKey, origin, _, err = resolveOrProvision(ctx, log, dst, newHandle, grant, imageDigest, appID, plan)
-		return hexKey, origin, false, err
+		return hexKey, origin, NarrowResult{Reason: "the vaults refused the narrowed create"}, err
 	}
 	// A retry that finds newHandle already created did not create it now, and
 	// cannot tell which policy it was created with: it reports not narrowed, so
 	// the platform leaves the app for a later renewal rather than wrongly
 	// counting it as moved to the new rules.
-	return hexKey, origin, narrowed && !existed, err
+	if narrowed && existed {
+		return hexKey, origin, NarrowResult{Reason: "the new generation already existed"}, err
+	}
+	return hexKey, origin, res, err
+}
+
+// NarrowResult says whether a renewal created the new generation narrowed,
+// and if it was asked to but did not, why.
+type NarrowResult struct {
+	Narrowed bool
+	Reason   string
 }
 
 // planRenewal is planCarry for a renewal, narrowed when asked and allowed.
-func planRenewal(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, grant string, imageDigest, appID []byte, narrow bool) (renewalFor, bool, error) {
+func planRenewal(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, grant string, imageDigest, appID []byte, narrow bool) (renewalFor, NarrowResult, error) {
 	if !narrow || len(src.Gone) > 0 {
 		plan, err := planCarry(ctx, log, src, dst, oldHandle, imageDigest, appID, true)
-		return plan, false, err
+		res := NarrowResult{}
+		if narrow {
+			res.Reason = "the source group lost members"
+		}
+		return plan, res, err
 	}
 	p, err := newRenewalPair(ctx, src, dst, imageDigest, appID)
 	if err != nil {
-		return nil, false, err
+		return nil, NarrowResult{}, err
 	}
 	if err := p.identify(ctx, src, dst); err != nil {
-		return nil, false, err
+		return nil, NarrowResult{}, err
+	}
+	// On the same group the narrowed generation could not retire the old one
+	// (a carried create names its predecessor for the audit only), which would
+	// keep the old rules on the same bytes. Narrowing needs a move to another
+	// group, whose retirement takes the old generation with it.
+	if p.source.same(p.target) {
+		if log != nil {
+			log.Warn("renewal not narrowed: same group, narrowing needs a move; renewing as before", zap.String("handle", oldHandle))
+		}
+		plan, err := planCarry(ctx, log, src, dst, oldHandle, imageDigest, appID, true)
+		return plan, NarrowResult{Reason: "same group: narrowing needs a move"}, err
 	}
 	if !p.target.narrowable {
 		if log != nil {
 			log.Warn("renewal not narrowed: a target vault does not list carry-narrow-v1; carrying the policy as before", zap.String("handle", oldHandle))
 		}
 		plan, err := planCarry(ctx, log, src, dst, oldHandle, imageDigest, appID, true)
-		return plan, false, err
+		return plan, NarrowResult{Reason: "a target vault does not list carry-narrow-v1"}, err
 	}
 	// A narrowing this enclave cannot accept is not taken, and the renewal
 	// goes on carried: it must never be lost to the narrowing.
@@ -220,15 +246,15 @@ func planRenewal(ctx context.Context, log *zap.Logger, src, dst Config, oldHandl
 			log.Error("renewal not narrowed: the grant's policy would not keep this app's key open to it; carrying the policy as before", zap.String("handle", oldHandle), zap.Error(err))
 		}
 		plan, err := planCarry(ctx, log, src, dst, oldHandle, imageDigest, appID, true)
-		return plan, false, err
+		return plan, NarrowResult{Reason: "the grant's policy would not keep this app's key open to it"}, err
 	}
 	got, err := readCarried(ctx, src, p.srcOpts, oldHandle, p.source.billingID)
 	if err != nil {
-		return nil, false, err
+		return nil, NarrowResult{}, err
 	}
 	plan, err := carriedPlan(oldHandle, got, p.target, true)
 	if err != nil {
-		return nil, false, err
+		return nil, NarrowResult{}, err
 	}
 	return func(key []byte) (*vault.Renewal, error) {
 		r, err := plan(key)
@@ -237,7 +263,7 @@ func planRenewal(ctx context.Context, log *zap.Logger, src, dst Config, oldHandl
 		}
 		r.Narrow = true
 		return r, nil
-	}, true, nil
+	}, NarrowResult{Narrowed: true}, nil
 }
 
 // Rotate creates a fresh key at newHandle on dst under the current policy of

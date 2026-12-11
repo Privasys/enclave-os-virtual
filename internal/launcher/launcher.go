@@ -2521,8 +2521,9 @@ type RotateRequest struct {
 	Narrow bool `json:"narrow,omitempty"`
 
 	// Narrowed, when the caller sets it, receives whether the renew phase
-	// created the new generation narrowed. Never read from the wire.
-	Narrowed *bool `json:"-"`
+	// created the new generation narrowed, and why not when it was asked to.
+	// Never read from the wire.
+	Narrowed *vaultkey.NarrowResult `json:"-"`
 }
 
 // RotateVolumeKey performs one phase of a vault-key (KEK) rotation on a
@@ -2628,6 +2629,12 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		// The new handle is now a live keyslot; reflect it as the volume's
 		// attested key origin (OID 3.4) for the running app.
 		l.volumeEncryption[req.Name] = newOrigin
+		// A renewal onto another group leaves the old generation (same bytes,
+		// older rules) there until that group is retired or the key expires:
+		// record where, so 6.2 counts it until it is gone.
+		if !sameVaultGroup(oldCfg, newCfg) {
+			l.recordMovedPredecessor(ctx, req, oldCfg, digest, appID)
+		}
 		// OID 6.2 follows the generation the app now runs on.
 		l.setKeyExportable(req.Name, l.readKeyExportable(ctx, req.Name, newCfg, req.NewHandle, digest, appID))
 		l.noteKeyMoved(req.Name, req.NewHandle, newEndpoints, newMre, newAtt)
@@ -2707,7 +2714,16 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		if l.volumeEncryption[req.Name] != "vault:"+req.NewHandle {
 			return fmt.Errorf("%w: %s does not run on %s", vaultkey.ErrNotRetired, req.Name, req.NewHandle)
 		}
-		return vaultkey.RetirePredecessor(ctx, l.log, oldCfg, newCfg, req.OldHandle, req.NewHandle, digest, appID)
+		if err := vaultkey.RetirePredecessor(ctx, l.log, oldCfg, newCfg, req.OldHandle, req.NewHandle, digest, appID); err != nil {
+			return err
+		}
+		// The old generation is gone: 6.2 may now say what the new one allows.
+		l.setKeyExportable(req.Name, l.readKeyExportable(ctx, req.Name, newCfg, req.NewHandle, digest, appID))
+		l.recomputeAttestation()
+		if err := l.remintServingExtensions(req.Name); err != nil {
+			l.log.Warn("renew retire: rewrite extensions failed", zap.String("name", req.Name), zap.Error(err))
+		}
+		return nil
 
 	default:
 		return fmt.Errorf("launcher: rotate: unknown phase %q", req.Phase)

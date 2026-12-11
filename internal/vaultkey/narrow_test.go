@@ -44,11 +44,16 @@ func withOwnMeasurement(t *testing.T, m tdx.Measurement) {
 	t.Cleanup(func() { ownMeasurement = prev })
 }
 
+// narrowFleet is a source group a, b, c (holding k/v1) and a target group
+// x, y, z with the given capabilities: a renewal there is a move.
 func narrowFleet(t *testing.T, caps ...[]string) map[string]*fakeVault {
 	t.Helper()
 	vs := map[string]*fakeVault{}
 	for i, ep := range []string{"a", "b", "c"} {
-		v := source([]string{"m1", "m2", "m3"}[i])
+		vs[ep] = source([]string{"m1", "m2", "m3"}[i])
+	}
+	for i, ep := range []string{"x", "y", "z"} {
+		v := &fakeVault{member: []string{"n1", "n2", "n3"}[i], billing: "b1"}
 		if i < len(caps) {
 			v.caps = caps[i]
 		}
@@ -58,6 +63,9 @@ func narrowFleet(t *testing.T, caps ...[]string) map[string]*fakeVault {
 	return vs
 }
 
+var src, dst = cfgOf("a", "b", "c"), cfgOf("x", "y", "z")
+var targets = []string{"x", "y", "z"}
+
 var canNarrow = []string{vault.CapabilityCarryNarrow}
 
 // Every member able to narrow, and a grant that keeps this enclave: the new
@@ -65,12 +73,12 @@ var canNarrow = []string{vault.CapabilityCarryNarrow}
 func TestRenewNarrowsWhenEveryMemberCanAndTheAppKeepsItsKey(t *testing.T) {
 	withOwnMeasurement(t, me)
 	vs := narrowFleet(t, canNarrow, canNarrow, canNarrow)
-	c := cfgOf("a", "b", "c")
-	_, _, narrowed, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
-	if err != nil || !narrowed {
-		t.Fatalf("narrowed %v, %v", narrowed, err)
+		_, _, res, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
+	if err != nil || !res.Narrowed {
+		t.Fatalf("result %+v, %v", res, err)
 	}
-	for ep, v := range vs {
+	for _, ep := range targets {
+		v := vs[ep]
 		r := v.created["k/v2"]
 		if r == nil || !r.Narrow || r.Predecessor != "k/v1" || string(r.Policy) != policy {
 			t.Fatalf("%s: create = %+v", ep, r)
@@ -83,12 +91,12 @@ func TestRenewNarrowsWhenEveryMemberCanAndTheAppKeepsItsKey(t *testing.T) {
 func TestRenewDoesNotNarrowAMixedGroup(t *testing.T) {
 	withOwnMeasurement(t, me)
 	vs := narrowFleet(t, canNarrow, nil, canNarrow)
-	c := cfgOf("a", "b", "c")
-	_, _, narrowed, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
-	if err != nil || narrowed {
-		t.Fatalf("narrowed %v, %v", narrowed, err)
+		_, _, res, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
+	if err != nil || res.Narrowed || res.Reason == "" {
+		t.Fatalf("result %+v, %v", res, err)
 	}
-	for ep, v := range vs {
+	for _, ep := range targets {
+		v := vs[ep]
 		if r := v.created["k/v2"]; r == nil || r.Narrow {
 			t.Fatalf("%s: create = %+v", ep, r)
 		}
@@ -108,12 +116,12 @@ func TestRenewCarriesWhenTheNarrowingWouldLockTheAppOut(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			withOwnMeasurement(t, me)
 			vs := narrowFleet(t, canNarrow, canNarrow, canNarrow)
-			c := cfgOf("a", "b", "c")
-			_, _, narrowed, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", grantWith(p), material, narrowDigest, narrowApp, true)
-			if err != nil || narrowed {
-				t.Fatalf("narrowed %v, %v", narrowed, err)
+						_, _, res, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", grantWith(p), material, narrowDigest, narrowApp, true)
+			if err != nil || res.Narrowed || res.Reason == "" {
+				t.Fatalf("result %+v, %v", res, err)
 			}
-			for ep, v := range vs {
+			for _, ep := range targets {
+		v := vs[ep]
 				if r := v.created["k/v2"]; r == nil || r.Narrow {
 					t.Fatalf("%s: create = %+v", ep, r)
 				}
@@ -128,16 +136,36 @@ func TestRenewCarriesWhenTheNarrowingWouldLockTheAppOut(t *testing.T) {
 func TestRenewFallsBackWhenTheVaultsRefuseTheNarrowing(t *testing.T) {
 	withOwnMeasurement(t, me)
 	vs := narrowFleet(t, canNarrow, canNarrow, canNarrow)
-	for _, v := range vs {
-		v.refuseNarrow = true
+	for _, ep := range targets {
+		vs[ep].refuseNarrow = true
 	}
-	c := cfgOf("a", "b", "c")
-	_, _, narrowed, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
-	if err != nil || narrowed {
-		t.Fatalf("narrowed %v, %v", narrowed, err)
+		_, _, res, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
+	if err != nil || res.Narrowed || res.Reason == "" {
+		t.Fatalf("result %+v, %v", res, err)
+	}
+	for _, ep := range targets {
+		v := vs[ep]
+		if r := v.created["k/v2"]; r == nil || r.Narrow || r.Predecessor != "k/v1" {
+			t.Fatalf("%s: create = %+v", ep, r)
+		}
+	}
+}
+
+// A renewal on the same group is never narrowed: the narrowed generation could
+// not retire the old one there. It renews as before and says why.
+func TestRenewOnTheSameGroupIsNotNarrowed(t *testing.T) {
+	withOwnMeasurement(t, me)
+	vs := map[string]*fakeVault{"a": source("m1"), "b": source("m2"), "c": source("m3")}
+	for _, v := range vs {
+		v.caps = canNarrow
+	}
+	fleet(t, vs)
+	_, _, res, err := Renew(context.Background(), zap.NewNop(), src, src, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
+	if err != nil || res.Narrowed || res.Reason != "same group: narrowing needs a move" {
+		t.Fatalf("result %+v, %v", res, err)
 	}
 	for ep, v := range vs {
-		if r := v.created["k/v2"]; r == nil || r.Narrow || r.Predecessor != "k/v1" {
+		if r := v.created["k/v2"]; r == nil || r.Narrow || r.Policy != nil {
 			t.Fatalf("%s: create = %+v", ep, r)
 		}
 	}

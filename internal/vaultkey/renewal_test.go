@@ -36,6 +36,7 @@ type fakeVault struct {
 	notExportable   bool              // GetKeyInfo reports the key not exportable
 	caps            []string          // capabilities GetVaultIdentity lists
 	refuseNarrow    bool              // CreateKeyRenewal refuses a narrowed create
+	renewedFrom     map[string]string // GetKeyInfo's RenewedInPlaceFrom per handle
 }
 
 type fakeConn struct{ v *fakeVault }
@@ -47,7 +48,7 @@ func (c fakeConn) ExportKey(_ context.Context, handle string) ([]byte, error) {
 	if c.v.tombstones && c.v.deleted[handle] {
 		return nil, errors.New("key deleted at 2026-11-25T00:00:00Z; the handle is reserved until expiry")
 	}
-	return nil, errors.New("key not found")
+	return nil, &vault.ErrVaultError{Message: "key not found"}
 }
 func (c fakeConn) CreateKey(_ context.Context, handle string, m []byte, _ string) (uint64, error) {
 	c.v.created[handle] = nil
@@ -71,7 +72,7 @@ func (c fakeConn) GetPolicyRaw(_ context.Context, handle string) (json.RawMessag
 	}
 	p, ok := c.v.policies[handle]
 	if !ok {
-		return nil, 0, errors.New("key not found")
+		return nil, 0, &vault.ErrVaultError{Message: "key not found"}
 	}
 	return p, c.v.versions[handle], nil
 }
@@ -91,13 +92,13 @@ func (c fakeConn) GetKeyInfo(_ context.Context, handle string) (vault.KeyInfo, e
 	_, made := c.v.created[handle]
 	_, held := c.v.policies[handle]
 	if !made && !held {
-		return vault.KeyInfo{}, errors.New("key not found")
+		return vault.KeyInfo{}, &vault.ErrVaultError{Message: "key not found"}
 	}
 	kt := c.v.keyType
 	if kt == "" {
 		kt = vault.RawShare
 	}
-	return vault.KeyInfo{Handle: handle, KeyType: kt, Exportable: !c.v.notExportable}, nil
+	return vault.KeyInfo{Handle: handle, KeyType: kt, Exportable: !c.v.notExportable, RenewedInPlaceFrom: c.v.renewedFrom[handle]}, nil
 }
 // RetireKey applies the vault's member rule: in place (successor held here)
 // this vault must be among the successor's members, on a move it must not.

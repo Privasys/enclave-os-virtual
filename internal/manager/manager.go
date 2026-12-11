@@ -1600,7 +1600,7 @@ func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
 		s.retirePreviousKey(w, r, req)
 		return
 	}
-	var narrowed bool
+	var narrowed vaultkey.NarrowResult
 	req.Narrowed = &narrowed
 	if err := s.launcher.RotateVolumeKey(r.Context(), req); err != nil {
 		s.log.Error("volume key rotation failed",
@@ -1650,7 +1650,10 @@ func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"name": name, "phase": req.Phase}
 	if req.Phase == launcher.RotatePhaseRenew {
 		// The platform moves the app off its legacy key rules only on true.
-		out["narrowed"] = narrowed
+		out["narrowed"] = narrowed.Narrowed
+		if req.Narrow && !narrowed.Narrowed && narrowed.Reason != "" {
+			out["narrow_reason"] = narrowed.Reason
+		}
 	}
 	_ = json.NewEncoder(w).Encode(out)
 }

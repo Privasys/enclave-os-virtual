@@ -49,6 +49,9 @@ type exportAnswer struct {
 	version    uint32
 	attribute  bool // the key's exportable attribute, outside the policy digest
 	exportable bool
+	// renewedFrom is the generation this one renewed in place, as the vault
+	// records it (empty for a first creation or a carried create).
+	renewedFrom string
 }
 
 func keyExportable(ctx context.Context, log *zap.Logger, cfg Config, opts vault.DialOptions, handle, appIDHex string) (bool, error) {
@@ -103,7 +106,7 @@ func readExportable(ctx context.Context, ep string, opts vault.DialOptions, hand
 	if err != nil {
 		return exportAnswer{}, fmt.Errorf("vaultkey: policy of %q: %w", handle, err)
 	}
-	return exportAnswer{digest: digest, version: version, attribute: info.Exportable, exportable: info.Exportable && person}, nil
+	return exportAnswer{digest: digest, version: version, attribute: info.Exportable, exportable: info.Exportable && person, renewedFrom: info.RenewedInPlaceFrom}, nil
 }
 
 // oidWorkloadAppID is the app id a TEE profile must require (OID 4.1) to be
