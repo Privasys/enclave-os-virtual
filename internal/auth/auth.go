@@ -95,7 +95,7 @@ func (r *AuthResult) IsContainerPermitted(imageRef string) bool {
 		return true
 	}
 	for _, c := range r.Containers {
-		if c.Digest != "" && strings.Contains(imageRef, "@"+c.Digest) {
+		if c.Digest != "" && strings.HasSuffix(imageRef, "@"+c.Digest) {
 			return true
 		}
 	}

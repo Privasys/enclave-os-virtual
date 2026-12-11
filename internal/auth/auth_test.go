@@ -89,6 +89,11 @@ func TestIsContainerPermitted(t *testing.T) {
 	if r.IsContainerPermitted("registry.example.com/evil:latest@sha256:evil999") {
 		t.Fatal("expected unknown image to be denied")
 	}
+	// The digest must match exactly: a longer digest that starts with the
+	// claim's is another image.
+	if r.IsContainerPermitted("registry.example.com/pg:latest@sha256:abc123ff") {
+		t.Fatal("expected a digest that only starts with the claim's to be denied")
+	}
 	// Unload by name.
 	if !r.IsUnloadPermitted("postgres") {
 		t.Fatal("expected unload postgres to be permitted")
