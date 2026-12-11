@@ -58,6 +58,9 @@ func (l *Launcher) restoreVolume(ctx context.Context, req LoadRequest, volumeKey
 	if rs.SnapshotID == "" {
 		return fmt.Errorf("launcher: restore: snapshot_id is required")
 	}
+	// The load being run is the volume's load: its app id is the one Load
+	// checks the constellation against.
+	l.checkBackupDestination(req.Name, req.AppId, rs.Target, backupOpRestore)
 	password, err := backup.RepositoryPassword(volumeKey)
 	if err != nil {
 		return fmt.Errorf("launcher: restore: %w", err)
@@ -133,6 +136,7 @@ func (l *Launcher) armBackupScheduleLocked(req LoadRequest, p *BackupPolicy) {
 		delete(l.backupSchedules, req.Name)
 		return
 	}
+	l.checkBackupDestination(req.Name, req.AppId, p.Target, backupOpSchedule)
 	interval := max(time.Duration(p.IntervalMinutes)*time.Minute, minBackupInterval)
 	next := time.Now().Add(firstRunDelay(interval))
 	if prev := l.backupSchedules[req.Name]; prev != nil && prev.nextRun.Before(next) {
@@ -185,7 +189,7 @@ func (l *Launcher) RunBackupScheduler(ctx context.Context) error {
 			}
 			l.backupMu.Unlock()
 			for _, req := range due {
-				if _, err := l.StartBackup(req); err != nil {
+				if _, err := l.startBackup(req, backupOpScheduledBackup); err != nil {
 					l.log.Warn("scheduled backup not started", zap.String("container", req.Name), zap.Error(err))
 				}
 			}
@@ -274,10 +278,17 @@ func (l *Launcher) backupContextFor(name string) (*backupContext, error) {
 // job per container at a time; jobs on different containers queue behind each
 // other (one snapshot and one upload per host at a time).
 func (l *Launcher) StartBackup(req BackupRequest) (*BackupJob, error) {
+	return l.startBackup(req, backupOpBackup)
+}
+
+// startBackup is StartBackup, naming the operation its destination check logs
+// (a requested backup, or a scheduled one).
+func (l *Launcher) startBackup(req BackupRequest, op string) (*BackupJob, error) {
 	bc, err := l.backupContextFor(req.Name)
 	if err != nil {
 		return nil, err
 	}
+	l.checkBackupDestination(req.Name, bc.appIDRaw, req.Target, op)
 	id := make([]byte, 8)
 	_, _ = rand.Read(id)
 	job := &BackupJob{ID: hex.EncodeToString(id), Container: req.Name, State: "running", StartedAt: time.Now().UTC()}
@@ -457,6 +468,7 @@ func (l *Launcher) ListBackups(ctx context.Context, req BackupRequest) ([]backup
 	if err != nil {
 		return nil, err
 	}
+	l.checkBackupDestination(req.Name, bc.appIDRaw, req.Target, backupOpList)
 	_, password, err := l.backupKeys(ctx, bc)
 	if err != nil {
 		return nil, err
@@ -484,6 +496,9 @@ func (l *Launcher) StartBackupMove(req BackupMoveRequest) (*BackupJob, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Each side may be the signed location or its secondary.
+	l.checkBackupDestination(req.Name, bc.appIDRaw, req.From, backupOpMoveFrom)
+	l.checkBackupDestination(req.Name, bc.appIDRaw, req.To, backupOpMoveTo)
 	id := make([]byte, 8)
 	_, _ = rand.Read(id)
 	job := &BackupJob{ID: hex.EncodeToString(id), Container: req.Name, Kind: "move", State: "running", StartedAt: time.Now().UTC()}

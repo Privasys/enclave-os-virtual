@@ -15,7 +15,7 @@
 //
 //	{"v":1,"app_id":"<32 hex>","seq":4,"issued_at":1789...,
 //	 "owners":[...],"dependencies":{...},"allowed_callers":{...},
-//	 "constellation":{...}}
+//	 "domains":[...],"constellation":{...},"backup":{...}}
 //
 // It travels with a step-up approval token: the owner approved this exact
 // document on their phone, the identity provider signed that approval, and the
@@ -102,6 +102,12 @@ type Document struct {
 	// Constellation pins where this app's data key lives, so the control
 	// plane cannot steer a new key onto a constellation it chose.
 	Constellation *Constellation `json:"constellation,omitempty"`
+	// Backup names where the app's backups may go: the bucket the owner
+	// signed, and optionally a second one. It never carries credentials (the
+	// bucket keys travel only with each backup request), and Parse refuses
+	// unknown fields, so a document cannot slip one in. Absent keeps the
+	// previously approved destination; an empty object removes it.
+	Backup *BackupDestination `json:"backup,omitempty"`
 }
 
 // Approved is a document with the owner's approval, as it travels.
@@ -140,6 +146,9 @@ func Parse(raw []byte) (*Document, []byte, string, error) {
 		return nil, nil, "", fmt.Errorf("apppolicy: document seq must be 1 or more")
 	}
 	if err := ValidateDomains(doc.Domains); err != nil {
+		return nil, nil, "", err
+	}
+	if err := doc.Backup.Validate(); err != nil {
 		return nil, nil, "", err
 	}
 	return &doc, append([]byte(nil), env.Document...), strings.TrimSpace(env.ApprovalToken), nil

@@ -4,7 +4,7 @@ package manager
 //
 // The control plane distributes policy; the owner authors it. A policy
 // document carries the app's owners, its dependency set, its allowed
-// callers and its direct domains, signed with the owner's policy key. The first document an app
+// callers, its direct domains and where its backups may go, signed with the owner's policy key. The first document an app
 // accepts pins that key; afterwards nothing the control plane sends can change
 // the app's policy without the owner's signature.
 //
@@ -125,6 +125,11 @@ func (s *Server) handleSetAppPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	if doc.Domains != nil {
 		applied = append(applied, "domains")
+	}
+	// The backup destination needs no live step: the store keeps it with the
+	// pin, and each backup operation reads it from there.
+	if doc.Backup != nil {
+		applied = append(applied, "backup")
 	}
 
 	// Apply in the background. Every step takes the launcher lock, which a

@@ -37,6 +37,10 @@ type pin struct {
 	// stored document, which is refused as not newer, so the next load must
 	// find them here.
 	Domains []string `json:"domains,omitempty"`
+	// Backup is where the owner approved the app's backups to go, kept for
+	// the same reason: a scheduled backup armed at the next load must find
+	// it before any document is delivered again.
+	Backup *BackupDestination `json:"backup,omitempty"`
 	// AllowedCallers, Dependencies and Owners are the accepted document's
 	// members, kept for the same reason: a signed policy applies them live,
 	// but every later load (a deploy, the boot replay, the reconciler) carries
@@ -213,6 +217,15 @@ func (s *Store) Accept(raw []byte, appID string, owners []string) (*Document, []
 	if doc.Domains != nil {
 		domains = doc.Domains
 	}
+	// And for the backup destination: absent keeps it, the empty object
+	// removes it.
+	backupDest := current.Backup
+	if doc.Backup != nil {
+		backupDest = nil
+		if !doc.Backup.IsZero() {
+			backupDest = doc.Backup.clone()
+		}
+	}
 	callers, deps, owners := current.AllowedCallers, current.Dependencies, current.Owners
 	if len(doc.AllowedCallers) > 0 {
 		callers = append(json.RawMessage(nil), doc.AllowedCallers...)
@@ -225,6 +238,7 @@ func (s *Store) Accept(raw []byte, appID string, owners []string) (*Document, []
 	}
 	sum := sha256.Sum256(rawDoc)
 	s.pins[doc.AppID] = pin{Approver: next, Seq: doc.Seq, Constellation: constellation, Domains: domains,
+		Backup:         backupDest,
 		AllowedCallers: callers, Dependencies: deps, Owners: owners,
 		DocSHA256: hex.EncodeToString(sum[:]), Doc: append([]byte(nil), rawDoc...)}
 	if err := s.saveLocked(); err != nil {
@@ -277,8 +291,9 @@ func (s *Store) redelivery(doc *Document, rawDoc []byte) (bool, error) {
 }
 
 // matchesPin reports whether every member of doc equals the pin: seq,
-// constellation, domains, callers, dependencies and owners, each compared
-// whole, an absent member only matching an absent one. The approver is
+// constellation, backup destination, domains, callers, dependencies and
+// owners, each compared whole, an absent member only matching an absent one.
+// The approver is
 // compared when the document names one; when it does not, the pin's approver
 // is the subject who signed it, which only the expired token could say, and
 // the document cannot change it.
@@ -294,6 +309,12 @@ func matchesPin(doc *Document, p pin) bool {
 	case doc.Constellation == nil || p.Constellation == nil:
 		return false
 	case !reflect.DeepEqual(*doc.Constellation, *p.Constellation):
+		return false
+	}
+	// A pin from before documents were kept never holds a backup
+	// destination, so a document naming one claims something new.
+	if (doc.Backup == nil) != (p.Backup == nil) ||
+		(doc.Backup != nil && !reflect.DeepEqual(*doc.Backup, *p.Backup)) {
 		return false
 	}
 	if !slices.Equal(doc.Domains, p.Domains) || (doc.Domains == nil) != (p.Domains == nil) {
@@ -408,6 +429,14 @@ func (s *Store) ConstellationFor(appID string) *Constellation {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pins[appID].Constellation
+}
+
+// BackupDestinationFor returns where the app's owner approved its backups to
+// go (a copy), or nil when they approved none.
+func (s *Store) BackupDestinationFor(appID string) *BackupDestination {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pins[appID].Backup.clone()
 }
 
 // SignedFor returns the allowed callers, dependency set and owners of the

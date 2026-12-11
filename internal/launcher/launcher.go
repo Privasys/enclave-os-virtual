@@ -575,6 +575,7 @@ type Launcher struct {
 	approvedMu             sync.Mutex
 	approvedConstellations ApprovedConstellations
 	approvedDomains        ApprovedDomains
+	approvedBackups        ApprovedBackupDestinations
 	signedPolicy           SignedPolicy
 
 	// direct obtains the certificates of adopter hostnames whose TLS ends
@@ -2693,6 +2694,7 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		// advance the key pointer, so the volume and the repository both stay
 		// on the old key (the new slot is harmless) and the add is retried.
 		if req.BackupTarget != nil {
+			l.checkBackupDestination(req.Name, l.recordedAppID(req.Name), *req.BackupTarget, backupOpRotateKey)
 			oldPw, perr := backup.RepositoryPassword(oldDEK)
 			if perr != nil {
 				return fmt.Errorf("launcher: rotate add: %w", perr)
