@@ -28,7 +28,10 @@
 //	  5.2 Workload Configuration Hash
 //	  5.4.<n> App-defined extensions (SDK set-attestation-extension)
 //	6.*  Workload keys and state
-//	  6.1 Workload Key Source ("byok:<fingerprint>", "generated")
+//	  6.1 Workload Key Source ("vault:<handle>", "byok:<fingerprint>", "generated")
+//	  6.2 Workload Key Exportable (DER BOOLEAN)
+//	  6.3 Workload State Root (reserved)
+//	  6.4 Workload Storage
 //	7.*  Trust relationships
 //	  7.1 Attested Dependency Set
 //	8.*  Evidence types (never certificate extensions)
@@ -130,8 +133,18 @@ var WorkloadKeySource = oid(6, 1)
 // "volume" (an encrypted app volume), "holder-folders" (per-holder folders
 // under the holders' own keys, opened only by the manager), "immutable-root"
 // (the app cannot write the volume root). Omitted for a plain volume, so
-// existing certificates do not change.
-var WorkloadStorage = oid(6, 2)
+// existing certificates do not change. It was published at 6.2 until 6.2
+// became Workload Key Exportable; both moved in the same release.
+var WorkloadStorage = oid(6, 4)
+
+// WorkloadKeyExportable says whether a PERSON (the key's owner, or a member
+// the owner chose) may export the container's volume key, as a DER BOOLEAN:
+// exactly 01 01 FF (exportable) or 01 01 00 (no person can export it). It is
+// taken only from the key's policy as the vaults answer it to this enclave,
+// for the generation it opened, and omitted when that read fails or no
+// encrypted volume is attached: absent means unknown, never "not exportable".
+// 6.3 is reserved for the Workload State Root.
+var WorkloadKeyExportable = oid(6, 2)
 
 // --- Arc 7, trust relationships -----------------------------------------
 
@@ -198,10 +211,11 @@ func Extension(oid asn1.ObjectIdentifier, value []byte) pkix.Extension {
 }
 
 // ContainerExtensions returns the workload extensions of a per-container leaf.
-// keySource may be empty to omit 6.1; storage empty omits 6.2; appID (raw
+// keySource may be empty to omit 6.1; exportable nil omits 6.2; storage empty
+// omits 6.4; appID (raw
 // 16-byte UUID) empty omits 4.1. App-defined 5.4.* extensions are pulled
 // from the container by the Caddy module at issuance and are not built here.
-func ContainerExtensions(configMerkleRoot [32]byte, imageDigest []byte, imageRef string, keySource, storage string, appID []byte) []pkix.Extension {
+func ContainerExtensions(configMerkleRoot [32]byte, imageDigest []byte, imageRef string, keySource string, exportable *bool, storage string, appID []byte) []pkix.Extension {
 	if i := strings.Index(imageRef, "@"); i >= 0 {
 		imageRef = imageRef[:i]
 	}
@@ -213,6 +227,9 @@ func ContainerExtensions(configMerkleRoot [32]byte, imageDigest []byte, imageRef
 	if keySource != "" {
 		exts = append(exts, Extension(WorkloadKeySource, []byte(keySource)))
 	}
+	if exportable != nil {
+		exts = append(exts, Extension(WorkloadKeyExportable, DERBool(*exportable)))
+	}
 	if storage != "" {
 		exts = append(exts, Extension(WorkloadStorage, []byte(storage)))
 	}
@@ -220,6 +237,15 @@ func ContainerExtensions(configMerkleRoot [32]byte, imageDigest []byte, imageRef
 		exts = append(exts, Extension(WorkloadAppID, appID))
 	}
 	return exts
+}
+
+// DERBool is the DER encoding of a BOOLEAN: 01 01 FF for true, 01 01 00 for
+// false, the only two forms a strict reader accepts.
+func DERBool(v bool) []byte {
+	if v {
+		return []byte{0x01, 0x01, 0xFF}
+	}
+	return []byte{0x01, 0x01, 0x00}
 }
 
 // IDBytes decodes an id the platform writes as a UUID (with or without

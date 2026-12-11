@@ -678,6 +678,11 @@ type Launcher struct {
 	// app claims. Empty for a plain volume.
 	storageFacts map[string]string
 
+	// keyExportable is OID 6.2 per container: whether a person may export its
+	// volume key, from the key's policy read for the generation it opened.
+	// Absent when that read failed (6.2 is then left out).
+	keyExportable map[string]*bool
+
 	// configAPI tracks the optional config-API decoration per container.
 	// nil entries (or a missing key) mean the container is not frozen.
 	// Guarded by freezeMu (NOT l.mu): Statuses() must stay readable while
@@ -842,6 +847,7 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 		directNextBranches: make(map[string][]byte),
 		directDomains:      make(map[string][]string),
 		storageFacts:       make(map[string]string),
+		keyExportable:      make(map[string]*bool),
 		backupRunner:       backup.NewRunner(log),
 		backupJobs:         make(map[string]*BackupJob),
 		backupBases:        make(map[string]LoadRequest),
@@ -1891,6 +1897,7 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 	// one, a throwaway in-enclave DEK is generated (volume dies with the
 	// VM).
 	var volEncryption string
+	var keyExportable *bool
 	var sovereignBranch []byte
 	var holderBranch, holderWrap []byte
 	var directBranch []byte
@@ -1955,6 +1962,17 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 			volumeKey = keyHex
 			volOrigin = origin
 			volReconstructed = reconstructed
+			// OID 6.2: whether a person may export this key, read from its
+			// policy for this very handle. Nil (6.2 left out) if the read
+			// fails: never a default.
+			keyExportable = l.readKeyExportable(ctx, req.Name, vaultkey.Config{
+				Endpoints:            req.VaultEndpoints,
+				MrenclaveHex:         req.VaultMrenclave,
+				AttestationServerURL: req.VaultAttestationServer,
+				MgmtURL:              l.cfg.MgmtURL,
+				EnclaveID:            l.cfg.EnclaveID,
+				EnclaveToken:         l.cfg.EnclaveToken,
+			}, req.KeyHandle, digest, oids.IDBytes(req.AppId))
 			// One-way branch for version-bound sovereign sealing keys
 			// (S_N). Derived here, while the DEK is in hand, so serving
 			// S_N later needs no vault round-trip; the DEK itself is
@@ -2139,6 +2157,11 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 	}
 	if volEncryption != "" {
 		l.volumeEncryption[req.Name] = volEncryption
+	}
+	if keyExportable != nil {
+		l.keyExportable[req.Name] = keyExportable
+	} else {
+		delete(l.keyExportable, req.Name)
 	}
 	// A vault-keyed volume persists across unload/upgrade (see Unload).
 	if req.KeyHandle != "" {
@@ -2354,6 +2377,7 @@ func (l *Launcher) unload(ctx context.Context, name string, keepOpen bool) error
 	delete(l.holderWrapKeys, name)
 	delete(l.holderNextWrapKeys, name)
 	delete(l.storageFacts, name)
+	delete(l.keyExportable, name)
 	l.freezeMu.Lock()
 	delete(l.configAPI, name)
 	delete(l.configured, name)
@@ -2596,6 +2620,8 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		// The new handle is now a live keyslot; reflect it as the volume's
 		// attested key origin (OID 3.4) for the running app.
 		l.volumeEncryption[req.Name] = newOrigin
+		// OID 6.2 follows the generation the app now runs on.
+		l.setKeyExportable(req.Name, l.readKeyExportable(ctx, req.Name, newCfg, req.NewHandle, digest, appID))
 		l.noteKeyMoved(req.Name, req.NewHandle, newEndpoints, newMre, newAtt)
 		l.recomputeAttestation()
 		if err := l.remintServingExtensions(req.Name); err != nil {
@@ -2651,6 +2677,8 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 			return fmt.Errorf("launcher: renew: %s holds a different key than %s; not switching to it", req.NewHandle, req.OldHandle)
 		}
 		l.volumeEncryption[req.Name] = newOrigin
+		// OID 6.2 follows the generation the app now runs on.
+		l.setKeyExportable(req.Name, l.readKeyExportable(ctx, req.Name, newCfg, req.NewHandle, digest, appID))
 		l.noteKeyMoved(req.Name, req.NewHandle, newEndpoints, newMre, newAtt)
 		l.recomputeAttestation()
 		if err := l.remintServingExtensions(req.Name); err != nil {
@@ -2762,7 +2790,7 @@ func (l *Launcher) ContainerExtensions(containerName string) ([]pkix.Extension, 
 	digest := l.imageDigests[containerName]
 	volEnc := l.volumeEncryption[containerName]
 
-	return oids.ContainerExtensions(root, digest, spec.Image, volEnc, l.storageFacts[containerName], l.appIDs[containerName]), nil
+	return oids.ContainerExtensions(root, digest, spec.Image, volEnc, l.keyExportable[containerName], l.storageFacts[containerName], l.appIDs[containerName]), nil
 }
 
 // TPMEvents returns the application event log for RTMR[3] replay verification.
@@ -2981,7 +3009,7 @@ func (l *Launcher) writeContainerExtensions(containerName, hostname string, port
 	// that). Includes the platform-assigned app id at OID 3.6 — the same
 	// mgmt-provided value stamped on vault identity leaves (MintVaultIdentity),
 	// never the container's self-declared /.well-known extensions.
-	exts := oids.ContainerExtensions(root, digest, spec.Image, volEnc, l.storageFacts[containerName], l.appIDs[containerName])
+	exts := oids.ContainerExtensions(root, digest, spec.Image, volEnc, l.keyExportable[containerName], l.storageFacts[containerName], l.appIDs[containerName])
 	// Enclave Instance ID (OID 1.3), as on the manager's leaf: lets a client
 	// pin a deployment to the host it runs on.
 	if id := oids.IDBytes(l.cfg.EnclaveID); id != nil {
