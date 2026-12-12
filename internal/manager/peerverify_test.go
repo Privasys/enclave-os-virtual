@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"crypto/x509"
 	"fmt"
 	"net/http"
@@ -281,8 +282,8 @@ func TestOwnerAttestationServerIsAddedNotReplacing(t *testing.T) {
 		}
 		for i, want := range []struct{ url, token string }{{"https://as.platform.example/verify", "platform-token"}, {"https://as2.platform.example/verify", "token-2"}} {
 			q := checks[i]
-			if q.owner || q.cfg.Endpoint != want.url || q.cfg.Token != want.token || q.cfg.HTTPClient != nil {
-				t.Errorf("check %d: endpoint %q, token %q, owner %v", i, q.cfg.Endpoint, q.cfg.Token, q.owner)
+			if q.owner || q.cfg.Base[0].URL != want.url || tokenOf(q) != want.token || q.cfg.Base[0].HTTPClient != nil {
+				t.Errorf("check %d: endpoint %q, token %q, owner %v", i, q.cfg.Base[0].URL, tokenOf(q), q.owner)
 			}
 		}
 	}
@@ -296,8 +297,8 @@ func TestOwnerAttestationServerIsAddedNotReplacing(t *testing.T) {
 	if len(checks) != 3 {
 		t.Fatalf("owner's server: %d checks, want 3", len(checks))
 	}
-	if q := checks[2]; !q.owner || q.cfg.Endpoint != "https://as.owner.example/verify" || q.cfg.Token != "" || q.cfg.HTTPClient != v.ownerClient || q.cfg.HTTPClient == nil {
-		t.Errorf("owner's server: endpoint %q, token %q, restricted client %v", q.cfg.Endpoint, q.cfg.Token, q.cfg.HTTPClient == v.ownerClient)
+	if q := checks[2]; !q.owner || q.cfg.Base[0].URL != "https://as.owner.example/verify" || tokenOf(q) != "" || q.cfg.Base[0].HTTPClient != v.ownerClient || q.cfg.Base[0].HTTPClient == nil {
+		t.Errorf("owner's server: endpoint %q, token %q, restricted client %v", q.cfg.Base[0].URL, tokenOf(q), q.cfg.Base[0].HTTPClient == v.ownerClient)
 	}
 
 	p, _ = v.policyFor("plain.example")
@@ -341,7 +342,7 @@ func TestNoPlatformServerRefuses(t *testing.T) {
 	// verifyEvidence refuses an owner-only list too, without asking anyone.
 	p, _ := v.policyFor("owned.example")
 	asked := stubVerifyEvidence(t, nil)
-	owner := quoteCheck{cfg: &ratls.QuoteVerificationConfig{Endpoint: "https://as.owner.example/verify"}, owner: true}
+	owner := quoteCheck{cfg: oneQuoteServer(ratls.AttestationServer{URL: "https://as.owner.example/verify"}), owner: true}
 	if _, err := v.verifyEvidence("owned.example", p, nil, nil, &ratls.VerificationPolicy{}, []quoteCheck{owner}); err != errNoPlatformServer {
 		t.Fatalf("owner-only checks: %v", err)
 	}
@@ -358,7 +359,7 @@ func stubVerifyEvidence(t *testing.T, refuse map[string]bool) *[]string {
 	old := verifyEvidenceFn
 	t.Cleanup(func() { verifyEvidenceFn = old })
 	verifyEvidenceFn = func(_ *x509.Certificate, _ *ratls.Evidence, pol *ratls.VerificationPolicy) (ratls.CertInfo, error) {
-		url := pol.QuoteVerification.Endpoint
+		url := pol.QuoteVerification.Base[0].URL
 		*asked = append(*asked, url)
 		if refuse[url] {
 			return ratls.CertInfo{}, fmt.Errorf("%s refused", url)
@@ -392,7 +393,7 @@ func TestEveryAttestationServerMustConfirm(t *testing.T) {
 	if !slices.Equal(*asked, all) {
 		t.Fatalf("asked %v, want %v", *asked, all)
 	}
-	if base.QuoteVerification != nil {
+	if len(base.QuoteVerification.Base) != 0 {
 		t.Fatal("the caller's base policy was changed")
 	}
 	if len(p.slots) != 0 || len(v.ownerSlots) != 0 {
@@ -475,8 +476,8 @@ func TestOwnerServerVerificationsAreBounded(t *testing.T) {
 	}
 	asked := stubVerifyEvidence(t, nil)
 	checks := []quoteCheck{
-		{cfg: &ratls.QuoteVerificationConfig{Endpoint: "https://as.platform.example/verify"}},
-		{cfg: &ratls.QuoteVerificationConfig{Endpoint: "https://as.owner.example/verify"}, owner: true},
+		{cfg: oneQuoteServer(ratls.AttestationServer{URL: "https://as.platform.example/verify"})},
+		{cfg: oneQuoteServer(ratls.AttestationServer{URL: "https://as.owner.example/verify"}), owner: true},
 	}
 	if _, err := v.verifyEvidence("a.example", a, nil, nil, nil, checks); err != errOwnerServerBusy {
 		t.Fatalf("a host with every slot in flight: %v", err)
@@ -528,4 +529,13 @@ func TestAdmitsAppID(t *testing.T) {
 	if !p.admitsAppID("") || !p.admitsAppID("cafebabe") {
 		t.Error("entry for any app id")
 	}
+}
+
+// tokenOf is the bearer a check sends its one server, or "" for none.
+func tokenOf(q quoteCheck) string {
+	if q.cfg.Base[0].Token == nil {
+		return ""
+	}
+	tok, _ := q.cfg.Base[0].Token.Token(context.Background())
+	return tok
 }

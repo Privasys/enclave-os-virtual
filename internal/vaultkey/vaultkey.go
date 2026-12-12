@@ -239,9 +239,9 @@ func dialOptions(cfg Config, imageDigest, appID []byte, attToken string) (vault.
 	}
 	// Each attestation server requires an OIDC bearer; the manager fetched
 	// one from mgmt-service (it has no OIDC key of its own).
-	quoteChecks := make([]*ratls.QuoteVerificationConfig, len(servers))
+	quoteChecks := make([]ratls.QuoteVerification, len(servers))
 	for i, u := range servers {
-		quoteChecks[i] = &ratls.QuoteVerificationConfig{Endpoint: u, Token: attToken}
+		quoteChecks[i] = oneServer(ratls.AttestationServer{URL: u, Token: bearer(attToken)})
 	}
 	policy := &ratls.VerificationPolicy{
 		TEE:               ratls.TeeTypeSGX,
@@ -252,13 +252,14 @@ func dialOptions(cfg Config, imageDigest, appID []byte, attToken string) (vault.
 	// Challenge mode (the SDK default): the vault's evidence is bound to this
 	// connection's exporter value and a fresh context, and the vault requires
 	// our own evidence for the presented identity (clientEvidenceFn).
+	// The hook is always set: it is where the connection requires the hybrid
+	// post-quantum key exchange (the vault client's own dial does not), and
+	// with one server it has no extra server to ask.
 	opts := vault.DialOptions{
 		VaultPolicy:          policy,
 		GetClientCertificate: certFn,
 		ClientEvidence:       clientEvidenceFn(),
-	}
-	if len(quoteChecks) > 1 {
-		opts.Connect = verifiedConnect(policy, quoteChecks[1:])
+		Connect:              verifiedConnect(policy, quoteChecks[1:]),
 	}
 	return opts, nil
 }
@@ -270,23 +271,30 @@ type certVerifier interface {
 
 // verifiedBy verifies a connection's certificate and evidence against policy
 // once per attestation server in checks, every one of which must confirm.
-func verifiedBy(c certVerifier, policy *ratls.VerificationPolicy, checks []*ratls.QuoteVerificationConfig) error {
+func verifiedBy(c certVerifier, policy *ratls.VerificationPolicy, checks []ratls.QuoteVerification) error {
 	for _, q := range checks {
 		p := *policy
 		p.QuoteVerification = q
 		if _, err := c.VerifyCertificate(&p); err != nil {
-			return fmt.Errorf("attestation server %s: %w", q.Endpoint, err)
+			return fmt.Errorf("attestation server %s: %w", q.Base[0].URL, err)
 		}
 	}
 	return nil
 }
 
 // verifiedConnect is a vault.DialOptions.Connect that opens the RA-TLS
-// connection as the vault client would and has every server in checks verify
-// it; one refusing closes the connection.
-func verifiedConnect(policy *ratls.VerificationPolicy, checks []*ratls.QuoteVerificationConfig) func(string, int, *ratls.Options) (*ratls.Client, error) {
+// connection as the vault client would, but offering only the hybrid
+// post-quantum key exchange (mutual RA-TLS is post-quantum, decided
+// 2026-12-12), and has every server in checks verify it; one refusing closes
+// the connection.
+func verifiedConnect(policy *ratls.VerificationPolicy, checks []ratls.QuoteVerification) func(string, int, *ratls.Options) (*ratls.Client, error) {
 	return func(host string, port int, o *ratls.Options) (*ratls.Client, error) {
-		rc, err := ratls.Connect(host, port, o)
+		pq := ratls.Options{}
+		if o != nil {
+			pq = *o
+		}
+		pq.KeyExchange = ratls.KeyExchangeRequireHybrid
+		rc, err := ratls.Connect(host, port, &pq)
 		if err != nil {
 			return nil, err
 		}
@@ -650,4 +658,19 @@ func createOn(ctx context.Context, endpoint string, opts vault.DialOptions, hand
 		_, err = c.CreateKey(ctx, handle, material, grant)
 	}
 	return err
+}
+
+// oneServer is a quote verification by s alone. The runtime asks its servers
+// one at a time (verifiedBy, and the vault client for the first), so each
+// check names exactly one.
+func oneServer(s ratls.AttestationServer) ratls.QuoteVerification {
+	return ratls.QuoteVerification{Base: []ratls.AttestationServer{s}}
+}
+
+// bearer is tok as a TokenSource, or none when it is empty.
+func bearer(tok string) ratls.TokenSource {
+	if tok == "" {
+		return nil
+	}
+	return ratls.StaticToken(tok)
 }

@@ -33,24 +33,25 @@ func TestAttestationServersArePinnedPlusRequest(t *testing.T) {
 }
 
 // dialOptions refuses a Config with no pinned server, has the vault client
-// verify the first pinned one and the Connect hook every other, and needs no
-// hook when the request names a pinned server.
+// verify the first pinned one and the Connect hook every other. The hook is
+// set even when the request names a pinned server: it is where the
+// connection requires the hybrid key exchange.
 func TestDialOptionsUsesEveryServer(t *testing.T) {
 	cfg := Config{MrenclaveHex: testMreHex, PinnedAttestationServers: []string{"https://pinned/verify"}, AttestationServerURL: "https://req/verify"}
 	opts, err := dialOptions(cfg, nil, nil, "tok")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q := opts.VaultPolicy.QuoteVerification; q.Endpoint != "https://pinned/verify" || q.Token != "tok" {
-		t.Fatalf("the vault client's own check: %q, token %q", q.Endpoint, q.Token)
+	if q := opts.VaultPolicy.QuoteVerification.Base; len(q) != 1 || q[0].URL != "https://pinned/verify" || q[0].Token != ratls.StaticToken("tok") {
+		t.Fatalf("the vault client's own check: %+v", q)
 	}
 	if opts.Connect == nil {
 		t.Fatal("the request's server is not asked")
 	}
 
 	cfg.AttestationServerURL = "https://pinned/verify"
-	if opts, err = dialOptions(cfg, nil, nil, "tok"); err != nil || opts.Connect != nil {
-		t.Fatalf("only the pinned server: hook %v, %v", opts.Connect != nil, err)
+	if opts, err = dialOptions(cfg, nil, nil, "tok"); err != nil || opts.Connect == nil {
+		t.Fatalf("only the pinned server: the hook must still dial post-quantum: hook %v, %v", opts.Connect != nil, err)
 	}
 
 	cfg.PinnedAttestationServers = nil
@@ -73,8 +74,8 @@ type fakeVerifier struct {
 }
 
 func (f *fakeVerifier) VerifyCertificate(p *ratls.VerificationPolicy) (ratls.CertInfo, error) {
-	f.asked = append(f.asked, p.QuoteVerification.Endpoint)
-	if f.refuse[p.QuoteVerification.Endpoint] {
+	f.asked = append(f.asked, p.QuoteVerification.Base[0].URL)
+	if f.refuse[p.QuoteVerification.Base[0].URL] {
 		return ratls.CertInfo{}, fmt.Errorf("refused")
 	}
 	return ratls.CertInfo{}, nil
@@ -83,7 +84,7 @@ func (f *fakeVerifier) VerifyCertificate(p *ratls.VerificationPolicy) (ratls.Cer
 // Every server is asked on the connection, and any one refusing refuses it.
 func TestVerifiedByEveryServer(t *testing.T) {
 	policy := &ratls.VerificationPolicy{TEE: ratls.TeeTypeSGX}
-	checks := []*ratls.QuoteVerificationConfig{{Endpoint: "https://a/verify"}, {Endpoint: "https://b/verify"}}
+	checks := []ratls.QuoteVerification{oneServer(ratls.AttestationServer{URL: "https://a/verify"}), oneServer(ratls.AttestationServer{URL: "https://b/verify"})}
 	f := &fakeVerifier{}
 	if err := verifiedBy(f, policy, checks); err != nil {
 		t.Fatal(err)
@@ -91,7 +92,7 @@ func TestVerifiedByEveryServer(t *testing.T) {
 	if !slices.Equal(f.asked, []string{"https://a/verify", "https://b/verify"}) {
 		t.Fatalf("asked %v", f.asked)
 	}
-	if policy.QuoteVerification != nil {
+	if len(policy.QuoteVerification.Base) != 0 {
 		t.Fatal("the shared policy was changed")
 	}
 	for _, refused := range []string{"https://a/verify", "https://b/verify"} {

@@ -274,6 +274,9 @@ func TestEgressTunnelPresentsTheKeptIdentity(t *testing.T) {
 	oldConnect, oldCheck := egressConnect, egressTargetCheck
 	egressConnect = func(host string, port int, o *ratls.Options) (*ratls.Client, error) {
 		o.CACertPath = peer.caPath
+		if o.KeyExchange != ratls.KeyExchangeRequireHybrid {
+			t.Errorf("the manager dials a peer enclave without requiring the hybrid key exchange")
+		}
 		return ratls.Connect(host, port, o)
 	}
 	egressTargetCheck = func(_ context.Context, v string) (string, []net.IP, int, error) {

@@ -420,7 +420,11 @@ func (s *Server) handleEgressConnect(w http.ResponseWriter, r *http.Request) {
 	if serverName == "" {
 		serverName = host
 	}
-	opts := &ratls.Options{ServerName: serverName, Timeout: egressDialTimeout}
+	// Every target is an attested Privasys enclave, so the manager offers only
+	// the hybrid post-quantum key exchange and fails a classical handshake
+	// (mutual RA-TLS is post-quantum, decided 2026-12-12). The container trusts
+	// the manager to make this connection, so the manager enforces it.
+	opts := &ratls.Options{ServerName: serverName, Timeout: egressDialTimeout, KeyExchange: ratls.KeyExchangeRequireHybrid}
 	switch strings.ToLower(strings.TrimSpace(r.Header.Get(egressAttestationHeader))) {
 	case "", "challenge":
 		opts.Attestation = ratls.AttestationChallenge

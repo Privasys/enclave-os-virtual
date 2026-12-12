@@ -583,7 +583,7 @@ func (v *ingressVerifier) verifyEvidence(host string, p *ingressPolicy, cert *x5
 // marks the owner's own server: called with no credential and the
 // ownerattest client, and what it says is not handed to the caller.
 type quoteCheck struct {
-	cfg   *ratls.QuoteVerificationConfig
+	cfg   ratls.QuoteVerification
 	owner bool
 }
 
@@ -610,14 +610,14 @@ func (v *ingressVerifier) quoteVerifications(p *ingressPolicy) ([]quoteCheck, er
 				continue
 			}
 			seen[s.URL] = true
-			checks = append(checks, quoteCheck{cfg: &ratls.QuoteVerificationConfig{Endpoint: s.URL, Token: s.Token}})
+			checks = append(checks, quoteCheck{cfg: oneQuoteServer(ratls.AttestationServer{URL: s.URL, Token: quoteBearer(s.Token)})})
 		}
 	}
 	if len(checks) == 0 {
 		return nil, errNoPlatformServer
 	}
 	if p.attServer != "" && !seen[p.attServer] {
-		checks = append(checks, quoteCheck{cfg: &ratls.QuoteVerificationConfig{Endpoint: p.attServer, HTTPClient: v.ownerClient}, owner: true})
+		checks = append(checks, quoteCheck{cfg: oneQuoteServer(ratls.AttestationServer{URL: p.attServer, HTTPClient: v.ownerClient}), owner: true})
 	}
 	return checks, nil
 }
@@ -810,4 +810,19 @@ func (s *Server) handleEgressEvidence(w http.ResponseWriter, r *http.Request) {
 
 func b64urlDecode(s string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(strings.TrimRight(s, "="))
+}
+
+// oneQuoteServer is a quote verification by s alone: the verifier asks its
+// servers one at a time, so it can tell the owner's refusal from the
+// platform's.
+func oneQuoteServer(s ratls.AttestationServer) ratls.QuoteVerification {
+	return ratls.QuoteVerification{Base: []ratls.AttestationServer{s}}
+}
+
+// quoteBearer is tok as a TokenSource, or none when it is empty.
+func quoteBearer(tok string) ratls.TokenSource {
+	if tok == "" {
+		return nil
+	}
+	return ratls.StaticToken(tok)
 }
