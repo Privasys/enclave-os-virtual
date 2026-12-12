@@ -1587,10 +1587,11 @@ func (l *Launcher) pinnedVaultServers() []string {
 }
 
 // PlatformAttestationServers returns every configured attestation server, the
-// boot-pinned ones first, each with its bearer token. The ingress
-// mutual-RA-TLS verifier asks each of them to verify a caller's TDX quote
-// signature, and admits the caller only when all of them do. Returns nil when
-// none is configured.
+// boot-pinned ones first, each with its bearer token: the platform bearer
+// only for a boot-pinned server, and for an added one only a token given for
+// it, or none. The ingress mutual-RA-TLS verifier asks each of them to verify
+// a caller's TDX quote signature, and admits the caller only when all of
+// them do. Returns nil when none is configured.
 func (l *Launcher) PlatformAttestationServers() []AttestationServer {
 	l.mu.RLock()
 	urls := slices.Clone(l.cfg.AttestationServers)
@@ -1602,8 +1603,17 @@ func (l *Launcher) PlatformAttestationServers() []AttestationServer {
 		if u == "" || slices.ContainsFunc(out, func(s AttestationServer) bool { return s.URL == u }) {
 			continue
 		}
+		// A token goes only to the servers pinned at boot. A server added
+		// later gets only a token given for it in the same update, never
+		// the platform's bearer.
+		pinned := slices.Contains(l.pinnedAttestationServers, u)
 		tok := l.AttestationToken(u)
-		if tok == "" {
+		if !pinned {
+			l.mu.RLock()
+			tok = l.attestationTokens[u]
+			l.mu.RUnlock()
+		}
+		if tok == "" && pinned {
 			// The static token map / OIDC token source has nothing for this
 			// server; fetch a short-lived attestation-server bearer from
 			// mgmt-service with the per-enclave credential, exactly as the

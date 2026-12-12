@@ -100,3 +100,21 @@ func TestVaultCallsKeepPinnedServers(t *testing.T) {
 		t.Fatalf("no boot-pinned server, yet pinned %v", got.PinnedAttestationServers)
 	}
 }
+
+// everyURL is a TokenSource that has a token for any server.
+type everyURL struct{}
+
+func (everyURL) Token(string) string { return "platform" }
+
+// A token goes only to the servers pinned at boot: a server a PUT added gets
+// only the token given for it, or none, never the platform's.
+func TestPlatformTokenOnlyToPinnedServers(t *testing.T) {
+	const pinned, added, addedTok = "https://as.pinned.example/verify", "https://as.added.example/verify", "https://as.given.example/verify"
+	l := New(Config{AttestationServers: []string{pinned}}, zap.NewNop())
+	l.SetTokenSource(everyURL{})
+	l.SetAttestationServers([]AttestationServer{{URL: added}, {URL: addedTok, Token: "given"}})
+	want := []AttestationServer{{URL: pinned, Token: "platform"}, {URL: added}, {URL: addedTok, Token: "given"}}
+	if got := l.PlatformAttestationServers(); !slices.Equal(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}

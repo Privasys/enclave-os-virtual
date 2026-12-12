@@ -237,12 +237,7 @@ func dialOptions(cfg Config, imageDigest, appID []byte, attToken string) (vault.
 	if err != nil {
 		return vault.DialOptions{}, err
 	}
-	// Each attestation server requires an OIDC bearer; the manager fetched
-	// one from mgmt-service (it has no OIDC key of its own).
-	quoteChecks := make([]ratls.QuoteVerification, len(servers))
-	for i, u := range servers {
-		quoteChecks[i] = oneServer(ratls.AttestationServer{URL: u, Token: bearer(attToken)})
-	}
+	quoteChecks := quoteChecksFor(cfg, servers, attToken)
 	policy := &ratls.VerificationPolicy{
 		TEE:               ratls.TeeTypeSGX,
 		MRENCLAVE:         mre,
@@ -673,4 +668,21 @@ func bearer(tok string) ratls.TokenSource {
 		return nil
 	}
 	return ratls.StaticToken(tok)
+}
+
+// quoteChecksFor is one check per server in servers, in order. Each pinned
+// server needs an OIDC bearer, which the manager fetched from mgmt-service (it
+// has no OIDC key of its own): a token goes only to the servers pinned at
+// boot, and the request's server, when it is not one of them, is asked with
+// none.
+func quoteChecksFor(cfg Config, servers []string, attToken string) []ratls.QuoteVerification {
+	out := make([]ratls.QuoteVerification, len(servers))
+	for i, u := range servers {
+		s := ratls.AttestationServer{URL: u}
+		if slices.Contains(cfg.PinnedAttestationServers, u) {
+			s.Token = bearer(attToken)
+		}
+		out[i] = oneServer(s)
+	}
+	return out
 }
