@@ -34,6 +34,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -440,6 +441,15 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 		}
 	}
 
+	// 4b. Converge a pending grow while the volume is open and NOT mounted: a
+	// volume resized since its last attach only grew its LV (the inner layers
+	// need the key, which only exists here). On LUKS2 with integrity the
+	// grow is offline by nature: the dm-crypt mapping can only take the
+	// larger integrity device by being opened again.
+	if lvExisted && !isMountpoint(mountPath) {
+		m.growBeforeMount(name, lvPath, mapperName, mapperPath, key)
+	}
+
 	// 5. Mount (skip if already mounted).
 	if err := os.MkdirAll(mountPath, 0700); err != nil {
 		if !mapperExisted {
@@ -464,12 +474,10 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 		m.log.Info("mountpoint already mounted — reusing", zap.String("path", mountPath))
 	}
 
-	// 6. Converge a pending grow. A volume resized while DETACHED only grew
-	// its LV (the inner layers need the key, which only exists here); catch
-	// the mapper and filesystem up now that the volume is open and mounted.
-	// Both commands are cheap no-ops when nothing changed, and ext4 grows
-	// online (never shrinks — the resize API is grow-only).
-	if lvExisted {
+	// 6. A volume without an integrity layer grows online here, now that it
+	// is mounted (cryptsetup resize, then resize2fs; cheap no-ops when
+	// nothing changed). An integrity-protected one grew in 4b.
+	if lvExisted && !hasIntegrityLayer(mapperName) {
 		m.growInnerLayers(mapperName, mapperPath, key)
 	}
 
@@ -625,6 +633,206 @@ func (m *Manager) growInnerLayers(mapperName, mapperPath, key string) {
 	}
 }
 
+// integrityName is the dm-integrity device cryptsetup puts under a LUKS2
+// mapping formatted with --integrity.
+func integrityName(mapperName string) string { return mapperName + "_dif" }
+
+// hasIntegrityLayer reports whether mapperName sits on a dm-integrity device.
+func hasIntegrityLayer(mapperName string) bool {
+	_, err := os.Stat("/dev/mapper/" + integrityName(mapperName))
+	return err == nil
+}
+
+// growBeforeMount grows an open, unmounted volume to its LV, when the LV grew.
+//
+// cryptsetup cannot resize an active LUKS2 mapping with integrity ("Unsupported
+// parameters"), and the integrity device keeps the size its superblock
+// records, so a grown LV never reached the filesystem. Proven on the
+// production kernel and cryptsetup 2.7:
+//
+//  1. reload the integrity device with its own table at its current length:
+//     the kernel recomputes the sectors the larger LV provides and records them
+//     in the superblock (dm status, field 5);
+//  2. reload it at that length;
+//  3. close and reopen the LUKS mapping with the key, so dm-crypt maps it all;
+//  4. zero the new area with direct writes: dm-integrity refuses a read of a
+//     never-written sector (EIO), and a probe, readahead or resize2fs would
+//     read there, exactly as initIntegrityEdges guards a fresh volume;
+//  5. e2fsck -f -p, then resize2fs offline. Offline because an online resize
+//     needs free space to start, and a volume is often grown because it is
+//     full.
+//
+// Best-effort: any failure leaves the volume at its old usable size, mounted as
+// before, and the grow is tried again on the next attach. The integrity table
+// carries its keys; it is read and written through stdin and never logged.
+func (m *Manager) growBeforeMount(name, lvPath, mapperName, mapperPath, key string) {
+	if !hasIntegrityLayer(mapperName) {
+		return
+	}
+	dif := integrityName(mapperName)
+	table, err := output("dmsetup", "table", "--showkeys", dif)
+	if err != nil {
+		m.log.Warn("grow: cannot read the integrity table", zap.String("container", name), zap.Error(errors.New(firstLine(err.Error()))))
+		return
+	}
+	table = strings.TrimSpace(table)
+	cur, err := tableLength(table)
+	if err != nil {
+		m.log.Warn("grow: unexpected integrity table", zap.String("container", name), zap.Error(err))
+		return
+	}
+	if err := reloadTable(dif, table); err != nil {
+		m.log.Warn("grow: integrity reload failed", zap.String("container", name), zap.Error(err))
+		return
+	}
+	status, err := output("dmsetup", "status", dif)
+	if err != nil {
+		m.log.Warn("grow: cannot read the integrity status", zap.String("container", name), zap.Error(err))
+		return
+	}
+	provided, err := providedSectors(status)
+	if err != nil {
+		m.log.Warn("grow: unexpected integrity status", zap.String("container", name), zap.Error(err))
+		return
+	}
+	if provided <= cur {
+		return // the LV did not grow
+	}
+	grown, err := withTableLength(table, provided)
+	if err != nil {
+		m.log.Warn("grow: cannot size the integrity table", zap.String("container", name), zap.Error(err))
+		return
+	}
+	if err := reloadTable(dif, grown); err != nil {
+		m.log.Warn("grow: integrity grow failed", zap.String("container", name), zap.Error(err))
+		return
+	}
+	if err := run("cryptsetup", "luksClose", mapperName); err != nil {
+		m.log.Warn("grow: close before reopen failed", zap.String("container", name), zap.Error(err))
+		return
+	}
+	if err := runStdin(key, "cryptsetup", "luksOpen", lvPath, mapperName, "--key-file=-"); err != nil {
+		// The key opened this header a moment ago; a failure here is a
+		// device problem, and the attach fails at mount as it would have.
+		m.log.Error("grow: reopen failed", zap.String("container", name), zap.Error(err))
+		return
+	}
+	if err := zeroRange(mapperPath, cur*512, provided*512); err != nil {
+		m.log.Warn("grow: zeroing the new area failed; the filesystem keeps its size", zap.String("container", name), zap.Error(err))
+		return
+	}
+	if err := run("e2fsck", "-f", "-p", mapperPath); err != nil {
+		// Exit 1 means errors were corrected; anything above leaves the
+		// filesystem as it is, unresized.
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+			m.log.Warn("grow: e2fsck did not pass; the filesystem keeps its size", zap.String("container", name), zap.Error(err))
+			return
+		}
+	}
+	if err := run("resize2fs", mapperPath); err != nil {
+		m.log.Warn("grow: resize2fs failed", zap.String("container", name), zap.Error(err))
+		return
+	}
+	m.log.Info("volume grown to its LV",
+		zap.String("container", name),
+		zap.Int64("from_sectors", cur),
+		zap.Int64("to_sectors", provided))
+}
+
+// tableLength is the length (field 2, in sectors) of a one-line dm table.
+func tableLength(table string) (int64, error) {
+	f := strings.Fields(table)
+	if len(f) < 4 || f[2] != "integrity" || strings.Contains(table, "\n") {
+		return 0, errors.New("not a one-line integrity table")
+	}
+	return strconv.ParseInt(f[1], 10, 64)
+}
+
+// withTableLength is table with its length set to n sectors.
+func withTableLength(table string, n int64) (string, error) {
+	f := strings.Fields(table)
+	if _, err := tableLength(table); err != nil {
+		return "", err
+	}
+	f[1] = strconv.FormatInt(n, 10)
+	return strings.Join(f, " "), nil
+}
+
+// providedSectors reads provided_data_sectors from a dm-integrity status line
+// ("<start> <length> integrity <mismatches> <provided> <recalculating>").
+func providedSectors(status string) (int64, error) {
+	f := strings.Fields(status)
+	if len(f) < 5 || f[2] != "integrity" {
+		return 0, fmt.Errorf("not an integrity status: %d fields", len(f))
+	}
+	return strconv.ParseInt(f[4], 10, 64)
+}
+
+// reloadTable loads table into dev and makes it live. The table goes through
+// stdin, never argv, as it carries the integrity keys.
+func reloadTable(dev, table string) error {
+	if err := run("dmsetup", "suspend", dev); err != nil {
+		return err
+	}
+	if err := runStdin(table+"\n", "dmsetup", "reload", dev); err != nil {
+		_ = run("dmsetup", "resume", dev)
+		return fmt.Errorf("dmsetup reload %s failed", dev)
+	}
+	return run("dmsetup", "resume", dev)
+}
+
+// zeroRange writes zeros over [from, to) bytes of dev with direct I/O, so no
+// read of a never-written sector happens. Both ends are 4096-aligned (the
+// volumes' sector size).
+func zeroRange(dev string, from, to int64) error {
+	if from%4096 != 0 || to%4096 != 0 || to < from {
+		return fmt.Errorf("unaligned range %d-%d", from, to)
+	}
+	f, err := os.OpenFile(dev, os.O_WRONLY|syscall.O_DIRECT, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	const chunk = 1 << 20
+	raw := make([]byte, chunk+4096)
+	off := 0
+	if a := uintptr(unsafe.Pointer(&raw[0])) % 4096; a != 0 {
+		off = int(4096 - a)
+	}
+	buf := raw[off : off+chunk]
+	for pos := from; pos < to; {
+		n := int64(chunk)
+		if to-pos < n {
+			n = to - pos
+		}
+		if _, err := f.WriteAt(buf[:n], pos); err != nil {
+			return err
+		}
+		pos += n
+	}
+	return f.Sync()
+}
+
+// output runs a command and returns its stdout.
+func output(name string, args ...string) (string, error) {
+	cmd := exec.Command(name, args...)
+	cmd.Env = lvmEnv(os.Environ(), name)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
+	}
+	return out.String(), nil
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
 // Resize grows a container volume's LV to `size` (an absolute lvextend size,
 // e.g. "50G"; grow-only — lvextend refuses to shrink). When the volume is
 // attached (mapper open), the encrypted mapping and filesystem grow online in
@@ -652,6 +860,14 @@ func (m *Manager) Resize(name, size string) error {
 		if err := run("lvextend", "-L", size, lvPath); !lvextendOK(err) {
 			return fmt.Errorf("volume: lvextend failed (pool exhausted? grow the containers disk via cloud-ops): %w", err)
 		}
+	}
+	if hasIntegrityLayer(mapperName) {
+		// An integrity-protected volume grows only while it is open and
+		// unmounted, with its key (growBeforeMount): the app's next attach,
+		// a restart or redeploy, brings the filesystem to the new size.
+		m.log.Info("volume LV resized; the filesystem grows at the app's next attach",
+			zap.String("container", name), zap.String("size", size))
+		return nil
 	}
 	if _, err := os.Stat(mapperPath); err == nil {
 		// Keyless attempt: succeeds when the LUKS2 volume key is in the
