@@ -1,0 +1,33 @@
+package manager
+
+import (
+	"net/http"
+
+	"go.uber.org/zap"
+
+	"github.com/Privasys/enclave-os-virtual/internal/auth"
+)
+
+// handleKeyHealth serves GET /api/v1/key-health (monitoring role): the carried
+// key generations a failed move could not discard, always present, an empty
+// list when none. The monitor pages while it is not empty. An unreadable list
+// answers 503, never an empty list.
+func (s *Server) handleKeyHealth(w http.ResponseWriter, r *http.Request) {
+	result := r.Context().Value(authResultKey).(*auth.AuthResult)
+	if !result.HasMonitoringAccess() {
+		s.jsonError(w, http.StatusForbidden, "monitoring role required")
+		return
+	}
+	if s.cfg.StaleKeys == nil {
+		s.jsonError(w, http.StatusServiceUnavailable, "the stale key list on /data could not be read")
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"stale_key_generations": s.cfg.StaleKeys.Views()})
+}
+
+// recordStale adds the stale generation a failed data-key move left, if any.
+func (s *Server) recordStale(err error) {
+	if ok, rerr := s.cfg.StaleKeys.Record(err); ok && rerr != nil {
+		s.log.Error("stale key generation not recorded on /data: the ERROR line above is the only trace", zap.Error(rerr))
+	}
+}

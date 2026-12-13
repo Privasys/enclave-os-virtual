@@ -67,6 +67,7 @@ func (s *Server) handleRotateDataKey(w http.ResponseWriter, r *http.Request) {
 	}
 	before, _ := bootstrap.DataKeyConstellation(r.Context(), device)
 	if err := bootstrap.RotateDataDEK(r.Context(), s.log, bootstrap.Config{}, device, &bundle); err != nil {
+		s.recordStale(err)
 		s.log.Error("data-key rotation failed", zap.Error(err))
 		s.jsonError(w, http.StatusBadGateway, err.Error())
 		return
@@ -122,6 +123,7 @@ func (s *Server) handleRenewDataKey(w http.ResponseWriter, r *http.Request) {
 	}
 	from, to, err := bootstrap.RenewDataDEK(r.Context(), s.log, s.renewConfig(), device, &bundle)
 	if err != nil {
+		s.recordStale(err)
 		s.log.Error("data-key renewal failed", zap.Error(err))
 		s.jsonError(w, http.StatusBadGateway, err.Error())
 		return

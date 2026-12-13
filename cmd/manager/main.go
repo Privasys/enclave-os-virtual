@@ -37,6 +37,7 @@ import (
 	"github.com/Privasys/enclave-os-virtual/internal/pinned"
 	"github.com/Privasys/enclave-os-virtual/internal/roots"
 	"github.com/Privasys/enclave-os-virtual/internal/runtimestatus"
+	"github.com/Privasys/enclave-os-virtual/internal/stalekeys"
 	"github.com/Privasys/enclave-os-virtual/internal/trustedtime"
 	"github.com/Privasys/enclave-os-virtual/internal/tunnel"
 )
@@ -286,8 +287,18 @@ func runServe(args []string) error {
 			zap.String("machine_name", *machineName), zap.String("app_domain", pin.AppDomain))
 	}
 
+	// Carried key generations a failed move could not discard: persisted on
+	// /data, re-checked every 10 minutes, served on /api/v1/key-health. An
+	// unreadable list is never taken as empty: the route then answers 503.
+	staleKeys, err := stalekeys.Open(stalekeys.Path)
+	if err != nil {
+		log.Error("stale key list unreadable: key-health will report it", zap.String("path", stalekeys.Path), zap.Error(err))
+		staleKeys = nil
+	}
+
 	// Configure launcher.
 	launcherCfg := launcher.Config{
+		StaleKeys:         staleKeys,
 		ContainerdSocket:  *containerdSocket,
 		CaddyAdminAddr:    "localhost:2019",
 		CaddyListenAddr:   *caddyListen,
@@ -340,6 +351,7 @@ func runServe(args []string) error {
 	}
 
 	mgrCfg := manager.Config{
+		StaleKeys:        staleKeys,
 		Addr:             ":9443",
 		PlatformHostname: platformHostname,
 		ImageProfile:     profile,
@@ -432,6 +444,12 @@ func runServe(args []string) error {
 	}
 
 	// Scheduled backups: the manager runs each app's schedule itself.
+	// Stale carried key generations: re-checked at start, then every 10
+	// minutes, until every member answers them absent.
+	g.Go(func() error {
+		l.RunStaleRecheck(gctx)
+		return nil
+	})
 	g.Go(func() error {
 		return l.RunBackupScheduler(gctx)
 	})

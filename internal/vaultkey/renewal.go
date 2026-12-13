@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	vault "github.com/Privasys/enclave-vaults-client/go/vault"
 	"go.uber.org/zap"
@@ -102,6 +103,13 @@ type carried struct {
 // billing is the source's billing id: the one identify read from every
 // source vault.
 func readCarried(ctx context.Context, cfg Config, opts vault.DialOptions, handle, billing string) (carried, error) {
+	c, _, err := readSource(ctx, cfg, opts, handle, billing)
+	return c, err
+}
+
+// readSource is readCarried with each source member's policy state (version
+// and digest), in endpoint order, as the post-write check compares them.
+func readSource(ctx context.Context, cfg Config, opts vault.DialOptions, handle, billing string) (carried, []vault.SourceState, error) {
 	type answer struct {
 		c      carried
 		digest string
@@ -129,26 +137,30 @@ func readCarried(ctx context.Context, cfg Config, opts vault.DialOptions, handle
 			return answer{carried{policy, version, billing, info.KeyType, info.Exportable}, digest}, nil
 		}()
 		if err != nil {
-			return carried{}, fmt.Errorf("vaultkey: source vault %s did not give the policy of %q (every source vault must): %w", ep, handle, err)
+			return carried{}, nil, fmt.Errorf("vaultkey: source vault %s did not give the policy of %q (every source vault must): %w", ep, handle, err)
 		}
 		answers = append(answers, a)
 	}
 	if len(answers) == 0 {
-		return carried{}, errors.New("vaultkey: no source vaults")
+		return carried{}, nil, errors.New("vaultkey: no source vaults")
 	}
 	first := answers[0]
 	for _, a := range answers[1:] {
 		if a.digest != first.digest || a.c.policyVersion != first.c.policyVersion {
-			return carried{}, fmt.Errorf("vaultkey: the source vaults disagree on the policy of %q (versions %d and %d); retry once they converge", handle, first.c.policyVersion, a.c.policyVersion)
+			return carried{}, nil, fmt.Errorf("vaultkey: the source vaults disagree on the policy of %q (versions %d and %d); retry once they converge", handle, first.c.policyVersion, a.c.policyVersion)
 		}
 		if a.c.keyType != first.c.keyType || a.c.exportable != first.c.exportable {
-			return carried{}, fmt.Errorf("vaultkey: the source vaults disagree on the type or exportability of %q", handle)
+			return carried{}, nil, fmt.Errorf("vaultkey: the source vaults disagree on the type or exportability of %q", handle)
 		}
 	}
 	if first.c.keyType == "" {
-		return carried{}, fmt.Errorf("vaultkey: the source vaults report no key type for %q", handle)
+		return carried{}, nil, fmt.Errorf("vaultkey: the source vaults report no key type for %q", handle)
 	}
-	return first.c, nil
+	states := make([]vault.SourceState, len(answers))
+	for i, a := range answers {
+		states[i] = vault.SourceState{Version: a.c.policyVersion, Digest: a.digest}
+	}
+	return first.c, states, nil
 }
 
 // Renew re-creates material (the key held under oldHandle on src) under
@@ -189,8 +201,7 @@ func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, new
 			return "", "", NarrowResult{}, err
 		}
 		if err := check.run(ctx); err != nil {
-			staleGeneration(log, oldHandle, newHandle, dst, err)
-			return "", "", NarrowResult{}, err
+			return "", "", NarrowResult{}, discardCarried(ctx, log, dst, oldHandle, newHandle, imageDigest, appID, err)
 		}
 		return hexKey, origin, NarrowResult{Reason: "the vaults refused the narrowed create"}, nil
 	}
@@ -205,8 +216,7 @@ func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, new
 	// landing meanwhile (a retire or revoke) would be lost on the new
 	// generation, so the renewal is then not reported done.
 	if err := check.run(ctx); err != nil {
-		staleGeneration(log, oldHandle, newHandle, dst, err)
-		return "", "", NarrowResult{}, err
+		return "", "", NarrowResult{}, discardCarried(ctx, log, dst, oldHandle, newHandle, imageDigest, appID, err)
 	}
 	if narrowed && existed {
 		return hexKey, origin, NarrowResult{Reason: "the new generation already existed"}, nil
@@ -265,7 +275,7 @@ func planRenewal(ctx context.Context, log *zap.Logger, src, dst Config, oldHandl
 		plan, check, err := planCarry(ctx, log, src, dst, oldHandle, imageDigest, appID, true)
 		return plan, check, NarrowResult{Reason: "the grant's policy would not keep this app's key open to it"}, err
 	}
-	got, err := readCarried(ctx, src, p.srcOpts, oldHandle, p.source.billingID)
+	got, states, err := readSource(ctx, src, p.srcOpts, oldHandle, p.source.billingID)
 	if err != nil {
 		return nil, nil, NarrowResult{}, err
 	}
@@ -273,7 +283,7 @@ func planRenewal(ctx context.Context, log *zap.Logger, src, dst Config, oldHandl
 	if err != nil {
 		return nil, nil, NarrowResult{}, err
 	}
-	check, err := recheckSource(src, p.srcOpts, oldHandle, got)
+	check, err := freezeSource(ctx, log, src, p.srcOpts, oldHandle, states)
 	if err != nil {
 		return nil, nil, NarrowResult{}, err
 	}
@@ -300,8 +310,7 @@ func Rotate(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, ne
 		return "", "", false, err
 	}
 	if err := check.run(ctx); err != nil {
-		staleGeneration(log, oldHandle, newHandle, dst, err)
-		return "", "", false, err
+		return "", "", false, discardCarried(ctx, log, dst, oldHandle, newHandle, imageDigest, appID, err)
 	}
 	return hexKey, origin, existed, nil
 }
@@ -332,7 +341,7 @@ func planCarry(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle 
 			return &vault.Renewal{Predecessor: oldHandle}, nil
 		}, nil, nil
 	}
-	got, err := readCarried(ctx, src, p.srcOpts, oldHandle, billing)
+	got, states, err := readSource(ctx, src, p.srcOpts, oldHandle, billing)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -340,26 +349,11 @@ func planCarry(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle 
 	if err != nil {
 		return nil, nil, err
 	}
-	check, err := recheckSource(src, p.srcOpts, oldHandle, got)
+	check, err := freezeSource(ctx, log, src, p.srcOpts, oldHandle, states)
 	if err != nil {
 		return nil, nil, err
 	}
 	return plan, check, nil
-}
-
-// staleGeneration logs, at error level, a target generation written with a
-// source policy that changed meanwhile. It carries the OLDER policy: if the
-// change was a retire or revoke, the retired image could still read it on the
-// target group by naming its handle. It must be deleted; until the runtime
-// can delete it itself (the vaults' carry freeze), an operator does, from this
-// line.
-func staleGeneration(log *zap.Logger, oldHandle, newHandle string, dst Config, err error) {
-	if log == nil {
-		return
-	}
-	log.Error("STALE KEY GENERATION: written with a source policy that changed during the move; it carries the older policy and must be deleted on the target group",
-		zap.String("stale_handle", newHandle), zap.String("source_handle", oldHandle),
-		zap.Strings("target_endpoints", dst.Endpoints), zap.Error(err))
 }
 
 // sourceCheck re-reads the source's policy once the target is written; nil
@@ -373,31 +367,125 @@ func (c sourceCheck) run(ctx context.Context) error {
 	return c(ctx)
 }
 
-// recheckSource returns the check that the policy got carried is still the
-// source's: a promote, retire or revoke landing between the read and the
-// target's create would otherwise be lost on the new generation (a lost
-// retire or revoke widens it). If the source moved, the renewal fails and is
-// never reported as moved; the new generation is left for the platform to
-// renew again from a fresh read.
-func recheckSource(src Config, opts vault.DialOptions, handle string, got carried) (sourceCheck, error) {
-	want, err := vault.PolicyDigestJSON(got.policy)
-	if err != nil {
-		return nil, fmt.Errorf("vaultkey: digest of the carried policy of %q: %w", handle, err)
+// carryFreezeSeconds is how long a source key is frozen against widening
+// changes while it is carried (the vaults cap it at 600).
+const carryFreezeSeconds = 600
+
+// freezeSource freezes handle on every source member at the version read, then
+// returns the check that the policy each member holds is still the one read,
+// once the target is written. A member on a build without FreezeForCarry
+// answers ErrUnexpectedResponse: the carry then runs unfrozen on it, relying on
+// the check and the discard. Any other refusal (the version moved, a freeze
+// already holds, the hourly limit, an error) fails before anything is written.
+func freezeSource(ctx context.Context, log *zap.Logger, src Config, opts vault.DialOptions, handle string, read []vault.SourceState) (sourceCheck, error) {
+	if len(read) != len(src.Endpoints) {
+		return nil, fmt.Errorf("vaultkey: %d source states for %d members of %q", len(read), len(src.Endpoints), handle)
+	}
+	for i, ep := range src.Endpoints {
+		if err := freezeOn(ctx, ep, opts, handle, read[i].Version); err != nil {
+			if errors.Is(err, vault.ErrUnexpectedResponse) {
+				if log != nil {
+					log.Warn("carry ran unfrozen: the source vault runs a build without FreezeForCarry", zap.String("vault", ep), zap.String("handle", handle))
+				}
+				continue
+			}
+			return nil, fmt.Errorf("vaultkey: source vault %s refused to freeze %q for the carry: %w", ep, handle, err)
+		}
 	}
 	return func(ctx context.Context) error {
-		now, err := readCarried(ctx, src, opts, handle, got.billingID)
+		_, after, err := readSource(ctx, src, opts, handle, "")
 		if err != nil {
 			return fmt.Errorf("vaultkey: the policy of %q could not be read again after the new generation was written, so the renewal is not reported done: %w", handle, err)
 		}
-		d, err := vault.PolicyDigestJSON(now.policy)
-		if err != nil {
-			return fmt.Errorf("vaultkey: digest of the policy of %q read again: %w", handle, err)
-		}
-		if d != want || now.policyVersion != got.policyVersion {
-			return fmt.Errorf("vaultkey: the policy of %q changed during the renewal (version %d, now %d): the new generation carries the older policy, so the renewal is not reported done; renew again from a fresh read", handle, got.policyVersion, now.policyVersion)
+		if err := vault.SourceUnchanged(read, after); err != nil {
+			return fmt.Errorf("vaultkey: the policy of %q changed during the renewal (version %d, now %d): the new generation carries the older policy, so the renewal is not reported done; renew again from a fresh read: %w", handle, read[0].Version, after[0].Version, err)
 		}
 		return nil
 	}, nil
+}
+
+func freezeOn(ctx context.Context, endpoint string, opts vault.DialOptions, handle string, version uint32) error {
+	c, err := dial(ctx, endpoint, opts)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	_, _, err = c.FreezeForCarry(ctx, handle, version, carryFreezeSeconds)
+	return err
+}
+
+// StaleGenerationError is a carried generation written with a source policy
+// that changed during the move, which some target members did not discard: it
+// carries the OLDER policy, so if the change was a retire or revoke, the
+// retired image could still read it there by naming its handle. The runtime
+// records it (stale_key_generations) until every listed member answers it
+// absent.
+type StaleGenerationError struct {
+	StaleHandle  string
+	SourceHandle string
+	Members      []string // target endpoints still holding it
+	At           time.Time
+	Cause        error
+	// Who can re-check it: the target group and the identity that wrote it.
+	VaultMrenclave    string
+	AttestationServer string
+	ImageDigest       []byte
+	AppID             []byte
+}
+
+func (e *StaleGenerationError) Error() string {
+	return fmt.Sprintf("%v; the new generation %q could not be discarded on %d target vaults (%s) and is recorded as stale", e.Cause, e.StaleHandle, len(e.Members), strings.Join(e.Members, ", "))
+}
+
+func (e *StaleGenerationError) Unwrap() error { return e.Cause }
+
+// discardCarried discards newHandle, written with a source policy that
+// changed meanwhile, on every target member, and returns the error the
+// renewal fails with: cause alone when every member discarded it, or a
+// *StaleGenerationError naming the members that did not.
+func discardCarried(ctx context.Context, log *zap.Logger, dst Config, oldHandle, newHandle string, imageDigest, appID []byte, cause error) error {
+	left := discardOn(ctx, log, dst, newHandle, imageDigest, appID)
+	if len(left) == 0 {
+		if log != nil {
+			log.Warn("carried generation discarded: the source policy changed during the move", zap.String("handle", newHandle), zap.String("source_handle", oldHandle))
+		}
+		return cause
+	}
+	if log != nil {
+		log.Error("STALE KEY GENERATION: written with a source policy that changed during the move; it carries the older policy and must be deleted on the target group",
+			zap.String("stale_handle", newHandle), zap.String("source_handle", oldHandle),
+			zap.Strings("target_endpoints", left), zap.Error(cause))
+	}
+	return &StaleGenerationError{StaleHandle: newHandle, SourceHandle: oldHandle, Members: left, At: time.Now().UTC(), Cause: cause,
+		VaultMrenclave: dst.MrenclaveHex, AttestationServer: dst.AttestationServerURL, ImageDigest: imageDigest, AppID: appID}
+}
+
+// discardOn asks every member of dst to discard handle and returns the
+// endpoints that did not (refused, unreachable, or no session).
+func discardOn(ctx context.Context, log *zap.Logger, dst Config, handle string, imageDigest, appID []byte) []string {
+	opts, err := optsFor(ctx, dst, imageDigest, appID)
+	if err != nil {
+		return append([]string(nil), dst.Endpoints...)
+	}
+	var left []string
+	for _, ep := range dst.Endpoints {
+		if err := discardAt(ctx, ep, opts, handle); err != nil {
+			if log != nil {
+				log.Warn("carried generation not discarded", zap.String("vault", ep), zap.String("handle", handle), zap.Error(err))
+			}
+			left = append(left, ep)
+		}
+	}
+	return left
+}
+
+func discardAt(ctx context.Context, endpoint string, opts vault.DialOptions, handle string) error {
+	c, err := dial(ctx, endpoint, opts)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	return c.DiscardCarry(ctx, handle)
 }
 
 // carriedPlan creates the next key with got (the policy, its version and the

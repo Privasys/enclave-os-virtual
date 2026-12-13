@@ -197,7 +197,7 @@ func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle s
 			return nil, nil, fmt.Errorf("vaultkey: with members gone the target must be another group; member %s is in both", m)
 		}
 	}
-	got, err := readCarried(ctx, left, p.srcOpts, oldHandle, p.source.billingID)
+	got, states, err := readSource(ctx, left, p.srcOpts, oldHandle, p.source.billingID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -244,7 +244,7 @@ func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle s
 	if err != nil {
 		return nil, nil, err
 	}
-	check, err := recheckSource(left, p.srcOpts, oldHandle, got)
+	check, err := freezeSource(ctx, log, left, p.srcOpts, oldHandle, states)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -62,6 +62,7 @@ import (
 	"github.com/Privasys/enclave-os-virtual/internal/network"
 	"github.com/Privasys/enclave-os-virtual/internal/oids"
 	"github.com/Privasys/enclave-os-virtual/internal/sessionrelay"
+	"github.com/Privasys/enclave-os-virtual/internal/stalekeys"
 	"github.com/Privasys/enclave-os-virtual/internal/tpm"
 	"github.com/Privasys/enclave-os-virtual/internal/trustedtime"
 	"github.com/Privasys/enclave-os-virtual/internal/ttlmap"
@@ -77,6 +78,10 @@ import (
 type Config struct {
 	// ContainerdSocket is the containerd socket path (default: /run/containerd/containerd.sock).
 	ContainerdSocket string
+
+	// StaleKeys records carried key generations a failed move could not
+	// discard (internal/stalekeys); nil records nothing.
+	StaleKeys *stalekeys.Store
 
 	// CaddyAdminAddr is the Caddy admin API address (e.g. "localhost:2019"
 	// or "unix//run/caddy/admin.sock").
@@ -2707,6 +2712,7 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		// vaults that hold the old key and carried to the new one.
 		newDEK, newOrigin, _, err := vaultkey.Rotate(ctx, l.log, oldCfg, newCfg, req.OldHandle, req.NewHandle, req.NewKeyCreationGrant, digest, appID)
 		if err != nil {
+			l.recordStale(err)
 			return fmt.Errorf("launcher: rotate add: provision new key: %w", err)
 		}
 		if err := l.volMgr.AddKey(req.Name, oldDEK, newDEK); err != nil {
@@ -2808,6 +2814,7 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		// comparison below checks either way.
 		newHex, newOrigin, narrowed, err := renewFn(ctx, l.log, oldCfg, newCfg, req.OldHandle, req.NewHandle, req.NewKeyCreationGrant, oldDEK, digest, appID, req.Narrow)
 		if err != nil {
+			l.recordStale(err)
 			return fmt.Errorf("launcher: renew: create the new generation: %w", err)
 		}
 		if req.Narrowed != nil {

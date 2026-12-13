@@ -72,6 +72,7 @@ import (
 	"github.com/Privasys/enclave-os-virtual/internal/launcher"
 	"github.com/Privasys/enclave-os-virtual/internal/network"
 	"github.com/Privasys/enclave-os-virtual/internal/sessionrelay"
+	"github.com/Privasys/enclave-os-virtual/internal/stalekeys"
 	"github.com/Privasys/enclave-os-virtual/internal/trustedtime"
 	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
 	"github.com/Privasys/enclave-os-virtual/pkg/routeauth"
@@ -135,6 +136,11 @@ func init() {
 
 // Config holds the management API server configuration.
 type Config struct {
+	// StaleKeys is the persisted list of carried key generations a failed
+	// move could not discard, served on GET /api/v1/key-health; nil means
+	// the list could not be read, and the route says so.
+	StaleKeys *stalekeys.Store
+
 	// Addr is the listen address (default "localhost:9443").
 	// The server listens on plain HTTP — TLS is handled by Caddy.
 	Addr string
@@ -602,6 +608,7 @@ func (s *Server) handler() http.Handler {
 	// Monitoring endpoints (require monitoring or manager role).
 	mux.HandleFunc("GET /readyz", s.requireAuth(s.handleReadyz))
 	mux.HandleFunc("GET /api/v1/status", s.requireAuth(s.handleStatus))
+	mux.HandleFunc("GET /api/v1/key-health", s.requireAuth(s.handleKeyHealth))
 	// Per-call API-fee events (x-privasys.price) for the management-service
 	// pull path; the puller keeps its own seq cursor (see apifee.go).
 	mux.HandleFunc("GET /api/v1/api-fees", s.requireAuth(s.handleAPIFees))

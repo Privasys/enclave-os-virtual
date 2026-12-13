@@ -93,17 +93,108 @@ func TestRenewSucceedsWhenTheSourceIsUnchanged(t *testing.T) {
 	}
 }
 
-// The stale generation is logged at error level with its handle, so it can be
-// deleted by hand until the runtime can discard it itself.
-func TestStaleGenerationIsLoggedAtError(t *testing.T) {
-	moveFleet(t, true)
+// A source change during the move: the target generation is discarded on
+// every target member, and the renewal fails without a stale entry.
+func TestSourceMovedDiscardsTheTarget(t *testing.T) {
+	vs := moveFleet(t, true)
+	_, _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b", "c"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false)
+	var stale *StaleGenerationError
+	if err == nil || errors.As(err, &stale) {
+		t.Fatalf("err = %v", err)
+	}
+	for _, ep := range []string{"x", "y"} {
+		if !vs[ep].discarded["k/v2"] {
+			t.Errorf("%s: not discarded", ep)
+		}
+	}
+}
+
+// A target member that refuses the discard: the error names it as stale, and
+// the line is logged at error level.
+func TestUndiscardedTargetIsStale(t *testing.T) {
+	vs := moveFleet(t, true)
+	vs["y"].discardErr = &vault.ErrVaultError{Message: "the key was used"}
 	core, logs := observer.New(zap.ErrorLevel)
 	_, _, _, err := Renew(context.Background(), zap.New(core), cfgOf("a", "b", "c"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false)
-	if err == nil {
-		t.Fatal("renewal reported done")
+	var stale *StaleGenerationError
+	if !errors.As(err, &stale) || stale.StaleHandle != "k/v2" || stale.SourceHandle != "k/v1" || len(stale.Members) != 1 || stale.Members[0] != "y" {
+		t.Fatalf("err = %v (%+v)", err, stale)
+	}
+	if !strings.Contains(err.Error(), "changed during the renewal") {
+		t.Fatalf("cause lost: %v", err)
 	}
 	got := logs.FilterMessageSnippet("STALE KEY GENERATION").All()
 	if len(got) != 1 || got[0].ContextMap()["stale_handle"] != "k/v2" {
 		t.Fatalf("logs: %+v", logs.All())
+	}
+}
+
+// Every source member is frozen at the version read before the target is
+// written.
+func TestSourceIsFrozenBeforeTheWrite(t *testing.T) {
+	vs := moveFleet(t, false)
+	if _, _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b", "c"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, ep := range []string{"a", "b", "c"} {
+		if vs[ep].frozen["k/v1"] != 7 {
+			t.Errorf("%s: frozen %v", ep, vs[ep].frozen)
+		}
+	}
+}
+
+// A freeze refusal fails the move before anything is written.
+func TestFreezeRefusedWritesNothing(t *testing.T) {
+	vs := moveFleet(t, false)
+	vs["b"].freezeErr = &vault.ErrVaultError{Message: "a freeze already holds"}
+	_, _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b", "c"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "refused to freeze") {
+		t.Fatalf("err = %v", err)
+	}
+	for _, ep := range []string{"x", "y"} {
+		if _, ok := vs[ep].created["k/v2"]; ok {
+			t.Errorf("%s: written", ep)
+		}
+	}
+}
+
+// A source member on a build without the freeze: the carry runs unfrozen,
+// says so at warn level, and completes.
+func TestOldSourceBuildRunsUnfrozen(t *testing.T) {
+	vs := moveFleet(t, false)
+	vs["a"].oldBuild = true
+	core, logs := observer.New(zap.WarnLevel)
+	if _, _, _, err := Renew(context.Background(), zap.New(core), cfgOf("a", "b", "c"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(logs.FilterMessageSnippet("carry ran unfrozen").All()) != 1 {
+		t.Fatalf("logs: %+v", logs.All())
+	}
+	if _, ok := vs["x"].created["k/v2"]; !ok {
+		t.Fatal("not written")
+	}
+}
+
+// The re-check keeps a member until it answers the stale handle absent or
+// deleted, and retries the discard while asked to.
+func TestStaleRemaining(t *testing.T) {
+	vs := map[string]*fakeVault{"x": {member: "n1"}, "y": {member: "n2"}}
+	fleet(t, vs)
+	vs["y"].created["k/v2"] = nil
+	vs["y"].discardErr = &vault.ErrVaultError{Message: "too old"}
+	if left := StaleRemaining(context.Background(), zap.NewNop(), cfgOf("x", "y"), "k/v2", nil, nil, true); len(left) != 1 || left[0] != "y" {
+		t.Fatalf("left = %v", left)
+	}
+	vs["y"].discardErr = nil
+	if left := StaleRemaining(context.Background(), zap.NewNop(), cfgOf("x", "y"), "k/v2", nil, nil, true); len(left) != 0 {
+		t.Fatalf("after a discard: left = %v", left)
+	}
+	vs["y"].created["k/v2"] = nil
+	if left := StaleRemaining(context.Background(), zap.NewNop(), cfgOf("x", "y"), "k/v2", nil, nil, false); len(left) != 1 {
+		t.Fatalf("no discard asked, still held: left = %v", left)
+	}
+	// Presence is asked without key material: no share is ever exported.
+	if vs["x"].exports+vs["y"].exports != 0 {
+		t.Fatalf("shares exported for a presence check: %d", vs["x"].exports+vs["y"].exports)
 	}
 }

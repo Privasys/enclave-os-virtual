@@ -37,11 +37,18 @@ type fakeVault struct {
 	caps            []string          // capabilities GetVaultIdentity lists
 	refuseNarrow    bool              // CreateKeyRenewal refuses a narrowed create
 	renewedFrom     map[string]string // GetKeyInfo's RenewedInPlaceFrom per handle
+	oldBuild        bool              // FreezeForCarry answers like a build without it
+	freezeErr       error             // FreezeForCarry refuses with this, when set
+	frozen          map[string]uint32 // handle → version frozen at
+	discardErr      error             // DiscardCarry refuses with this, when set
+	discarded       map[string]bool
+	exports         int // ExportKey calls answered
 }
 
 type fakeConn struct{ v *fakeVault }
 
 func (c fakeConn) ExportKey(_ context.Context, handle string) ([]byte, error) {
+	c.v.exports++
 	if s, ok := c.v.shares[handle]; ok && !c.v.deleted[handle] {
 		return s, nil
 	}
@@ -100,6 +107,7 @@ func (c fakeConn) GetKeyInfo(_ context.Context, handle string) (vault.KeyInfo, e
 	}
 	return vault.KeyInfo{Handle: handle, KeyType: kt, Exportable: !c.v.notExportable, RenewedInPlaceFrom: c.v.renewedFrom[handle]}, nil
 }
+
 // RetireKey applies the vault's member rule: in place (successor held here)
 // this vault must be among the successor's members, on a move it must not.
 func (c fakeConn) RetireKey(_ context.Context, handle, successor string, members []string) (bool, error) {
@@ -123,6 +131,31 @@ func (c fakeConn) RetireKey(_ context.Context, handle, successor string, members
 	return true, nil
 }
 func (c fakeConn) Close() error { return nil }
+func (c fakeConn) FreezeForCarry(_ context.Context, handle string, version uint32, seconds uint64) (uint32, uint64, error) {
+	if c.v.oldBuild {
+		return 0, 0, vault.ErrUnexpectedResponse
+	}
+	if c.v.freezeErr != nil {
+		return 0, 0, c.v.freezeErr
+	}
+	if c.v.frozen == nil {
+		c.v.frozen = map[string]uint32{}
+	}
+	c.v.frozen[handle] = version
+	return version, seconds, nil
+}
+func (c fakeConn) DiscardCarry(_ context.Context, handle string) error {
+	if c.v.discardErr != nil {
+		return c.v.discardErr
+	}
+	if c.v.discarded == nil {
+		c.v.discarded = map[string]bool{}
+	}
+	c.v.discarded[handle] = true
+	delete(c.v.shares, handle)
+	delete(c.v.created, handle)
+	return nil
+}
 
 // fleet installs fake vaults behind dial for the test.
 func fleet(t *testing.T, vaults map[string]*fakeVault) {

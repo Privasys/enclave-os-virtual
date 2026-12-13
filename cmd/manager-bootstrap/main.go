@@ -30,6 +30,7 @@ import (
 	"github.com/Privasys/enclave-os-virtual/internal/bootstrap"
 	"github.com/Privasys/enclave-os-virtual/internal/managerenv"
 	"github.com/Privasys/enclave-os-virtual/internal/roots"
+	"github.com/Privasys/enclave-os-virtual/internal/stalekeys"
 )
 
 func main() {
@@ -127,6 +128,13 @@ func main() {
 			os.Exit(1)
 		}
 		if err := bootstrap.RotateDataDEK(ctx, log, cfg, device, b); err != nil {
+			// A generation the failed rotation could not discard stays listed
+			// for the manager's re-check and the monitor.
+			if store, serr := stalekeys.Open(stalekeys.Path); serr == nil {
+				if _, rerr := store.Record(err); rerr != nil {
+					fmt.Fprintf(os.Stderr, "manager-bootstrap: recording a stale key generation: %v\n", rerr)
+				}
+			}
 			fmt.Fprintf(os.Stderr, "manager-bootstrap: %v\n", err)
 			os.Exit(1)
 		}

@@ -650,6 +650,8 @@ type vaultConn interface {
 	GetVaultIdentity(ctx context.Context) (vault.VaultIdentity, error)
 	GetKeyInfo(ctx context.Context, handle string) (vault.KeyInfo, error)
 	RetireKey(ctx context.Context, handle, successor string, successorMembers []string) (bool, error)
+	FreezeForCarry(ctx context.Context, handle string, policyVersion uint32, seconds uint64) (uint32, uint64, error)
+	DiscardCarry(ctx context.Context, handle string) error
 	Close() error
 }
 

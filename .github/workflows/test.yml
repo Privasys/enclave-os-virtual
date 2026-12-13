@@ -30,7 +30,7 @@ permissions:
 # together.
 env:
   RA_TLS_CLIENTS_REF: 82b26eeb7f8bc9427ac9c77a1c7932bf32c37cb7
-  VAULTS_CLIENT_REF: f27f38cc46685303bd45e8a367bf6d83817434e7
+  VAULTS_CLIENT_REF: b8e71fde2ca510f620a0d402b2f8abf611474f15
 
 jobs:
   test:
