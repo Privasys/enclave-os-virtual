@@ -289,6 +289,15 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 	// and failed to mount — for the rest of the app's life. No LUKS header means
 	// nothing was ever encrypted here, so formatting cannot lose data.
 	lvFormatted := lvExisted && isLuks(lvPath)
+	// A key generated just now can never open a header that already exists:
+	// that header holds someone's data (an earlier app of the same name, or
+	// this app's last generation). Refuse before touching it or any mapping
+	// open on it, so a same-name app never mounts another's data.
+	if keyOrigin == "generated" && lvFormatted {
+		m.log.Error("an encrypted volume already exists under this name and the key was generated just now — refusing to open or reuse it",
+			zap.String("container", name), zap.String("lv", lvName))
+		return nil, fmt.Errorf("volume: %q already has an encrypted volume, and a freshly generated key cannot be its key; the volume is left as it is (delete it via the volumes API to discard it)", name)
+	}
 	if lvExisted && !lvFormatted {
 		m.log.Warn("LV exists but carries no LUKS header (reserved, or a previous create was interrupted before luksFormat) — formatting it now",
 			zap.String("container", name), zap.String("lv", lvName))
@@ -345,13 +354,13 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 	mapperExisted := false
 	if _, err := os.Stat(mapperPath); err == nil {
 		mapperExisted = true
-		// An open volume is reused only with a key that opens its header: a
-		// key from another group or generation would otherwise look healthy
-		// on the open mapping and be lost at the next reboot.
-		if keyOrigin != "generated" {
-			if err := testKey(lvPath, key); err != nil {
-				return nil, fmt.Errorf("volume: %q is open, and this key does not open its header; the volume is left as it is: %w", name, err)
-			}
+		// An open volume is reused only with a key that opens its header,
+		// whatever the key's origin: a key from another app, group or
+		// generation would otherwise mount data it cannot open. The mapping is
+		// left open, never mounted: it may be in use, and closing it loses
+		// nothing that refusing does not already protect.
+		if err := testKey(lvPath, key); err != nil {
+			return nil, fmt.Errorf("volume: %q is open, and this key does not open its header; the volume is left as it is: %w", name, err)
 		}
 		m.log.Info("LUKS mapper already open — reusing", zap.String("mapper", mapperName))
 	} else {
