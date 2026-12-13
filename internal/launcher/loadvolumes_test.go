@@ -40,3 +40,25 @@ func TestLoadRefusesHostVolumes(t *testing.T) {
 		t.Fatalf("no volumes: %v", err)
 	}
 }
+
+// A name that is not a containerd identifier is refused by Validate, so by
+// Load (route and boot replay), before a container id, LV, mapper or mount
+// path is built from it.
+func TestLoadRefusesBadNames(t *testing.T) {
+	base := LoadRequest{Image: "example.invalid/x@sha256:" + strings.Repeat("0", 64), Port: 10001}
+	l := New(Config{}, zap.NewNop())
+	for _, name := range []string{"", "../../data", "a/b", ".hidden", strings.Repeat("a", 77)} {
+		req := base
+		req.Name = name
+		if err := req.Validate(); err == nil {
+			t.Errorf("Validate %q accepted", name)
+		}
+		if _, err := l.Load(context.Background(), req); err == nil || !strings.Contains(err.Error(), "invalid load request") {
+			t.Errorf("Load %q: %v; want the refusal before anything else", name, err)
+		}
+	}
+	base.Name = "globaml-coordinator"
+	if err := base.Validate(); err != nil {
+		t.Fatalf("a good name: %v", err)
+	}
+}

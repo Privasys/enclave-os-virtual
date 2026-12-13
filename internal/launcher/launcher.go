@@ -421,6 +421,11 @@ func (r *LoadRequest) Validate() error {
 	if r.Name == "" {
 		return fmt.Errorf("name is required")
 	}
+	// The name builds the container id, the volume's LV and mapper names and
+	// its mount path: refused here, before any of them exists.
+	if err := volume.ValidName(r.Name); err != nil {
+		return err
+	}
 	if r.Resources != nil {
 		if r.Resources.VCPUs < 0 || r.Resources.MemoryMB < 0 {
 			return fmt.Errorf("resources must be non-negative (vcpus=%d, memory_mb=%d)",

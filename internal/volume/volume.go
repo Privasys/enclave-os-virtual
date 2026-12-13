@@ -138,6 +138,9 @@ func (m *Manager) lvremoveAudit(lvPath string) {
 // decision on whether the LV carries a LUKS header, not on whether it exists, so
 // the next attempt formats it in place.
 func (m *Manager) Reserve(name, size string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	if size == "" {
 		size = DefaultSize
 	}
@@ -163,6 +166,9 @@ func (m *Manager) Reserve(name, size string) error {
 
 // Exists reports whether the container has a volume (LV) on this host.
 func (m *Manager) Exists(name string) bool {
+	if ValidName(name) != nil {
+		return false
+	}
 	_, err := os.Stat("/dev/" + VGName + "/vol-" + name)
 	return err == nil
 }
@@ -220,6 +226,9 @@ func hasExt4Magic(head []byte) bool {
 // would silently mask data loss. Pass false on a first deploy (key freshly
 // created), where a fresh volume is correct.
 func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeInfo, error) {
+	if err := ValidName(name); err != nil {
+		return nil, err
+	}
 	if size == "" {
 		size = DefaultSize
 	}
@@ -557,6 +566,9 @@ func isMountpoint(path string) bool {
 // Close unmounts and locks a container's encrypted volume without
 // removing the LV.  This is used during container unload.
 func (m *Manager) Close(name string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	mountPath := MountBase + "/" + name
 	mapperName := "container-" + name
 
@@ -588,6 +600,9 @@ func (m *Manager) Close(name string) error {
 // Remove closes and destroys a container's encrypted volume completely.
 // The LV is removed — all data is permanently lost.
 func (m *Manager) Remove(name string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	// Idempotent: an already-absent LV is the desired end state, not an error
 	// (the platform retries volume deletion after partial failures, and a
 	// retry must converge instead of failing on "Failed to find logical
@@ -849,6 +864,9 @@ func firstLine(s string) string {
 // converge on the next attach (they need the key, which only exists while the
 // container is loaded).
 func (m *Manager) Resize(name, size string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	lvName := "vol-" + name
 	lvPath := "/dev/" + VGName + "/" + lvName
 	mapperName := "container-" + name
@@ -956,6 +974,9 @@ func (m *Manager) List() ([]Usage, error) {
 // verbatim (no newline stripping — matching how the volume was formatted from
 // stdin in Create).
 func (m *Manager) AddKey(name, existingKey, newKey string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	lvPath := "/dev/" + VGName + "/vol-" + name
 	if _, err := os.Stat(lvPath); err != nil {
 		return fmt.Errorf("volume: AddKey: LV %s not present: %w", lvPath, err)
@@ -973,6 +994,9 @@ func (m *Manager) AddKey(name, existingKey, newKey string) error {
 // RemoveKey kills the LUKS keyslot that `key` unlocks on the container's
 // volume. Used to retire the old key after AddKey + the pointer advance.
 func (m *Manager) RemoveKey(name, key string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	lvPath := "/dev/" + VGName + "/vol-" + name
 	if _, err := os.Stat(lvPath); err != nil {
 		return fmt.Errorf("volume: RemoveKey: LV %s not present: %w", lvPath, err)
@@ -987,6 +1011,9 @@ func (m *Manager) RemoveKey(name, key string) error {
 // leaves the volume openable (see the key-rotation design). Rekey is the
 // single-call convenience for tests and for callers that own both ends.
 func (m *Manager) Rekey(name, oldKey, newKey string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	if err := m.AddKey(name, oldKey, newKey); err != nil {
 		return fmt.Errorf("volume: rekey add: %w", err)
 	}
@@ -1177,6 +1204,9 @@ func testKey(lvPath, key string) error {
 
 // IsOpen reports whether a container's volume is open (its mapping exists).
 func (m *Manager) IsOpen(name string) bool {
+	if ValidName(name) != nil {
+		return false
+	}
 	_, err := os.Stat("/dev/mapper/container-" + name)
 	return err == nil
 }
@@ -1184,6 +1214,9 @@ func (m *Manager) IsOpen(name string) bool {
 // TestKey reports whether key opens the header of a container's volume,
 // without opening or changing anything.
 func (m *Manager) TestKey(name, key string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	lvPath := "/dev/" + VGName + "/vol-" + name
 	if !isLuks(lvPath) {
 		return fmt.Errorf("volume: %q has no LUKS header to test", name)
@@ -1196,6 +1229,9 @@ func (m *Manager) TestKey(name, key string) error {
 // be rebuilt from its group. A later load reuses the open volume after
 // testing its key against the header (Create); Remove still deletes it.
 func (m *Manager) Release(name string) error {
+	if err := ValidName(name); err != nil {
+		return err
+	}
 	mountPath := MountBase + "/" + name
 	viewPath := HolderViewBase + "/" + name
 	if err := run("umount", "-l", viewPath); err == nil {

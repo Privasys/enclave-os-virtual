@@ -50,6 +50,9 @@ func snapshotNames(name string) (lvName, lvPath, mapperName, mountPath string) {
 // key is the volume's LUKS passphrase (the vault DEK). The snapshot carries the
 // origin's LUKS header, so the same key opens it.
 func (m *Manager) OpenSnapshot(name, key string) (*Snapshot, error) {
+	if err := ValidName(name); err != nil {
+		return nil, err
+	}
 	originLV := "/dev/" + VGName + "/vol-" + name
 	if _, err := os.Stat(originLV); err != nil {
 		return nil, fmt.Errorf("volume: %q has no LV on this host", name)
