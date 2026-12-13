@@ -159,16 +159,16 @@ func askGone(ctx context.Context, endpoint string, opts vault.DialOptions, handl
 
 // planGone is planCarry for a source with members gone: the policy is read
 // from the members left and carried to a target outside the source group.
-func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle string, imageDigest, appID []byte, renew bool) (renewalFor, error) {
+func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle string, imageDigest, appID []byte, renew bool) (renewalFor, sourceCheck, error) {
 	left, gone, err := splitGone(src)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	log.Warn("moving a key off a group with members gone",
 		zap.String("handle", oldHandle), zap.Strings("gone", gone), zap.Strings("left", left.Endpoints))
 	need := goneThreshold(src)
 	if len(left.Endpoints) < need {
-		return nil, fmt.Errorf("vaultkey: %d members left, the group needs %d", len(left.Endpoints), need)
+		return nil, nil, fmt.Errorf("vaultkey: %d members left, the group needs %d", len(left.Endpoints), need)
 	}
 	// A move only: nothing of the source group, gone members included, may
 	// be part of the target. Checked before anything is dialled.
@@ -179,27 +179,27 @@ func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle s
 	}
 	for _, ep := range dst.Endpoints {
 		if n, err := normEndpoint(ep); err != nil || srcEnds[n] {
-			return nil, fmt.Errorf("vaultkey: with members gone the target must be another group; %s is in the source group", ep)
+			return nil, nil, fmt.Errorf("vaultkey: with members gone the target must be another group; %s is in the source group", ep)
 		}
 	}
 	p, err := newRenewalPair(ctx, left, dst, imageDigest, appID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := p.identify(ctx, left, dst); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(p.source.members) < need {
-		return nil, fmt.Errorf("vaultkey: %d distinct members left, the group needs %d", len(p.source.members), need)
+		return nil, nil, fmt.Errorf("vaultkey: %d distinct members left, the group needs %d", len(p.source.members), need)
 	}
 	for _, m := range p.target.members {
 		if slices.Contains(p.source.members, m) {
-			return nil, fmt.Errorf("vaultkey: with members gone the target must be another group; member %s is in both", m)
+			return nil, nil, fmt.Errorf("vaultkey: with members gone the target must be another group; member %s is in both", m)
 		}
 	}
 	got, err := readCarried(ctx, left, p.srcOpts, oldHandle, p.source.billingID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Destroyed marks, checked against the owner the key's policy names (read
 	// just now from every member left), then the majority over the members
@@ -208,7 +208,7 @@ func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle s
 	if len(src.Destroyed) > 0 {
 		owner, err := ownerOf(got.policy)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		srcEnds, goneSet := map[string]bool{}, map[string]bool{}
 		for _, ep := range src.Endpoints {
@@ -220,7 +220,7 @@ func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle s
 			goneSet[n] = true
 		}
 		if destroyed, err = verifyDestroyed(src.Destroyed, src.VerifyMark, owner, srcEnds, goneSet); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, d := range destroyed {
 			log.Warn("member counted as destroyed, per its owner's signed mark",
@@ -228,7 +228,7 @@ func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle s
 				zap.String("group", d.groupID), zap.String("evidence", d.evidence))
 		}
 		if err := checkMajority(len(p.source.members), len(src.Endpoints), len(destroyed)); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	for _, ep := range gone {
@@ -237,8 +237,16 @@ func planGone(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle s
 		log.Warn("gone member asked", zap.String("handle", oldHandle), zap.String("endpoint", ep),
 			zap.String("answer", answer), zap.Bool("counts_as_empty", ok))
 		if !ok {
-			return nil, fmt.Errorf("vaultkey: %s was named gone but %s; the move is stopped", ep, answer)
+			return nil, nil, fmt.Errorf("vaultkey: %s was named gone but %s; the move is stopped", ep, answer)
 		}
 	}
-	return carriedPlan(oldHandle, got, p.target, renew)
+	plan, err := carriedPlan(oldHandle, got, p.target, renew)
+	if err != nil {
+		return nil, nil, err
+	}
+	check, err := recheckSource(left, p.srcOpts, oldHandle, got)
+	if err != nil {
+		return nil, nil, err
+	}
+	return plan, check, nil
 }
