@@ -29,6 +29,7 @@ import (
 
 	"github.com/Privasys/enclave-os-virtual/internal/auth"
 	"github.com/Privasys/enclave-os-virtual/internal/enclaveauth"
+	"github.com/Privasys/enclave-os-virtual/internal/fileperm"
 	"github.com/Privasys/enclave-os-virtual/internal/launcher"
 	"github.com/Privasys/enclave-os-virtual/internal/manager"
 	"github.com/Privasys/enclave-os-virtual/internal/mgrname"
@@ -157,6 +158,21 @@ func runServe(args []string) error {
 	// The per-machine settings come from manager.env, read as data with each
 	// key's own grammar: never sourced by a shell, never put in an
 	// environment.
+	// Secrets on /data are the owner's only (manager.env holds the enclave
+	// token, ca.key the issuing CA key): a file written before the runtime
+	// wrote them 0600 is fixed in place, with one warning.
+	for _, p := range []string{*envFile, *caKeyPath} {
+		if p == "" {
+			continue
+		}
+		old, changed, err := fileperm.Tighten(p)
+		if err != nil {
+			return fmt.Errorf("secret file %s: %w", p, err)
+		}
+		if changed {
+			fmt.Fprintf(os.Stderr, "manager: WARNING: %s was mode %04o: set to %04o\n", p, old, fileperm.OwnerOnly)
+		}
+	}
 	if *envFile != "" {
 		if err := applyEnvFile(fs, *envFile, map[string]*string{
 			"MGMT_URL":            rsMgmtURL,

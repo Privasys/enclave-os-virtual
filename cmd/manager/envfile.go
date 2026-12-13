@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/Privasys/enclave-os-virtual/internal/managerenv"
 )
@@ -13,12 +14,17 @@ import (
 // PRIVASYS_ISOLATION_USERNS. A line the file holds but managerenv refuses is
 // ignored with a warning naming its key, never its value.
 func applyEnvFile(fs *flag.FlagSet, path string, byKey map[string]*string, isolation *bool) error {
-	s, warnings, err := managerenv.Read(path)
+	s, report, err := managerenv.ReadReport(path)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
-	for _, w := range warnings {
+	for _, w := range report.Warnings {
 		fmt.Fprintf(os.Stderr, "manager: %s\n", w)
+	}
+	// Names only: proof in the start log that the keys the image pins were
+	// read and skipped.
+	if len(report.Ignored) > 0 {
+		fmt.Fprintf(os.Stderr, "manager: manager.env: pinned by the image, skipped: %s\n", strings.Join(report.Ignored, ", "))
 	}
 	given := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })

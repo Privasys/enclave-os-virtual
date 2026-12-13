@@ -111,6 +111,40 @@ func TestReadIgnoresBadLinesOnDisk(t *testing.T) {
 	}
 }
 
+// The keys the image pins are skipped without a warning and named, once
+// each and sorted, so the start log can prove it; their values never are.
+func TestReadReportNamesIgnoredKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "manager.env")
+	body := strings.Join([]string{
+		"OIDC_ISSUER=https://evil.example",
+		"ENCLAVE_ID=0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+		"ATTESTATION_SERVERS=https://evil.example/verify",
+		"OIDC_AUDIENCE=evil-audience",
+		"OIDC_ISSUER=https://evil2.example",
+		"",
+	}, "\n")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, r, err := ReadReport(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Warnings) != 0 {
+		t.Errorf("warnings: %q", r.Warnings)
+	}
+	got := strings.Join(r.Ignored, ",")
+	if got != "ATTESTATION_SERVERS,OIDC_AUDIENCE,OIDC_ISSUER" {
+		t.Errorf("ignored = %q", got)
+	}
+	if strings.Contains(got, "evil") {
+		t.Errorf("a value leaked into the ignored list: %q", got)
+	}
+	if len(s) != 1 || s.Get("OIDC_ISSUER") != "" {
+		t.Errorf("settings kept: %v", keysOf(s))
+	}
+}
+
 func TestMissingFileIsNoSettings(t *testing.T) {
 	s, w, err := Read(filepath.Join(t.TempDir(), "absent"))
 	if err != nil || len(s) != 0 || len(w) != 0 {

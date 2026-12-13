@@ -106,19 +106,34 @@ func (s Settings) Get(key string) string { return s[key] }
 // dropped gives one warning, naming its key only. When a key appears twice,
 // the first accepted line wins, as Merge never replaces a written key.
 func Read(path string) (Settings, []string, error) {
+	s, r, err := ReadReport(path)
+	return s, r.Warnings, err
+}
+
+// Report is what Read dropped: one warning per refused line, and the names
+// of the keys the image pins itself, which are skipped without a warning.
+type Report struct {
+	Warnings []string
+	Ignored  []string
+}
+
+// ReadReport is Read with the ignored keys named, so a start log can prove
+// they were skipped.
+func ReadReport(path string) (Settings, Report, error) {
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return Settings{}, nil, nil
+		return Settings{}, Report{}, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, Report{}, err
 	}
 	return parse(string(raw))
 }
 
-func parse(raw string) (Settings, []string, error) {
+func parse(raw string) (Settings, Report, error) {
 	out := Settings{}
 	var warnings []string
+	skipped := map[string]bool{}
 	for i, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		t := strings.TrimSpace(line)
@@ -131,7 +146,9 @@ func parse(raw string) (Settings, []string, error) {
 			continue
 		}
 		if err := Check(k, v); err != nil {
-			if err != errIgnored {
+			if err == errIgnored {
+				skipped[k] = true
+			} else {
 				warnings = append(warnings, fmt.Sprintf("manager.env line %d: %v: ignored", i+1, err))
 			}
 			continue
@@ -142,7 +159,12 @@ func parse(raw string) (Settings, []string, error) {
 		}
 		out[k] = v
 	}
-	return out, warnings, nil
+	ignoredKeys := make([]string, 0, len(skipped))
+	for k := range skipped {
+		ignoredKeys = append(ignoredKeys, k)
+	}
+	sort.Strings(ignoredKeys)
+	return out, Report{Warnings: warnings, Ignored: ignoredKeys}, nil
 }
 
 // Merge adds kv's accepted settings that path does not hold yet, keeping
