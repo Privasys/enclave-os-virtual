@@ -173,6 +173,37 @@ func (m *Manager) Exists(name string) bool {
 	return err == nil
 }
 
+// HoldsData reports whether the container's LV carries a LUKS header: it was
+// formatted under some key, so data may be there. A bare reservation does not.
+// An invalid name never holds data (no path is built from it). It fails
+// closed: an existing LV counts as holding data unless cryptsetup definitively
+// answers "not LUKS"; any other failure (I/O error, busy device, missing
+// binary) is returned with true.
+func (m *Manager) HoldsData(name string) (bool, error) {
+	return holdsData(m.Exists(name), func() error { return luksProbe("/dev/" + VGName + "/vol-" + name) }, name)
+}
+
+// luksProbe runs `cryptsetup isLuks`; tests replace it.
+var luksProbe = func(lvPath string) error { return run("cryptsetup", "isLuks", lvPath) }
+
+// notLuksExit is cryptsetup's exit code for "the device is not LUKS".
+const notLuksExit = 1
+
+func holdsData(exists bool, probe func() error, name string) (bool, error) {
+	if !exists {
+		return false, nil
+	}
+	err := probe()
+	if err == nil {
+		return true, nil
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() == notLuksExit {
+		return false, nil
+	}
+	return true, fmt.Errorf("volume: the LUKS header check on %q failed, so it counts as holding data: %w", name, err)
+}
+
 // isLuks reports whether the LV already carries a LUKS header. It reads the RAW
 // LV, where there is no dm-integrity mapping yet, so unlike a probe of the
 // decrypted mapper it cannot trip an INTEGRITY AEAD ERROR on never-written
@@ -384,9 +415,9 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 				return nil, fmt.Errorf("volume: luksOpen failed: %w", err)
 			}
 			if !expectExisting {
-				m.log.Error("existing LUKS volume cannot be opened with a freshly created key — failing closed (the header proves data exists; if the vaults answer 'handle absent' this is a vault reachability/addressing problem, not proof the data is stale). To deliberately discard the volume, delete it via the volumes API and redeploy",
+				m.log.Error("existing LUKS volume cannot be opened with a key the vaults reported as new, failing closed (the header proves data exists). Either the deploy named a stale key handle (the key moved to a new handle or group), or the vaults did not return the handle (outage or addressing). To deliberately discard the volume, delete it via the volumes API and redeploy",
 					zap.String("container", name), zap.String("lv", lvName), zap.Error(err))
-				return nil, fmt.Errorf("volume: %q has an existing encrypted volume this (freshly created) key cannot open — refusing to touch it. Likely cause: the vault constellation did not return the app's key handle at deploy time (outage/addressing), so a NEW key generation was minted. Retry the deploy once the vaults are healthy; to deliberately DISCARD the volume's data instead, delete the volume via the volumes API and redeploy", name)
+				return nil, fmt.Errorf("volume: %q has an existing encrypted volume that the key named by this deploy cannot open: refusing to touch it. The vaults reported that key handle as absent, so either the deploy named a stale handle (the key moved to a new handle or vault group: redeploy with the current one) or the vaults did not return it (outage or addressing: retry once they are healthy). The data is intact; to deliberately DISCARD it instead, delete the volume via the volumes API and redeploy", name)
 			}
 			return nil, fmt.Errorf("volume: luksOpen failed: %w", err)
 		}

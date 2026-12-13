@@ -2049,6 +2049,9 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 					// bare LV a later failure may leave is harmless, since Create
 					// keys its format decision on the LUKS header, not on existence.
 					BeforeProvision: func() error {
+						if err := refuseKeyOverData(l.volMgr.HoldsData, req.Name, req.KeyHandle); err != nil {
+							return err
+						}
 						return l.volMgr.Reserve(req.Name, req.Storage)
 					},
 				}, req.KeyHandle, restoreNeverCreates(req), digest, oids.IDBytes(req.AppId))

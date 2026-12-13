@@ -503,6 +503,23 @@ func resolveOrProvision(ctx context.Context, log *zap.Logger, cfg Config, handle
 		}
 	}
 
+	// Phase 1 and the create are not one step: a key move carrying this handle
+	// member by member, or another create, can land in between. Ask again right
+	// before creating and refuse if any vault now answers anything but absent:
+	// a create interleaved with a carry could push the carried value below
+	// threshold on its own handle.
+	//
+	// Residual: a carry landing in the moment between this check and the
+	// createOn calls (the Shamir split) is caught per member by a first-attempt
+	// "already exists" below, and the value made here is then never used; but
+	// the members that already took its share keep an orphan generation, and
+	// the carried value stands only if the carry reached threshold. Closing
+	// that needs a vault-side compare-and-create. Over a volume that holds
+	// data, the launcher's BeforeProvision refuses before any of this.
+	if again := collect(ctx, log, cfg, opts, handle, decodeShare); len(again.byGen) > 0 || again.denied > 0 || again.deleted > 0 || again.notFound != len(cfg.Endpoints) {
+		return "", "", false, fmt.Errorf("vaultkey: key %q appeared on %d of %d vaults while it was about to be created (a key move or another create in progress): refusing to create; retry once the move is done", handle, len(cfg.Endpoints)-again.notFound, len(cfg.Endpoints))
+	}
+
 	// ---- Phase 2: first boot — generate + create -----------------------
 	dek := make([]byte, dekSize)
 	if cfg.Material != nil {
@@ -528,7 +545,7 @@ func resolveOrProvision(ctx context.Context, log *zap.Logger, cfg Config, handle
 		}
 	}
 
-	acks := 0
+	acks, raced := 0, 0
 	for i, ep := range cfg.Endpoints {
 		payload := encodeShare(generation, shares[i])
 		// One retry per vault: transient dial failures are common right
@@ -542,14 +559,26 @@ func resolveOrProvision(ctx context.Context, log *zap.Logger, cfg Config, handle
 				break
 			}
 			if strings.Contains(cerr.Error(), "already exists") {
-				// Holds a share from an earlier partial create. Not counted
-				// toward this generation's quorum.
+				// On a first attempt, every vault answered absent twice just
+				// before, so this share was written by someone else since: a
+				// key move or another create; the key is then not used. On the
+				// retry it may be our own first attempt that landed before its
+				// answer was lost. Either way it is not counted.
+				if attempt == 0 {
+					raced++
+				}
 				break
 			}
 		}
 		if cerr != nil {
 			log.Warn("share create failed", zap.String("vault", ep), zap.Error(cerr))
 		}
+	}
+	if raced > 0 {
+		// The vaults that took this generation's share now hold a value nobody
+		// uses; the handle's other value stands wherever it reached threshold.
+		// Never format or open anything with this DEK.
+		return "", "", false, fmt.Errorf("vaultkey: key %q was created by someone else on %d of %d vaults during this create (a key move or another create in progress): this value is not used; retry once the move is done", handle, raced, len(cfg.Endpoints))
 	}
 	if acks < cfg.threshold() {
 		// The volume has NOT been formatted with this DEK; failing the
