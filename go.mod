@@ -2,7 +2,7 @@ module github.com/Privasys/enclave-os-virtual
 
 go 1.26.0
 
-toolchain go1.26.10
+toolchain go1.26.12
 
 // Multipath TCP stays off on every listener: inside a TD the host is the
 // adversary, and from a go line of 1.24 Go listeners accept MPTCP by default.
