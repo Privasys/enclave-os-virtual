@@ -36,6 +36,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -43,11 +44,14 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/Privasys/enclave-os-virtual/internal/roots"
 )
 
 // ContainerPermission represents a permitted container in a JWT
@@ -178,10 +182,11 @@ type Verifier struct {
 // oidcJWKSTTL is how long a fetched key set is served without refreshing.
 const oidcJWKSTTL = 5 * time.Minute
 
-// oidcJWKSMinRefresh bounds how often a cache miss may refresh the key set.
+// oidcJWKSMinRefresh bounds how often a cache miss may refresh the key set:
+// once per cache window.
 // The kid is caller-chosen, so without it every request with an unknown
 // kid cost an OIDC discovery plus a JWKS fetch.
-const oidcJWKSMinRefresh = 10 * time.Second
+const oidcJWKSMinRefresh = oidcJWKSTTL
 
 // NewVerifier creates a Verifier for OIDC token verification.
 func NewVerifier(oidcCfg *OIDCConfig, log *zap.Logger) (*Verifier, error) {
@@ -329,7 +334,7 @@ func (v *Verifier) discoverJWKS() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := oidcClient().Do(req)
 	if err != nil {
 		return "", fmt.Errorf("OIDC discovery: %w", err)
 	}
@@ -346,6 +351,9 @@ func (v *Verifier) discoverJWKS() (string, error) {
 	if err := json.Unmarshal(body, &disc); err != nil {
 		return "", fmt.Errorf("OIDC discovery parse: %w", err)
 	}
+	if err := sameOrigin(v.oidc.Issuer, disc.JwksURI); err != nil {
+		return "", err
+	}
 	if disc.JwksURI == "" {
 		return "", errors.New("OIDC discovery: no jwks_uri")
 	}
@@ -360,7 +368,7 @@ func (v *Verifier) fetchJWKS(uri string) (map[string]*jwkKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := oidcClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("JWKS fetch: %w", err)
 	}
@@ -479,6 +487,40 @@ func jwkVerifyEC(alg string, key *jwkKey, signingInput, sig []byte) error {
 
 	if !ecdsa.Verify(pub, hash, r, s) {
 		return errors.New("EC signature verification failed")
+	}
+	return nil
+}
+
+var (
+	oidcClientOnce sync.Once
+	oidcHTTP       *http.Client
+)
+
+// oidcClient is the client for discovery and the JWKS: it trusts the image's
+// roots only (internal/roots), whatever the environment says.
+func oidcClient() *http.Client {
+	oidcClientOnce.Do(func() {
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.Proxy = nil
+		t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots.MustPool()}
+		oidcHTTP = &http.Client{Transport: t, Timeout: 15 * time.Second}
+	})
+	return oidcHTTP
+}
+
+// sameOrigin refuses a jwks_uri on another scheme or host than the issuer:
+// the keys come from the pinned issuer itself.
+func sameOrigin(issuer, uri string) error {
+	iu, err := url.Parse(issuer)
+	if err != nil {
+		return fmt.Errorf("OIDC discovery: issuer: %w", err)
+	}
+	ju, err := url.Parse(uri)
+	if err != nil {
+		return fmt.Errorf("OIDC discovery: jwks_uri: %w", err)
+	}
+	if ju.Scheme != iu.Scheme || ju.Host != iu.Host {
+		return errors.New("OIDC discovery: jwks_uri is not on the issuer's origin")
 	}
 	return nil
 }

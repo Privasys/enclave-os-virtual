@@ -18,9 +18,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
+	"github.com/Privasys/enclave-os-virtual/internal/managerenv"
 	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
 )
 
@@ -110,43 +110,15 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	return os.Rename(tmpName, path)
 }
 
-// mergeManagerEnv overlays keys onto the existing systemd
-// EnvironmentFile, preserving any operator overrides (existing keys
-// win) and only appending keys that are missing.
-//
-// Format is `KEY=value` lines, comments and blanks preserved.
+// mergeManagerEnv adds the control plane's settings to manager.env through
+// managerenv.Merge: accepted keys only, each with its own grammar, keys
+// already written win. A refused setting is logged by key, never by value.
 func mergeManagerEnv(path string, kv map[string]string) error {
-	existing := map[string]bool{}
-	var lines []string
-	if b, err := os.ReadFile(path); err == nil {
-		for _, ln := range strings.Split(string(b), "\n") {
-			lines = append(lines, ln)
-			t := strings.TrimSpace(ln)
-			if t == "" || strings.HasPrefix(t, "#") {
-				continue
-			}
-			if i := strings.IndexByte(t, '='); i > 0 {
-				existing[t[:i]] = true
-			}
-		}
-	} else if !os.IsNotExist(err) {
-		return err
+	warnings, err := managerenv.Merge(path, kv, func(p string, data []byte) error {
+		return writeFileAtomic(p, data, 0o600)
+	})
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "manager-bootstrap: %s\n", w)
 	}
-
-	added := false
-	for k, v := range kv {
-		if existing[k] {
-			continue
-		}
-		lines = append(lines, fmt.Sprintf("%s=%s", k, v))
-		added = true
-	}
-	if !added {
-		return nil
-	}
-	out := strings.Join(lines, "\n")
-	if !strings.HasSuffix(out, "\n") {
-		out += "\n"
-	}
-	return writeFileAtomic(path, []byte(out), 0o644)
+	return err
 }

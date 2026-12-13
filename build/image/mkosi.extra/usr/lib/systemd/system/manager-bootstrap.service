@@ -10,10 +10,10 @@ ConditionPathExists=!/data/ca.crt
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# Optional ("-"): on a first boot via self-registration manager.env does
-# not exist yet - the binary falls back to instance metadata for
-# MGMT_URL and writes manager.env itself once approved.
-EnvironmentFile=-/data/manager.env
+# No EnvironmentFile: the binary reads /data/manager.env as data
+# (internal/managerenv), never as an environment. On a first boot it does
+# not exist yet: the image's pinned control plane is used, and the binary
+# writes manager.env itself once approved.
 # Self-registration blocks until a platform admin approves the
 # machine - hence no start timeout. Admin approval is the only way a
 # new VM obtains a CA.

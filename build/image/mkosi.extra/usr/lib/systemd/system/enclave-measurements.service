@@ -11,7 +11,7 @@ ConditionPathExists=/data/ca.crt
 
 [Service]
 Type=oneshot
-EnvironmentFile=-/data/manager.env
+# No EnvironmentFile: manager.env is read as data by the binary.
 ExecStart=/usr/sbin/manager-bootstrap -measurements
 TimeoutStartSec=180
 StandardOutput=journal

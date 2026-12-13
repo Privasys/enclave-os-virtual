@@ -17,6 +17,8 @@ set -euo pipefail
 MD=http://169.254.169.254/computeMetadata/v1/instance
 ENV_FILE=/data/manager.env
 NAME_RE='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+# MGMT_URL as internal/managerenv accepts it: an https origin, nothing else.
+MGMT_RE='^https://[a-z0-9.-]+(:[0-9]{1,5})?/?$'
 
 md() { curl -sf --connect-timeout 2 --max-time 5 -H "Metadata-Flavor: Google" "$MD/$1" 2>/dev/null || true; }
 
@@ -72,6 +74,12 @@ checkin)
 	mgmt=$(env_get MGMT_URL)
 	if [ -z "$token" ] || [ -z "$mgmt" ]; then
 		echo "not registered yet: no check-in"
+		exit 0
+	fi
+	# The manager drops a malformed MGMT_URL and runs on the pinned one, so a
+	# healthy manager no longer proves this value: check it here too.
+	if ! [[ "$mgmt" =~ $MGMT_RE ]]; then
+		echo "MGMT_URL malformed: no check-in"
 		exit 0
 	fi
 	# The manager refuses an unpinned MGMT_URL and exits, so waiting for it

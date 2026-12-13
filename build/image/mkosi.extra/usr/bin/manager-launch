@@ -1,32 +1,16 @@
 #!/bin/bash
 # Launch wrapper for manager.service.
 #
-# The environment is read here, not by systemd: early in boot systemd may
-# not load `EnvironmentFile=-/data/manager.env` into the unit for minutes
-# although the file is readable, and an unexpanded ${CA_CERT:-...} would
-# reach Caddy. This process runs after data.mount with the host mount view,
-# so sourcing the file here works on the first start.
-set -u
-
-# Pull in the per-machine config written by manager-bootstrap at approval.
-set -a
-[ -r /data/manager.env ] && . /data/manager.env
-set +a
-
+# /data/manager.env is DATA: the manager reads its accepted keys itself
+# (--env-file, internal/managerenv), each with its own grammar. Nothing here
+# sources it or exports it, so no value from it can run as code or reach a
+# process environment (LD_PRELOAD, SSL_CERT_FILE, a proxy and the like).
+set -eu
 exec /usr/bin/manager serve \
-    --ca-cert "${CA_CERT:-/data/ca.crt}" \
-    --ca-key "${CA_KEY:-/data/ca.key}" \
+    --env-file /data/manager.env \
+    --ca-cert /data/ca.crt \
+    --ca-key /data/ca.key \
     --caddy-listen :443 \
     --extensions-dir /run/manager/extensions \
-    --machine-name "${MACHINE_NAME:-$(hostname)}" \
-    --hostname "${HOSTNAME_SUFFIX:-}" \
-    --platform-hostname "${PLATFORM_HOSTNAME:-}" \
-    --proxy-url "${PROXY_URL:-http://localhost:8080}" \
     --dek-origin-file /run/luks/dek-origin \
-    --mgmt-url "${MGMT_URL:-}" \
-    --enclave-id "${ENCLAVE_ID:-}" \
-    --enclave-token "${ENCLAVE_TOKEN:-}" \
-    --tunnel-gateways "${TUNNEL_GATEWAYS:-}" \
-    --tunnel-server-name "${TUNNEL_SERVER_NAME:-}" \
-    --proxy-protocol-from "${PROXY_PROTOCOL_FROM:-}" \
     --log-level info

@@ -181,7 +181,7 @@ func TestConfirmSendsTheBootLocatorWithTheEnclaveCredential(t *testing.T) {
 	// The disk now says something else: it must not be what is confirmed.
 	withHeader(t, locatorBlob(t, func(v *vaultLocator) { v.Mrenclave = "ffff" }))
 	envPath := filepath.Join(t.TempDir(), "manager.env")
-	if err := os.WriteFile(envPath, []byte("ENCLAVE_ID="+testEnclaveID+"\nENCLAVE_TOKEN=cred-123\n"), 0o600); err != nil {
+	if err := os.WriteFile(envPath, []byte("ENCLAVE_ID="+testEnclaveID+"\nENCLAVE_TOKEN=cred-1234567890abcdef\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var gotAuth string
@@ -195,7 +195,7 @@ func TestConfirmSendsTheBootLocatorWithTheEnclaveCredential(t *testing.T) {
 	if err := ConfirmBootLocator(context.Background(), Config{ManagerEnvPath: envPath}); err != nil {
 		t.Fatal(err)
 	}
-	if gotAuth != "Bearer cred-123" || !gotLocator.same(testIssued()) {
+	if gotAuth != "Bearer cred-1234567890abcdef" || !gotLocator.same(testIssued()) {
 		t.Fatalf("Authorization = %q, locator %+v", gotAuth, gotLocator)
 	}
 	// Without a credential there is nothing to confirm with.

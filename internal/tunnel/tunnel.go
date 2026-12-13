@@ -50,6 +50,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/Privasys/enclave-os-virtual/internal/enclaveauth"
+	"github.com/Privasys/enclave-os-virtual/internal/roots"
 )
 
 const (
@@ -214,9 +215,12 @@ func (c *Client) session(ctx context.Context, gw string) error {
 }
 
 func (c *Client) open(ctx context.Context, gw string) (*yamux.Session, error) {
-	tcfg := &tls.Config{MinVersion: tls.VersionTLS13}
+	tcfg := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots.MustPool()}
 	if c.cfg.TLSConfig != nil {
 		tcfg = c.cfg.TLSConfig.Clone()
+		if tcfg.RootCAs == nil {
+			tcfg.RootCAs = roots.MustPool()
+		}
 	}
 	tcfg.ServerName = c.cfg.ServerName
 	tcfg.NextProtos = []string{ALPN}

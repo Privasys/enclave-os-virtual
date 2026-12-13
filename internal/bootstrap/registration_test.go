@@ -89,7 +89,9 @@ func TestReadEnvFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if env["MGMT_URL"] != "https://api-test" || env["ENCLAVE_ID"] != "abc" {
+	// Only accepted keys with well-formed values are kept (internal/managerenv):
+	// "ENCLAVE_ID = abc" is not a UUID, so it is dropped.
+	if env["MGMT_URL"] != "https://api-test" || env["ENCLAVE_ID"] != "" {
 		t.Fatalf("parsed: %+v", env)
 	}
 }

@@ -14,6 +14,8 @@ import (
 
 	"github.com/beevik/ntp"
 	"github.com/beevik/nts"
+
+	"github.com/Privasys/enclave-os-virtual/internal/roots"
 )
 
 const (
@@ -229,7 +231,7 @@ func floorTLSConfig(server string, floor time.Time) *tls.Config {
 		ServerName:         server,
 		InsecureSkipVerify: true, // replaced by VerifyConnection below
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyAgainstFloor(cs.PeerCertificates, server, floor, nil)
+			return verifyAgainstFloor(cs.PeerCertificates, server, floor, roots.MustPool())
 		},
 	}
 }

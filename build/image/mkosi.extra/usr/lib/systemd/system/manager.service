@@ -8,9 +8,8 @@ Wants=network-online.target container-volumes.service
 [Service]
 Type=simple
 RuntimeDirectory=manager/extensions
-# The launch wrapper sources /data/manager.env itself rather than relying
-# on systemd's EnvironmentFile, which is unreliable early in boot and made
-# the manager crash-loop on the unexpanded ${CA_CERT:-/data/ca.crt}.
+# The launch wrapper passes /data/manager.env to the manager as a data file
+# (--env-file): it is never sourced and never loaded as an environment.
 ExecStart=/bin/bash /usr/bin/manager-launch
 Restart=on-failure
 RestartSec=5

@@ -28,14 +28,23 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/Privasys/enclave-os-virtual/internal/bootstrap"
+	"github.com/Privasys/enclave-os-virtual/internal/managerenv"
+	"github.com/Privasys/enclave-os-virtual/internal/roots"
 )
 
 func main() {
+	// Before any TLS client: the image's roots only (internal/roots).
+	if err := roots.Harden(); err != nil {
+		fmt.Fprintf(os.Stderr, "manager-bootstrap: %v\n", err)
+		os.Exit(1)
+	}
 	cfg := bootstrap.Config{
 		DataDir:        os.Getenv("BOOTSTRAP_DATA_DIR"),
 		ManagerEnvPath: os.Getenv("BOOTSTRAP_MANAGER_ENV"),
-		ManagementURL:  os.Getenv("MGMT_URL"),
 	}
+	// The control plane is read from manager.env as data (internal/managerenv),
+	// never from the environment: no unit loads that file into one.
+	cfg.ManagementURL = mgmtURLFromEnvFile(cfg.ManagerEnvPath)
 	if v := os.Getenv("BOOTSTRAP_HTTP_TIMEOUT_SECONDS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.HTTPTimeout = time.Duration(n) * time.Second
@@ -162,4 +171,22 @@ func main() {
 		fmt.Fprintf(os.Stderr, "manager-bootstrap: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// mgmtURLFromEnvFile is MGMT_URL from manager.env, or "" when the enclave is
+// not registered yet (the bootstrap then uses the image's pinned control
+// plane). A refused line is logged by key only.
+func mgmtURLFromEnvFile(path string) string {
+	if path == "" {
+		path = managerenv.Path
+	}
+	s, warnings, err := managerenv.Read(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "manager-bootstrap: read manager.env: %v\n", err)
+		return ""
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "manager-bootstrap: %s\n", w)
+	}
+	return s.Get("MGMT_URL")
 }

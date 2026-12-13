@@ -41,6 +41,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Privasys/enclave-os-virtual/internal/managerenv"
 	"github.com/Privasys/enclave-os-virtual/internal/pinned"
 	"github.com/Privasys/enclave-os-virtual/internal/tdx"
 )
@@ -439,23 +440,21 @@ func splitHostPort(addr string) (string, int, error) {
 	return addr[:i], p, nil
 }
 
-// readEnvFile parses KEY=VALUE lines (comments and blanks ignored).
+// readEnvFile returns manager.env's accepted settings (internal/managerenv):
+// a dropped line is logged by key only. A missing file is an error here, as
+// before: callers need a registered enclave.
 func readEnvFile(path string) (map[string]string, error) {
-	raw, err := os.ReadFile(path)
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	s, warnings, err := managerenv.Read(path)
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]string{}
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if k, v, ok := strings.Cut(line, "="); ok {
-			out[strings.TrimSpace(k)] = strings.TrimSpace(v)
-		}
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "manager-bootstrap: %s\n", w)
 	}
-	return out, nil
+	return s, nil
 }
 
 func truncateStr(s string, n int) string {

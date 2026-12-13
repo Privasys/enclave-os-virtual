@@ -38,6 +38,7 @@ import (
 
 	"github.com/Privasys/enclave-os-virtual/internal/manifest"
 	"github.com/Privasys/enclave-os-virtual/internal/network"
+	"github.com/Privasys/enclave-os-virtual/internal/roots"
 )
 
 const (
@@ -384,7 +385,7 @@ func (m *Manager) Pull(ctx context.Context, spec manifest.Container, auth *Regis
 		// otherwise hold the pull until the stall watch below ends it.
 		ResponseHeaderTimeout: 2 * time.Minute,
 		ForceAttemptHTTP2:     false,
-		TLSClientConfig:       &tls.Config{NextProtos: []string{"http/1.1"}},
+		TLSClientConfig:       &tls.Config{NextProtos: []string{"http/1.1"}, RootCAs: roots.MustPool()},
 	}
 	httpClient := &http.Client{Transport: httpTransport}
 	resOpts := docker.ResolverOptions{Client: httpClient}

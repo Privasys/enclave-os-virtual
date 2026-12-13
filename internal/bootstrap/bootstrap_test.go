@@ -31,7 +31,7 @@ func TestMergeManagerEnvPreservesExisting(t *testing.T) {
 	}
 	if err := mergeManagerEnv(path, map[string]string{
 		"MGMT_URL":      "https://do-not-overwrite",
-		"ENCLAVE_TOKEN": "tok",
+		"ENCLAVE_TOKEN": "tok-0123456789abcdef",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestMergeManagerEnvPreservesExisting(t *testing.T) {
 	if env["MGMT_URL"] != "https://keep-me" {
 		t.Fatalf("existing key overwritten: %q", env["MGMT_URL"])
 	}
-	if env["ENCLAVE_TOKEN"] != "tok" {
+	if env["ENCLAVE_TOKEN"] != "tok-0123456789abcdef" {
 		t.Fatalf("missing key not appended: %+v", env)
 	}
 }

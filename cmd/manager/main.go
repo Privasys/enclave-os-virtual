@@ -34,6 +34,7 @@ import (
 	"github.com/Privasys/enclave-os-virtual/internal/mgrname"
 	"github.com/Privasys/enclave-os-virtual/internal/network"
 	"github.com/Privasys/enclave-os-virtual/internal/pinned"
+	"github.com/Privasys/enclave-os-virtual/internal/roots"
 	"github.com/Privasys/enclave-os-virtual/internal/runtimestatus"
 	"github.com/Privasys/enclave-os-virtual/internal/trustedtime"
 	"github.com/Privasys/enclave-os-virtual/internal/tunnel"
@@ -126,24 +127,55 @@ func runServe(args []string) error {
 	// to <mgmt-url>/api/v1/enclave/runtime-status every push-interval.
 	rsMgmtURL := fs.String("mgmt-url", "",
 		"Management-service base URL for runtime-status push (e.g. https://api.developer.privasys.org)")
-	rsEnclaveToken := fs.String("enclave-token", os.Getenv("ENCLAVE_TOKEN"),
-		"Static bearer token for runtime-status push (env: ENCLAVE_TOKEN)")
-	rsEnclaveID := fs.String("enclave-id", os.Getenv("ENCLAVE_ID"),
-		"UUID identifying this enclave to the management-service (env: ENCLAVE_ID)")
+	rsEnclaveToken := fs.String("enclave-token", "",
+		"Static bearer token for runtime-status push (manager.env: ENCLAVE_TOKEN)")
+	rsEnclaveID := fs.String("enclave-id", "",
+		"UUID identifying this enclave to the management-service (manager.env: ENCLAVE_ID)")
 	rsProxyURL := fs.String("proxy-url", "http://localhost:8080",
 		"Local confidential-ai proxy URL for /v1/models/status feed; empty disables the proxy feed")
 	rsInterval := fs.Duration("push-interval", 30*time.Second,
 		"Interval between runtime-status pushes")
-	tunnelGateways := fs.String("tunnel-gateways", os.Getenv("TUNNEL_GATEWAYS"),
+	tunnelGateways := fs.String("tunnel-gateways", "",
 		"Comma-separated gateway instances (host:port) to hold an outbound tunnel to, for hosts that allow no inbound "+
-			"connections (env: TUNNEL_GATEWAYS). Empty disables tunnels: the enclave is reached directly.")
-	tunnelServerName := fs.String("tunnel-server-name", os.Getenv("TUNNEL_SERVER_NAME"),
-		"TLS server name presented to the gateways (env: TUNNEL_SERVER_NAME). Default: tunnel.<hostname>")
-	isolationUserns := fs.Bool("isolation-userns", os.Getenv("PRIVASYS_ISOLATION_USERNS") == "true",
-		"Run each container in a user namespace (container-root -> unprivileged host uid). SHARED multi-tenant VMs only; leave off on dedicated/GPU VMs. EXPERIMENTAL/UNVALIDATED — validate on m2-dev before prod (env: PRIVASYS_ISOLATION_USERNS)")
+			"connections (manager.env: TUNNEL_GATEWAYS). Empty disables tunnels: the enclave is reached directly.")
+	tunnelServerName := fs.String("tunnel-server-name", "",
+		"TLS server name presented to the gateways (manager.env: TUNNEL_SERVER_NAME). Default: tunnel.<hostname>")
+	isolationUserns := fs.Bool("isolation-userns", false,
+		"Run each container in a user namespace (container-root -> unprivileged host uid). SHARED multi-tenant VMs only; leave off on dedicated/GPU VMs. EXPERIMENTAL/UNVALIDATED — validate on m2-dev before prod (manager.env: PRIVASYS_ISOLATION_USERNS)")
+	envFile := fs.String("env-file", "",
+		"manager.env to read the per-machine settings from, as data (internal/managerenv); a flag given on the command line wins")
 
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	// Before any TLS client: the image's roots only (internal/roots).
+	if err := roots.Harden(); err != nil {
+		return err
+	}
+
+	// The per-machine settings come from manager.env, read as data with each
+	// key's own grammar: never sourced by a shell, never put in an
+	// environment.
+	if *envFile != "" {
+		if err := applyEnvFile(fs, *envFile, map[string]*string{
+			"MGMT_URL":            rsMgmtURL,
+			"ENCLAVE_ID":          rsEnclaveID,
+			"ENCLAVE_TOKEN":       rsEnclaveToken,
+			"MACHINE_NAME":        machineName,
+			"HOSTNAME_SUFFIX":     hostname,
+			"PLATFORM_HOSTNAME":   platformHostnameFlag,
+			"TUNNEL_GATEWAYS":     tunnelGateways,
+			"TUNNEL_SERVER_NAME":  tunnelServerName,
+			"PROXY_PROTOCOL_FROM": proxyProtocolFrom,
+		}, isolationUserns); err != nil {
+			return err
+		}
+	}
+	if *machineName == "" {
+		if h, err := os.Hostname(); err == nil {
+			*machineName = h
+		}
 	}
 
 	// An Enclave OS image runs only with the trust settings compiled for its
