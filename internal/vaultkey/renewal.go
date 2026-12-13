@@ -185,10 +185,11 @@ func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, new
 			return "", "", NarrowResult{}, perr
 		}
 		hexKey, origin, _, err = resolveOrProvision(ctx, log, dst, newHandle, grant, imageDigest, appID, plan)
-		if err == nil {
-			err = check.run(ctx)
-		}
 		if err != nil {
+			return "", "", NarrowResult{}, err
+		}
+		if err := check.run(ctx); err != nil {
+			staleGeneration(log, oldHandle, newHandle, dst, err)
 			return "", "", NarrowResult{}, err
 		}
 		return hexKey, origin, NarrowResult{Reason: "the vaults refused the narrowed create"}, nil
@@ -204,6 +205,7 @@ func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, new
 	// landing meanwhile (a retire or revoke) would be lost on the new
 	// generation, so the renewal is then not reported done.
 	if err := check.run(ctx); err != nil {
+		staleGeneration(log, oldHandle, newHandle, dst, err)
 		return "", "", NarrowResult{}, err
 	}
 	if narrowed && existed {
@@ -294,10 +296,11 @@ func Rotate(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, ne
 		return "", "", false, err
 	}
 	hexKey, origin, existed, err := resolveOrProvision(ctx, log, dst, newHandle, grant, imageDigest, appID, plan)
-	if err == nil {
-		err = check.run(ctx)
-	}
 	if err != nil {
+		return "", "", false, err
+	}
+	if err := check.run(ctx); err != nil {
+		staleGeneration(log, oldHandle, newHandle, dst, err)
 		return "", "", false, err
 	}
 	return hexKey, origin, existed, nil
@@ -342,6 +345,21 @@ func planCarry(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle 
 		return nil, nil, err
 	}
 	return plan, check, nil
+}
+
+// staleGeneration logs, at error level, a target generation written with a
+// source policy that changed meanwhile. It carries the OLDER policy: if the
+// change was a retire or revoke, the retired image could still read it on the
+// target group by naming its handle. It must be deleted; until the runtime
+// can delete it itself (the vaults' carry freeze), an operator does, from this
+// line.
+func staleGeneration(log *zap.Logger, oldHandle, newHandle string, dst Config, err error) {
+	if log == nil {
+		return
+	}
+	log.Error("STALE KEY GENERATION: written with a source policy that changed during the move; it carries the older policy and must be deleted on the target group",
+		zap.String("stale_handle", newHandle), zap.String("source_handle", oldHandle),
+		zap.Strings("target_endpoints", dst.Endpoints), zap.Error(err))
 }
 
 // sourceCheck re-reads the source's policy once the target is written; nil

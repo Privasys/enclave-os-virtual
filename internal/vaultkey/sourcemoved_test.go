@@ -9,6 +9,7 @@ import (
 
 	vault "github.com/Privasys/enclave-vaults-client/go/vault"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // policyConn counts policy reads on the source vaults and, after the first
@@ -89,5 +90,20 @@ func TestRenewSucceedsWhenTheSourceIsUnchanged(t *testing.T) {
 	}
 	if r := vs["x"].created["k/v2"]; r == nil || r.PolicyVersion != 7 {
 		t.Fatalf("create = %+v", r)
+	}
+}
+
+// The stale generation is logged at error level with its handle, so it can be
+// deleted by hand until the runtime can discard it itself.
+func TestStaleGenerationIsLoggedAtError(t *testing.T) {
+	moveFleet(t, true)
+	core, logs := observer.New(zap.ErrorLevel)
+	_, _, _, err := Renew(context.Background(), zap.New(core), cfgOf("a", "b", "c"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false)
+	if err == nil {
+		t.Fatal("renewal reported done")
+	}
+	got := logs.FilterMessageSnippet("STALE KEY GENERATION").All()
+	if len(got) != 1 || got[0].ContextMap()["stale_handle"] != "k/v2" {
+		t.Fatalf("logs: %+v", logs.All())
 	}
 }
