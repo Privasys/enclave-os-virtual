@@ -158,9 +158,18 @@ func TestFreezeRefusedWritesNothing(t *testing.T) {
 	}
 }
 
-// A source member on a build without the freeze: the carry runs unfrozen,
-// says so at warn level, and completes.
+// preFreeze lists the test source build as one without the freeze.
+func preFreeze(t *testing.T) {
+	t.Helper()
+	prev := preFreezeVaultBuilds
+	preFreezeVaultBuilds = map[string]string{strings.ToLower(testMre): "test-old"}
+	t.Cleanup(func() { preFreezeVaultBuilds = prev })
+}
+
+// A source member on a listed build without the freeze: the carry runs
+// unfrozen, says so at warn level, and completes.
 func TestOldSourceBuildRunsUnfrozen(t *testing.T) {
+	preFreeze(t)
 	vs := moveFleet(t, false)
 	vs["a"].oldBuild = true
 	core, logs := observer.New(zap.WarnLevel)
@@ -172,6 +181,40 @@ func TestOldSourceBuildRunsUnfrozen(t *testing.T) {
 	}
 	if _, ok := vs["x"].created["k/v2"]; !ok {
 		t.Fatal("not written")
+	}
+}
+
+// A build that is not listed and answers unsupported is refused: nothing is
+// written.
+func TestUnlistedBuildUnsupportedRefused(t *testing.T) {
+	vs := moveFleet(t, false)
+	vs["a"].oldBuild = true
+	_, _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b", "c"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "refused to freeze") || !vault.IsUnsupported(err) {
+		t.Fatalf("err = %v", err)
+	}
+	for _, ep := range []string{"x", "y"} {
+		if _, ok := vs[ep].created["k/v2"]; ok {
+			t.Errorf("%s: written", ep)
+		}
+	}
+}
+
+// On a listed build, any refusal other than unsupported is still refused.
+func TestListedBuildOtherErrorRefused(t *testing.T) {
+	for _, e := range []error{vault.ErrUnexpectedResponse, &vault.ErrVaultError{Message: "policy version moved"}, errors.New("dial: reset")} {
+		preFreeze(t)
+		vs := moveFleet(t, false)
+		vs["a"].freezeErr = e
+		_, _, _, err := Renew(context.Background(), zap.NewNop(), cfgOf("a", "b", "c"), cfgOf("x", "y"), "k/v1", "k/v2", "g", material, nil, nil, false)
+		if err == nil || !strings.Contains(err.Error(), "refused to freeze") {
+			t.Fatalf("%v: err = %v", e, err)
+		}
+		for _, ep := range []string{"x", "y"} {
+			if _, ok := vs[ep].created["k/v2"]; ok {
+				t.Errorf("%v: %s: written", e, ep)
+			}
+		}
 	}
 }
 

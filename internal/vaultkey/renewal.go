@@ -371,21 +371,34 @@ func (c sourceCheck) run(ctx context.Context) error {
 // changes while it is carried (the vaults cap it at 600).
 const carryFreezeSeconds = 600
 
+// preFreezeVaultBuilds are the vault builds (MRENCLAVE, lower-case hex) that
+// predate FreezeForCarry and can still be the source of a carry. Only a source
+// group pinned to one of these may run a carry unfrozen; every other build
+// must freeze. A var so tests can set it.
+var preFreezeVaultBuilds = map[string]string{
+	// prod-v0.54.0 (Vaults, 2026-12-14): the only pre-freeze group that holds
+	// TDX keys (m1 and Imperial).
+	"4f9f9b50814e650ce35a431f0c87e7823acdce7988e89e9152e132c8369b1c20": "vault-v0.62.1",
+}
+
 // freezeSource freezes handle on every source member at the version read, then
 // returns the check that the policy each member holds is still the one read,
-// once the target is written. A member on a build without FreezeForCarry
-// answers ErrUnexpectedResponse: the carry then runs unfrozen on it, relying on
-// the check and the discard. Any other refusal (the version moved, a freeze
-// already holds, the hourly limit, an error) fails before anything is written.
+// once the target is written. A member answers ErrUnsupported (the vault
+// echoed the request over the attested connection) when its build predates
+// FreezeForCarry: if the source group is pinned to a build listed in
+// preFreezeVaultBuilds, the carry then runs unfrozen on it, relying on the
+// check and the discard. Any other case (an unlisted build that answers
+// unsupported, the version moved, a freeze already holds, the hourly limit,
+// an error) fails before anything is written.
 func freezeSource(ctx context.Context, log *zap.Logger, src Config, opts vault.DialOptions, handle string, read []vault.SourceState) (sourceCheck, error) {
 	if len(read) != len(src.Endpoints) {
 		return nil, fmt.Errorf("vaultkey: %d source states for %d members of %q", len(read), len(src.Endpoints), handle)
 	}
 	for i, ep := range src.Endpoints {
 		if err := freezeOn(ctx, ep, opts, handle, read[i].Version); err != nil {
-			if errors.Is(err, vault.ErrUnexpectedResponse) {
+			if release, old := preFreezeVaultBuilds[strings.ToLower(src.MrenclaveHex)]; old && vault.IsUnsupported(err) {
 				if log != nil {
-					log.Warn("carry ran unfrozen: the source vault runs a build without FreezeForCarry", zap.String("vault", ep), zap.String("handle", handle))
+					log.Warn("carry ran unfrozen: the source vault runs a build without FreezeForCarry", zap.String("vault", ep), zap.String("handle", handle), zap.String("build", release))
 				}
 				continue
 			}

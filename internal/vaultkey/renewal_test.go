@@ -37,7 +37,7 @@ type fakeVault struct {
 	caps            []string          // capabilities GetVaultIdentity lists
 	refuseNarrow    bool              // CreateKeyRenewal refuses a narrowed create
 	renewedFrom     map[string]string // GetKeyInfo's RenewedInPlaceFrom per handle
-	oldBuild        bool              // FreezeForCarry answers like a build without it
+	oldBuild        bool              // FreezeForCarry answers like a build without it (an echo)
 	freezeErr       error             // FreezeForCarry refuses with this, when set
 	frozen          map[string]uint32 // handle → version frozen at
 	discardErr      error             // DiscardCarry refuses with this, when set
@@ -133,7 +133,7 @@ func (c fakeConn) RetireKey(_ context.Context, handle, successor string, members
 func (c fakeConn) Close() error { return nil }
 func (c fakeConn) FreezeForCarry(_ context.Context, handle string, version uint32, seconds uint64) (uint32, uint64, error) {
 	if c.v.oldBuild {
-		return 0, 0, vault.ErrUnexpectedResponse
+		return 0, 0, fmt.Errorf("freeze: %w", vault.ErrUnsupported)
 	}
 	if c.v.freezeErr != nil {
 		return 0, 0, c.v.freezeErr
