@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"go.uber.org/zap"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -223,4 +224,31 @@ func TestRebindKeyLeavesOthersAlone(t *testing.T) {
 	if moved, _ := r.RebindKey("missing", launcher.RotateRequest{OldHandle: "a", NewHandle: "b"}); moved {
 		t.Error("moved an entry that does not exist")
 	}
+}
+
+// The status names each container's volume key as the replay holds it, so a
+// caller whose rotate-key call timed out reads the outcome: after a move, the
+// new handle and the new vaults.
+func TestStatusCarriesTheReplayedVolumeKey(t *testing.T) {
+	r := registryWith(t, launcher.LoadRequest{
+		Name: "app", KeyHandle: "h/v1", VaultEndpoints: []string{"old:1"}, VaultMrenclave: "old",
+	})
+	if _, err := r.RebindKey("app", launcher.RotateRequest{
+		Phase: launcher.RotatePhaseRenew, OldHandle: "h/v1", NewHandle: "h/v2",
+		NewVaultEndpoints: []string{"new:1", "new:2"}, NewVaultMrenclave: "new",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{registry: r, log: zap.NewNop()}
+	statuses := []launcher.ContainerStatus{{Name: "app"}, {Name: "no-volume"}}
+	s.addVolumeKeys(statuses)
+	vk := statuses[0].VolumeKey
+	if vk == nil || vk.Handle != "h/v2" || vk.VaultMrenclave != "new" || !reflect.DeepEqual(vk.VaultEndpoints, []string{"new:1", "new:2"}) {
+		t.Fatalf("volume key = %+v, want h/v2 on the new vaults", vk)
+	}
+	if statuses[1].VolumeKey != nil {
+		t.Errorf("a container the replay does not hold got a volume key: %+v", statuses[1].VolumeKey)
+	}
+	// No registry (dev and tests): the field is left out, nothing fails.
+	(&Server{log: zap.NewNop()}).addVolumeKeys(statuses[1:])
 }

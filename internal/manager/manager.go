@@ -1070,6 +1070,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	statuses := s.launcher.StatusReport()
+	s.addVolumeKeys(statuses)
 
 	// Update Prometheus gauges.
 	containersLoaded.Set(float64(len(statuses)))
@@ -1093,6 +1094,33 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(statuses)
+}
+
+// addVolumeKeys fills each status with the volume key generation the replay
+// registry holds for it, so a caller whose key move timed out can read the
+// outcome. A registry that cannot be read leaves the field out: it never
+// fails the status.
+func (s *Server) addVolumeKeys(statuses []launcher.ContainerStatus) {
+	entries, err := s.registry.List()
+	if err != nil {
+		s.log.Warn("status: replay registry not read; volume keys left out", zap.Error(err))
+		return
+	}
+	byName := make(map[string]launcher.LoadRequest, len(entries))
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+	for i := range statuses {
+		e, ok := byName[statuses[i].Name]
+		if !ok || e.KeyHandle == "" {
+			continue
+		}
+		statuses[i].VolumeKey = &launcher.VolumeKeyRef{
+			Handle:         e.KeyHandle,
+			VaultMrenclave: e.VaultMrenclave,
+			VaultEndpoints: append([]string(nil), e.VaultEndpoints...),
+		}
+	}
 }
 
 // handleEventLog handles GET /api/v1/eventlog.

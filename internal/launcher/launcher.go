@@ -3080,6 +3080,18 @@ type ContainerStatus struct {
 	// KeyMargin is the last margin seen for the volume key (Part 0): how many
 	// members gave it, and why a replacing load was refused, if it was.
 	KeyMargin *KeyMargin `json:"key_margin,omitempty"`
+	// VolumeKey is the volume key generation the manager's replay holds for
+	// this container (handle, vault build and endpoints): after a key move
+	// the control plane reads the outcome here, even when its own call timed
+	// out. Handles are not secret. Set by the manager from its registry.
+	VolumeKey *VolumeKeyRef `json:"volume_key,omitempty"`
+}
+
+// VolumeKeyRef names where a container's volume key lives.
+type VolumeKeyRef struct {
+	Handle         string   `json:"handle"`
+	VaultMrenclave string   `json:"vault_mrenclave"`
+	VaultEndpoints []string `json:"vault_endpoints"`
 }
 
 // ---------------------------------------------------------------------------
