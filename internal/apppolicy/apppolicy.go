@@ -245,27 +245,61 @@ func hasWebAuthn(amr interface{}) bool {
 	return false
 }
 
-// Constellation is where an app's data key lives: the vault instances and the
-// measurement they must present. An app whose owner has approved one refuses
-// to resolve its key anywhere else, whatever the load request says.
+// Constellation is where an app's data key lives. An app whose owner has
+// approved one refuses to resolve its key anywhere else, whatever the load
+// request says. It takes one of two forms:
+//   - a group: Mrenclave and Endpoints, the vault instances and the
+//     measurement they must present (Builds unused);
+//   - builds only: no Endpoints, and the vault builds (MRENCLAVE) the key may
+//     live on, in Mrenclave and Builds. Any group running a listed build
+//     matches, so a key can move between groups of an approved build without
+//     a new approval; a build not listed never does.
 type Constellation struct {
-	Mrenclave string   `json:"mrenclave"`
-	Endpoints []string `json:"endpoints"`
+	Mrenclave string   `json:"mrenclave,omitempty"`
+	Endpoints []string `json:"endpoints,omitempty"`
+	Builds    []string `json:"builds,omitempty"`
 }
 
-// Valid reports whether a constellation is usable: without a measurement and
-// at least one endpoint it would pin nothing.
+// builds returns the approved vault measurements, blanks left out.
+func (c *Constellation) builds() []string {
+	var out []string
+	for _, b := range append([]string{c.Mrenclave}, c.Builds...) {
+		if b = strings.TrimSpace(b); b != "" {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// Valid reports whether a constellation is usable: it must name at least one
+// measurement, and a group form (any endpoint) needs Mrenclave itself.
 func (c *Constellation) Valid() bool {
-	return c != nil && strings.TrimSpace(c.Mrenclave) != "" && len(c.Endpoints) > 0
+	if c == nil {
+		return false
+	}
+	if len(c.Endpoints) > 0 {
+		return strings.TrimSpace(c.Mrenclave) != ""
+	}
+	return len(c.builds()) > 0
 }
 
 // Matches reports whether a load request's constellation is the approved one.
-// Endpoint order is not significant; the set is.
+// For a group, endpoint order is not significant; the set is. For builds only,
+// the request's measurement must be one of the listed builds.
 func (c *Constellation) Matches(mrenclave string, endpoints []string) bool {
 	if !c.Valid() {
 		return true // nothing approved, nothing to contradict
 	}
-	if !strings.EqualFold(strings.TrimSpace(mrenclave), strings.TrimSpace(c.Mrenclave)) {
+	mrenclave = strings.TrimSpace(mrenclave)
+	if len(c.Endpoints) == 0 {
+		for _, b := range c.builds() {
+			if strings.EqualFold(mrenclave, b) {
+				return true
+			}
+		}
+		return false
+	}
+	if !strings.EqualFold(mrenclave, strings.TrimSpace(c.Mrenclave)) {
 		return false
 	}
 	if len(endpoints) != len(c.Endpoints) {

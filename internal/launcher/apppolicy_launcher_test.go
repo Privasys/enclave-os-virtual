@@ -218,6 +218,28 @@ func TestApprovedConstellationRefusesAnotherVault(t *testing.T) {
 	}
 }
 
+// A builds-only pin lets a key load or move to any group of a listed build,
+// and refuses an unlisted build even on the same endpoints (Security,
+// 2026-12-14).
+func TestBuildsOnlyApprovalRefusesUnlistedBuild(t *testing.T) {
+	l := New(Config{}, zap.NewNop())
+	const appID = "11112222333344445555666677778888"
+	l.SetApprovedConstellations(approvedFor{appID: {Builds: []string{"old111", "new222"}}})
+	if err := l.checkApprovedConstellation(appID, "old111", []string{"a:1", "b:1"}); err != nil {
+		t.Fatalf("listed build refused: %v", err)
+	}
+	if err := l.checkApprovedConstellation(appID, "new222", []string{"x:1", "y:1"}); err != nil {
+		t.Fatalf("another group of a listed build refused: %v", err)
+	}
+	err := l.checkApprovedConstellation(appID, "evil333", []string{"a:1", "b:1"})
+	if err == nil || !strings.Contains(err.Error(), "owner approved") {
+		t.Fatalf("an unlisted build on the same endpoints: %v", err)
+	}
+	if err := l.requireApprovedConstellation(appID, "new222", []string{"x:1"}); err != nil {
+		t.Errorf("a backup on a listed build refused: %v", err)
+	}
+}
+
 // Load holds the launcher's lock, so the constellation check must not take it:
 // a second acquisition deadlocks the load, and a deadlocked load looks like a
 // container stuck pulling for ever (dev, 2026-09-21).

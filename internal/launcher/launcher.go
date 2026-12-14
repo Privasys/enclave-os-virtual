@@ -4029,7 +4029,7 @@ func (l *Launcher) matchApprovedConstellation(appIDRaw, mrenclave string, endpoi
 	}
 	if !approved.Matches(mrenclave, endpoints) {
 		return fmt.Errorf("this app's owner approved its data key on constellation %s (%s); the load request names %s (%s)",
-			approved.Mrenclave, strings.Join(approved.Endpoints, ", "),
+			strings.Join(append([]string{approved.Mrenclave}, approved.Builds...), " "), strings.Join(approved.Endpoints, ", "),
 			mrenclave, strings.Join(endpoints, ", "))
 	}
 	return nil

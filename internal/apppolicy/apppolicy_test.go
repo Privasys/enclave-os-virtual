@@ -288,6 +288,63 @@ func TestConstellationIsPinnedAndKept(t *testing.T) {
 	}
 }
 
+// A builds-only constellation pins the vault build, not the group: any group
+// running a listed build matches, an unlisted build never does, and a later
+// document naming none keeps it.
+func TestBuildsOnlyConstellation(t *testing.T) {
+	idp := newIdP()
+	s := newStore(t, idp)
+
+	withBuilds := docJSON(1, `,"constellation":{"builds":["abc123","DEF456"]}`)
+	if _, _, err := s.Accept(envelope(t, withBuilds, idp.approve(t, "owner-1", withBuilds)), testApp, testOwners); err != nil {
+		t.Fatal(err)
+	}
+	c := s.ConstellationFor(testApp)
+	if !c.Valid() || len(c.Builds) != 2 || len(c.Endpoints) != 0 {
+		t.Fatalf("builds not pinned: %+v", c)
+	}
+	for _, ok := range []struct {
+		mre string
+		eps []string
+	}{{"abc123", []string{"g1:1", "g1:2"}}, {"def456", []string{"g2:1"}}, {" ABC123 ", nil}} {
+		if !c.Matches(ok.mre, ok.eps) {
+			t.Errorf("listed build %q on %v refused", ok.mre, ok.eps)
+		}
+	}
+	// An unlisted build is refused, even on the very endpoints of a group
+	// that ran a listed one.
+	if c.Matches("deadbeef", []string{"g1:1", "g1:2"}) {
+		t.Error("an unlisted build matched on a known group's endpoints")
+	}
+	if c.Matches("", []string{"g1:1"}) {
+		t.Error("an empty measurement matched")
+	}
+
+	// A later document about peers alone keeps the builds.
+	peers := docJSON(2, `,"dependencies":{"entries":[]}`)
+	if _, _, err := s.Accept(envelope(t, peers, idp.approve(t, "owner-1", peers)), testApp, testOwners); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ConstellationFor(testApp); !got.Valid() || len(got.Builds) != 2 {
+		t.Errorf("the approved builds were lost: %+v", got)
+	}
+
+	// Mrenclave alone is a one-build pin; blanks and a group without its
+	// measurement pin nothing.
+	if one := (&Constellation{Mrenclave: "abc123"}); !one.Valid() || !one.Matches("abc123", nil) || one.Matches("def456", nil) {
+		t.Error("a single-build pin misbehaves")
+	}
+	for name, c := range map[string]*Constellation{
+		"empty":                 {},
+		"blank builds":          {Builds: []string{" ", ""}},
+		"endpoints, no measure": {Endpoints: []string{"v1:1"}, Builds: []string{"abc123"}},
+	} {
+		if c.Valid() {
+			t.Errorf("%s is valid", name)
+		}
+	}
+}
+
 func TestValidateDomains(t *testing.T) {
 	ok := [][]string{nil, {"app.example.com"}, {"a.example.com", "b-2.example.org"}}
 	for _, d := range ok {
