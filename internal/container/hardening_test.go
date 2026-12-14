@@ -5,8 +5,12 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/runtime-spec/specs-go"
 )
@@ -15,7 +19,7 @@ import (
 // other defaults stay.
 func TestAppHardeningDropsNetRaw(t *testing.T) {
 	defaults := []string{"CAP_CHOWN", "CAP_NET_BIND_SERVICE", "CAP_NET_RAW", "CAP_KILL"}
-	s := &specs.Spec{Process: &specs.Process{Capabilities: &specs.LinuxCapabilities{
+	s := &specs.Spec{Linux: &specs.Linux{}, Process: &specs.Process{Capabilities: &specs.LinuxCapabilities{
 		Bounding:  slices.Clone(defaults),
 		Effective: slices.Clone(defaults),
 		Permitted: slices.Clone(defaults),
@@ -65,4 +69,56 @@ func TestCreateAppliesAppHardening(t *testing.T) {
 		return
 	}
 	t.Fatal("Manager.Create not found in container.go")
+}
+
+// Every app container gets a seccomp filter, and the stored-spec check
+// refuses a spec without one.
+func TestAppHardeningAddsSeccomp(t *testing.T) {
+	s := &specs.Spec{Process: &specs.Process{Capabilities: &specs.LinuxCapabilities{}}, Linux: &specs.Linux{}}
+	if requireSeccompSpec(s) == nil {
+		t.Fatal("a spec without a filter passed")
+	}
+	for _, opt := range appHardening() {
+		if err := opt(context.Background(), nil, nil, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := requireSeccompSpec(s); err != nil {
+		t.Fatalf("hardened spec: %v", err)
+	}
+	if s.Linux.Seccomp.DefaultAction != specs.ActErrno {
+		t.Errorf("default action %q, want errno", s.Linux.Seccomp.DefaultAction)
+	}
+	for _, sc := range s.Linux.Seccomp.Syscalls {
+		for _, n := range sc.Names {
+			if strings.HasPrefix(n, "io_uring") {
+				t.Errorf("io_uring allowed: %v", sc)
+			}
+		}
+	}
+	if requireSeccompSpec(nil) == nil || requireSeccompSpec(&specs.Spec{}) == nil {
+		t.Fatal("an empty spec passed")
+	}
+}
+
+// The running self-check accepts only seccomp mode 2.
+func TestRequireSeccompRunning(t *testing.T) {
+	dir := t.TempDir()
+	prev, prevWait := seccompStatusPath, seccompWait
+	t.Cleanup(func() { seccompStatusPath, seccompWait = prev, prevWait })
+	seccompWait = 100 * time.Millisecond
+	for mode, ok := range map[string]bool{"2": true, "0": false, "1": false} {
+		p := filepath.Join(dir, "status-"+mode)
+		if err := os.WriteFile(p, []byte("Name:\tapp\nNoNewPrivs:\t1\nSeccomp:\t"+mode+"\nSeccomp_filters:\t1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		seccompStatusPath = func(int) string { return p }
+		if err := requireSeccompRunning(1); (err == nil) != ok {
+			t.Errorf("mode %s: %v", mode, err)
+		}
+	}
+	seccompStatusPath = func(int) string { return filepath.Join(dir, "absent") }
+	if requireSeccompRunning(1) == nil {
+		t.Error("an unreadable status passed")
+	}
 }

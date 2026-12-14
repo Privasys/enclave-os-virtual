@@ -828,6 +828,16 @@ func (m *Manager) Create(ctx context.Context, spec manifest.Container, img clien
 	if err != nil {
 		return nil, fmt.Errorf("container: failed to create %s: %w", spec.Name, err)
 	}
+	// Every app runs under a seccomp filter (hardening.go): refuse a stored
+	// spec without one before any process exists.
+	if stored, serr := container.Spec(ctx); serr != nil || requireSeccompSpec(stored) != nil {
+		if serr == nil {
+			serr = requireSeccompSpec(stored)
+		}
+		_ = container.Delete(ctx, client.WithSnapshotCleanup)
+		m.log.Error("container refused: no seccomp filter", zap.String("name", spec.Name), zap.Error(serr))
+		return nil, fmt.Errorf("container: refused %s: %w", spec.Name, serr)
+	}
 
 	// Create and start the task (== the running process).
 	task, err := container.NewTask(ctx, taskIO(spec.Name))
@@ -879,6 +889,16 @@ func (m *Manager) Create(ctx context.Context, spec manifest.Container, img clien
 		_, _ = task.Delete(ctx)
 		_ = container.Delete(ctx)
 		return nil, fmt.Errorf("container: failed to start task for %s: %w", spec.Name, err)
+	}
+	// The self-check: the running process is under its filter, or it is
+	// stopped and the load refused.
+	if err := requireSeccompRunning(int(task.Pid())); err != nil {
+		m.log.Error("container refused: running without seccomp", zap.String("name", spec.Name), zap.Error(err))
+		_ = task.Kill(ctx, 9)
+		_, _ = task.Delete(ctx, client.WithProcessKill)
+		network.Detach(spec.Port)
+		_ = container.Delete(ctx)
+		return nil, fmt.Errorf("container: refused %s: %w", spec.Name, err)
 	}
 
 	mc := &ManagedContainer{
