@@ -63,6 +63,8 @@ func TestWithholdToken(t *testing.T) {
 		{"staff to prod mail connector", staffToken(t), "50721673-d154-4c9f-9845-8942368fedd6", true},
 		{"staff to monitoring", staffToken(t), "e9de5530-41c3-471e-9566-c5c9a6d963bc", false},
 		{"user to monitoring", userToken(t), "218bc492-9ac5-4e3e-b8c2-692ab93e046a", false},
+		{"insights token to its own app", jwt(t, map[string]any{"aud": "app:0210457" + "2ca2f41e8ae2d24c0294e6f5e", "azp": "privasys-insights", "typ": "at+jwt", "sub": "acct"}), firstPartyApp, true},
+		{"insights token to another app", jwt(t, map[string]any{"aud": "app:abc", "azp": "privasys-insights", "sub": "acct"}), thirdPartyApp, true},
 		{"app id not normalised", userToken(t), strings.ToUpper(strings.ReplaceAll(firstPartyApp, "-", "")), false},
 	} {
 		if got := withholdToken(tc.tok, "roles", tc.app); got != tc.withhold {

@@ -130,6 +130,12 @@ func (v *Verifier) Verify(tokenStr string, rule AudienceRule) (*Claims, error) {
 	if _, ok := raw[ApprovalClaim]; ok {
 		return nil, errors.New("auth: a vault approval is not a bearer")
 	}
+	// An insights dashboard token is consumed by the runtime's own
+	// /__privasys/insights/ exchange only, never accepted as a bearer by any
+	// gate (owner, route or configure).
+	if azp, _ := raw["azp"].(string); azp == InsightsClientID {
+		return nil, errors.New("auth: an insights dashboard token is not a bearer")
+	}
 	c, err := v.claimsOf(raw)
 	if err != nil {
 		return nil, err

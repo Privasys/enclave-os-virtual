@@ -102,6 +102,11 @@ func withholdToken(tok, roleClaim, appID string) bool {
 	if p.Approval {
 		return true
 	}
+	// An insights dashboard token is the runtime's alone, whatever its
+	// audience: an app holding one could read its own usage as the reader.
+	if p.AZP == auth.InsightsClientID {
+		return true
+	}
 	// A tool token (act.client_id, for an app) is the runtime's to consume:
 	// the app learns the person from X-Privasys-Sub and never holds a token
 	// it could replay to bill them.
