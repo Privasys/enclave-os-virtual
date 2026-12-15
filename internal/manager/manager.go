@@ -268,7 +268,10 @@ type Server struct {
 	// looked up in appHosts. Wrapped by sessionRelay.Middleware so that
 	// SDK clients can run sealed-CBOR sessions against any container host
 	// without the container app having to implement the protocol itself.
-	appProxy *httputil.ReverseProxy
+	// It is the only way any request reaches a container (sealed, gateway,
+	// direct and relayed WebSocket legs all end here), and it never forwards
+	// a path under the runtime's reserved prefix (reservedpath.go).
+	appProxy reservedGuard
 
 	// policy holds each app's pinned policy key and last accepted sequence.
 	// nil when signed app policy is not configured.
@@ -403,7 +406,7 @@ func New(cfg Config, log *zap.Logger, l *launcher.Launcher, v *auth.Verifier) *S
 	sr.SetWSUpstream(func(host string) (string, bool) {
 		return s.lookupAppHost(host)
 	})
-	s.appProxy = &httputil.ReverseProxy{
+	s.appProxy.next = &httputil.ReverseProxy{
 		Rewrite: s.rewriteAppRequest,
 		// Billing headers are runtime-asserted, never app-asserted: scrub
 		// whatever the container set so an app cannot forge a charge or a

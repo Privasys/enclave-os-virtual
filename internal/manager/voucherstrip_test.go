@@ -20,7 +20,7 @@ func TestVoucherNeverReachesTheAppWithoutAVerifier(t *testing.T) {
 	}))
 	defer app.Close()
 	u, _ := url.Parse(app.URL)
-	s := &Server{log: zap.NewNop(), appProxy: httputil.NewSingleHostReverseProxy(u)}
+	s := &Server{log: zap.NewNop(), appProxy: reservedGuard{next: httputil.NewSingleHostReverseProxy(u)}}
 
 	r := httptest.NewRequest("POST", "/x", nil)
 	r.Header.Set(voucherHeader, "raw-voucher")

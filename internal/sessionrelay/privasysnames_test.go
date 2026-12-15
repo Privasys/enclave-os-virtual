@@ -26,6 +26,8 @@ var refusedPrivasysNames = []string{
 	"x-privasys-payer-refused",
 	// Between attested parties, never from a browser.
 	"x-privasys-on-behalf-of", "x-privasys-app-", "x-privasys-egress-", "x-privasys-attestation",
+	// From an app to the runtime, stripped from every response.
+	"x-privasys-insights-dimensions",
 }
 
 // Every X-Privasys-* name in the runtime's source is either one a caller may
