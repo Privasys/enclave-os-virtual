@@ -23,6 +23,7 @@
 //	  4.1 Workload App ID (apps.id, raw 16-byte UUID)
 //	  4.2 Workload Code Digest (SHA-256 of the OCI manifest)
 //	  4.3 Workload Image Ref
+//	  4.4 Workload Insights Block (Mini only; reserved, not used here)
 //	5.*  Workload configuration
 //	  5.1 Workload Config Merkle Root
 //	  5.2 Workload Configuration Hash
