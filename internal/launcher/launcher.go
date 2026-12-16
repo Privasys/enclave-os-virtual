@@ -266,6 +266,12 @@ type LoadRequest struct {
 	// HealthCheck defines how to verify the container is ready.
 	HealthCheck *manifest.HealthCheck `json:"health_check,omitempty"`
 
+	// Network is the confinement the app's manifest asks for
+	// (manifest.Network). Measured, and enforced by the runtime in the
+	// container's netns before the task starts (internal/network/egress.go):
+	// a request the runtime cannot enforce is refused, never run open.
+	Network *manifest.Network `json:"network,omitempty"`
+
 	// Storage is the requested size for a per-container encrypted volume
 	// (e.g. "1G", "500M"). If non-empty a LUKS2+AEAD logical volume of
 	// this size is created on the "containers" VG and bind-mounted into
@@ -459,6 +465,15 @@ func (r *LoadRequest) Validate() error {
 			return fmt.Errorf("config_api.path is required")
 		}
 	}
+	// The network block is refused here when the runtime could not build its
+	// rules (an unknown mode, no proxy uid, a health check without a port),
+	// so a confined app is never loaded open.
+	if err := r.Network.Validate(); err != nil {
+		return err
+	}
+	if _, err := network.EgressFor(r.Network, r.Port, r.HealthCheck); err != nil {
+		return err
+	}
 	return validateResourceDecls(r.ResourceDecls)
 }
 
@@ -484,6 +499,7 @@ func (r *LoadRequest) toContainerSpec() manifest.Container {
 		IngressAllowedPlatforms:  r.IngressAllowedPlatforms,
 		IngressAttestationServer: r.IngressAttestationServer,
 		Dependencies:             r.Dependencies,
+		Network:                  r.Network,
 	}
 	if r.Resources != nil {
 		spec.ResourceVCPUs = r.Resources.VCPUs
@@ -704,6 +720,11 @@ type Launcher struct {
 	// app claims. Empty for a plain volume.
 	storageFacts map[string]string
 
+	// egressFacts is OID 5.3 per container: the network confinement the
+	// runtime installed in its netns and read back (network.EgressFact).
+	// Absent when the manifest asks for none.
+	egressFacts map[string]string
+
 	// keyExportable is OID 6.2 per container: whether a person may export its
 	// volume key, from the key's policy read for the generation it opened.
 	// Absent when that read failed (6.2 is then left out).
@@ -879,6 +900,7 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 		directNextBranches: make(map[string][]byte),
 		directDomains:      make(map[string][]string),
 		storageFacts:       make(map[string]string),
+		egressFacts:        make(map[string]string),
 		keyExportable:      make(map[string]*bool),
 		exportablePending:  make(map[string]uint64),
 		backupRunner:       backup.NewRunner(log),
@@ -2296,6 +2318,11 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 	if fact := storageFact(req.Storage != "", declaresAppStorage(req.ResourceDecls)); fact != "" {
 		l.storageFacts[req.Name] = fact
 	}
+	if mc.EgressFact != "" {
+		l.egressFacts[req.Name] = mc.EgressFact
+	} else {
+		delete(l.egressFacts, req.Name)
+	}
 	l.freezeMu.Lock()
 	if req.ConfigAPI != nil {
 		l.configAPI[req.Name] = req.ConfigAPI
@@ -2493,6 +2520,7 @@ func (l *Launcher) unload(ctx context.Context, name string, keepOpen bool) error
 	delete(l.holderWrapKeys, name)
 	delete(l.holderNextWrapKeys, name)
 	delete(l.storageFacts, name)
+	delete(l.egressFacts, name)
 	delete(l.keyExportable, name)
 	delete(l.exportablePending, name)
 	l.freezeMu.Lock()
@@ -2948,7 +2976,8 @@ func (l *Launcher) ContainerExtensions(containerName string) ([]pkix.Extension, 
 	digest := l.imageDigests[containerName]
 	volEnc := l.volumeEncryption[containerName]
 
-	return oids.ContainerExtensions(root, digest, spec.Image, volEnc, l.keyExportable[containerName], l.storageFacts[containerName], l.appIDs[containerName]), nil
+	return append(oids.ContainerExtensions(root, digest, spec.Image, volEnc, l.keyExportable[containerName], l.storageFacts[containerName], l.appIDs[containerName]),
+		oids.EgressExtensions(l.egressFacts[containerName])...), nil
 }
 
 // TPMEvents returns the application event log for RTMR[3] replay verification.
@@ -3179,7 +3208,8 @@ func (l *Launcher) writeContainerExtensions(containerName, hostname string, port
 	// that). Includes the platform-assigned app id at OID 3.6 — the same
 	// mgmt-provided value stamped on vault identity leaves (MintVaultIdentity),
 	// never the container's self-declared /.well-known extensions.
-	exts := oids.ContainerExtensions(root, digest, spec.Image, volEnc, l.keyExportable[containerName], l.storageFacts[containerName], l.appIDs[containerName])
+	exts := append(oids.ContainerExtensions(root, digest, spec.Image, volEnc, l.keyExportable[containerName], l.storageFacts[containerName], l.appIDs[containerName]),
+		oids.EgressExtensions(l.egressFacts[containerName])...)
 	// Enclave Instance ID (OID 1.3), as on the manager's leaf: lets a client
 	// pin a deployment to the host it runs on.
 	if id := oids.IDBytes(l.cfg.EnclaveID); id != nil {

@@ -228,3 +228,37 @@ func TestPinnedDigestBytes(t *testing.T) {
 		t.Fatal("expected error for invalid digest hex")
 	}
 }
+
+// A network block the runtime could not enforce is refused at the request,
+// so a confined app is never loaded open.
+func TestValidateLoadRequestNetwork(t *testing.T) {
+	base := func(n *manifest.Network, hc *manifest.HealthCheck) LoadRequest {
+		return LoadRequest{Name: "a", Image: "img@sha256:abc", Port: 10026, Network: n, HealthCheck: hc}
+	}
+	ok := []LoadRequest{
+		base(nil, nil),
+		base(&manifest.Network{Egress: manifest.EgressProxyOnly, ProxyUID: 9400}, nil),
+		base(&manifest.Network{Egress: manifest.EgressProxyOnly, ProxyUID: 9400}, &manifest.HealthCheck{HTTP: "http://localhost:10026/health"}),
+	}
+	for i, r := range ok {
+		if err := r.Validate(); err != nil {
+			t.Errorf("ok %d: %v", i, err)
+		}
+	}
+	bad := []LoadRequest{
+		base(&manifest.Network{Egress: manifest.EgressProxyOnly}, nil),
+		base(&manifest.Network{Egress: "proxyonly", ProxyUID: 9400}, nil),
+		base(&manifest.Network{ProxyUID: 9400}, nil),
+		base(&manifest.Network{Egress: manifest.EgressProxyOnly, ProxyUID: 9400}, &manifest.HealthCheck{TCP: "localhost"}),
+	}
+	for i, r := range bad {
+		if err := r.Validate(); err == nil {
+			t.Errorf("bad %d accepted", i)
+		}
+	}
+	// The block reaches the spec the container manager measures and enforces.
+	r := base(&manifest.Network{Egress: manifest.EgressProxyOnly, ProxyUID: 9400}, nil)
+	if s := r.toContainerSpec(); s.Network == nil || s.Network.ProxyUID != 9400 {
+		t.Fatalf("spec network %+v", s.Network)
+	}
+}

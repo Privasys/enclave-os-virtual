@@ -100,6 +100,9 @@ type ManagedContainer struct {
 	// network.Attach. Empty for internal-only containers (no port). Callers
 	// dial the container at IP:Spec.Port instead of the old localhost:Port.
 	IP string
+	// EgressFact is what network.Attach installed and read back for a
+	// confined container (the value of OID 5.3), empty when it asks for none.
+	EgressFact string
 
 	pullProgress PullProgress
 	failure      string // why Status is failed, for status reports
@@ -862,15 +865,25 @@ func (m *Manager) Create(ctx context.Context, spec manifest.Container, img clien
 	// with eth0 + default route + egress already in place. An internal-only
 	// container (no external port) still gets an isolated netns; it just has no
 	// routable service, which is the desired isolation.
-	var containerIP string
+	//
+	// A confined container (manifest network.egress) gets its rules in the
+	// same step, read back before anything runs; it has no confinement
+	// without a port to attach, so that is refused too (EgressFor).
+	egress, eerr := network.EgressFor(spec.Network, spec.Port, spec.HealthCheck)
+	if eerr != nil {
+		_, _ = task.Delete(ctx)
+		_ = container.Delete(ctx)
+		return nil, fmt.Errorf("container: refused %s: %w", spec.Name, eerr)
+	}
+	var containerIP, egressFact string
 	if spec.Port > 0 {
-		ip, nerr := network.Attach(m.log, int(task.Pid()), spec.Port)
+		ip, fact, nerr := network.Attach(m.log, int(task.Pid()), spec.Port, egress)
 		if nerr != nil {
 			_, _ = task.Delete(ctx)
 			_ = container.Delete(ctx)
 			return nil, fmt.Errorf("container: failed to attach network for %s: %w", spec.Name, nerr)
 		}
-		containerIP = ip
+		containerIP, egressFact = ip, fact
 	}
 
 	// The task's mount namespace exists now and nothing in it has run: the
@@ -902,12 +915,13 @@ func (m *Manager) Create(ctx context.Context, spec manifest.Container, img clien
 	}
 
 	mc := &ManagedContainer{
-		Name:      spec.Name,
-		Spec:      spec,
-		Status:    StatusRunning,
-		Container: container,
-		Task:      task,
-		IP:        containerIP,
+		Name:       spec.Name,
+		Spec:       spec,
+		Status:     StatusRunning,
+		Container:  container,
+		Task:       task,
+		IP:         containerIP,
+		EgressFact: egressFact,
 	}
 
 	m.mu.Lock()
@@ -919,6 +933,7 @@ func (m *Manager) Create(ctx context.Context, spec manifest.Container, img clien
 		existing.Container = container
 		existing.Task = task
 		existing.IP = containerIP
+		existing.EgressFact = egressFact
 		existing.mu.Unlock()
 		mc = existing
 	} else {

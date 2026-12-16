@@ -6,7 +6,9 @@ package manifest
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"sort"
+	"strconv"
 
 	ratls "enclave-os-mini/clients/go/ratls"
 
@@ -111,6 +113,48 @@ type Container struct {
 	// code identity — the identity FOLD computed by mgmt/wallets is what
 	// makes deep dependency changes ripple.
 	Dependencies *ratls.DependencySet `yaml:"dependencies,omitempty"`
+
+	// Network is the container's network confinement, from the app's
+	// manifest. Measured into the config Merkle tree when set: an app that
+	// runs confined and the same app running open are different workloads
+	// to a verifier.
+	Network *Network `yaml:"network,omitempty"`
+}
+
+// EgressProxyOnly is the egress mode in which only the app's proxy uid may
+// open connections out of the container (internal/network/egress.go).
+const EgressProxyOnly = "proxy-only"
+
+// Network is what an app's manifest asks of the container's network.
+type Network struct {
+	// Egress is "" (no confinement) or EgressProxyOnly.
+	Egress string `yaml:"egress,omitempty" json:"egress,omitempty"`
+	// ProxyUID is the uid of the app's proxy process, the only one whose
+	// connections may leave the container under EgressProxyOnly. Required
+	// with it, and never 0: every root process would match.
+	ProxyUID int `yaml:"proxy_uid,omitempty" json:"proxy_uid,omitempty"`
+}
+
+// Validate refuses a network block the runtime could not enforce as written.
+// An unknown mode is refused, never ignored: a typo must not run open.
+func (n *Network) Validate() error {
+	if n == nil {
+		return nil
+	}
+	switch n.Egress {
+	case "":
+		if n.ProxyUID != 0 {
+			return fmt.Errorf("network.proxy_uid is set without network.egress")
+		}
+		return nil
+	case EgressProxyOnly:
+		if n.ProxyUID <= 0 || n.ProxyUID > 0x7FFFFFFF {
+			return fmt.Errorf("network.egress %s needs network.proxy_uid, a uid other than 0", EgressProxyOnly)
+		}
+		return nil
+	default:
+		return fmt.Errorf("network.egress %q is not a mode this runtime knows (only %q)", n.Egress, EgressProxyOnly)
+	}
 }
 
 // HealthCheck defines a container health check.
@@ -223,6 +267,15 @@ func (c *Container) ContainerMerkleTree(imageDigest []byte) *merkle.Tree {
 		leaves = append(leaves, merkle.Leaf{
 			Name: "container.internal",
 			Data: []byte{1},
+		})
+	}
+
+	// Network confinement. Present only when a mode is set, so the root of
+	// every container without one is unchanged.
+	if c.Network != nil && c.Network.Egress != "" {
+		leaves = append(leaves, merkle.Leaf{
+			Name: "container.network",
+			Data: []byte("egress=" + c.Network.Egress + "\x00proxy_uid=" + strconv.Itoa(c.Network.ProxyUID)),
 		})
 	}
 

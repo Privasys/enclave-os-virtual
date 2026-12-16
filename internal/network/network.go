@@ -307,8 +307,26 @@ func WriteContainerHosts(name, hostname string) (string, error) {
 
 // Attach wires a freshly-created container (identified by its init PID, i.e.
 // its netns) to the bridge on its deterministic IP. Call after the containerd
-// task is created but BEFORE it is started. Returns the assigned IP.
-func Attach(log *zap.Logger, pid int, port int) (string, error) {
+// task is created but BEFORE it is started. Returns the assigned IP and, when
+// egress is not nil, the attested fact of the rules installed and read back
+// (egress.go). Any error leaves no veth behind; the caller must not start the
+// task.
+func Attach(log *zap.Logger, pid int, port int, egress *Egress) (string, string, error) {
+	ip, err := attach(log, pid, port)
+	if err != nil || egress == nil {
+		return ip, "", err
+	}
+	fact, err := installEgress(fmt.Sprintf("%d", pid), egress)
+	if err != nil {
+		Detach(port)
+		return "", "", err
+	}
+	log.Info("container egress confined to its proxy uid",
+		zap.Int("port", port), zap.Int("proxy_uid", egress.ProxyUID), zap.Ints("in_ports", egress.InPorts), zap.String("fact", fact))
+	return ip, fact, nil
+}
+
+func attach(log *zap.Logger, pid int, port int) (string, error) {
 	ip := ContainerIP(port)
 	host := hostVeth(port)
 	tmp := "tmp" + host

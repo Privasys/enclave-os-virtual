@@ -138,6 +138,23 @@ var WorkloadKeySource = oid(6, 1)
 // became Workload Key Exportable; both moved in the same release.
 var WorkloadStorage = oid(6, 4)
 
+// WorkloadNetworkEgress states the network confinement the runtime installed
+// in the container's netns and read back, as UTF-8 "proxy-only sha256:<hex>"
+// (the hash of the normalised iptables-save read-back, IPv4 then a NUL byte
+// then IPv6; internal/network/egress.go). Never what the app claims: absent
+// when the manifest asks for no confinement, and a container whose rules did
+// not install never starts. The mode it asks for is also in the config Merkle
+// root (container.network). Formerly reserved.
+var WorkloadNetworkEgress = oid(5, 3)
+
+// EgressExtensions is OID 5.3 for fact, or nothing when fact is empty.
+func EgressExtensions(fact string) []pkix.Extension {
+	if fact == "" {
+		return nil
+	}
+	return []pkix.Extension{Extension(WorkloadNetworkEgress, []byte(fact))}
+}
+
 // WorkloadKeyExportable says whether a PERSON (the key's owner, or a member
 // the owner chose) may export the container's volume key, as a DER BOOLEAN:
 // exactly 01 01 FF (exportable) or 01 01 00 (no person can export it). It is

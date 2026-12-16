@@ -87,3 +87,46 @@ func TestCombinedImagesHash(t *testing.T) {
 		t.Fatal("combined images hash is not deterministic")
 	}
 }
+
+// Network confinement is measured, and a container without it keeps the root
+// it had before the network leaf existed.
+func TestContainerMerkleTreeMeasuresNetwork(t *testing.T) {
+	digest := []byte{0xAA, 0xBB, 0xCC}
+	open := sampleContainers()[0]
+	confined := open
+	confined.Network = &Network{Egress: EgressProxyOnly, ProxyUID: 9400}
+	other := open
+	other.Network = &Network{Egress: EgressProxyOnly, ProxyUID: 9401}
+	r0, r1, r2 := open.ContainerMerkleTree(digest).Root(), confined.ContainerMerkleTree(digest).Root(), other.ContainerMerkleTree(digest).Root()
+	if r0 == r1 || r1 == r2 {
+		t.Fatal("the network block does not change the root")
+	}
+	empty := open
+	empty.Network = &Network{}
+	if empty.ContainerMerkleTree(digest).Root() != r0 {
+		t.Fatal("an empty network block changed the root")
+	}
+	const want = "62f2daccfba3a50342ad84b522ab5bd4856b8cb4ac33060c2f018207e8fb84c3"
+	if got := hex.EncodeToString(r0[:]); got != want {
+		t.Fatalf("open container root = %s, want %s", got, want)
+	}
+}
+
+func TestNetworkValidate(t *testing.T) {
+	for _, ok := range []*Network{nil, {}, {Egress: EgressProxyOnly, ProxyUID: 9400}} {
+		if err := ok.Validate(); err != nil {
+			t.Errorf("%+v: %v", ok, err)
+		}
+	}
+	for _, bad := range []*Network{
+		{Egress: EgressProxyOnly},
+		{Egress: EgressProxyOnly, ProxyUID: -5},
+		{Egress: "Proxy-Only", ProxyUID: 9400},
+		{Egress: "open", ProxyUID: 9400},
+		{ProxyUID: 9400},
+	} {
+		if err := bad.Validate(); err == nil {
+			t.Errorf("%+v accepted", bad)
+		}
+	}
+}
