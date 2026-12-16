@@ -122,3 +122,49 @@ func TestCleanFirstBootStillCreates(t *testing.T) {
 		}
 	}
 }
+
+// timeoutConn stops answering after a number of exports across the fleet.
+type timeoutConn struct {
+	fakeConn
+	exports *int
+	failAt  int
+}
+
+func (c timeoutConn) ExportKey(ctx context.Context, handle string) ([]byte, error) {
+	*c.exports++
+	if *c.exports >= c.failAt {
+		return nil, errors.New("ratls dial: attest response: i/o timeout")
+	}
+	return c.fakeConn.ExportKey(ctx, handle)
+}
+
+// A vault that does not answer the re-check is not a key that appeared: the
+// create is still refused (it cannot be shown absent), and the reason says a
+// vault did not answer, not that a key move is under way.
+func TestUnansweredRecheckRefusesAsUnanswered(t *testing.T) {
+	vs := map[string]*fakeVault{"a:1": {}, "b:1": {}, "c:1": {}}
+	n := 0
+	raceFleet(t, vs, func(ep string, fc fakeConn) vaultConn {
+		if ep != "b:1" {
+			return fc
+		}
+		// b answers phase 1 (absent), then times out on the re-check.
+		return timeoutConn{fakeConn: fc, exports: &n, failAt: 2}
+	})
+	_, _, _, err := ResolveOrProvision(context.Background(), zap.NewNop(), cfgOf("a:1", "b:1", "c:1"), "k/v21", "grant", nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "could not be confirmed absent on 1 of 3 vaults") || strings.Contains(err.Error(), "appeared") {
+		t.Fatalf("err = %v", err)
+	}
+	if createdAny(vs, "k/v21") {
+		t.Fatal("a share was created")
+	}
+}
+
+// present counts every form of "the vault holds it", and never a vault that
+// did not answer.
+func TestCollectedPresent(t *testing.T) {
+	c := collected{byGen: map[string][]*vault.Share{"g": {{}, {}}}, denied: 1, deleted: 1, undecodable: 1, unavailable: 4, notFound: 2}
+	if got := c.present(); got != 5 {
+		t.Fatalf("present = %d, want 5", got)
+	}
+}

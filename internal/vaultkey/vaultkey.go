@@ -363,7 +363,25 @@ type collected struct {
 	notFound int // vaults that report the handle absent
 	deleted  int // vaults that report it deleted (a tombstone until expiry)
 	denied   int // vaults that hold it but refuse this measurement
-	lastErr  error
+	// undecodable is vaults that returned something for the handle that is
+	// not a share this runtime reads: the handle is there, in some form.
+	undecodable int
+	// unavailable is vaults that gave no answer about the handle at all
+	// (dial, TLS or attestation failure, a timeout): neither present nor
+	// absent.
+	unavailable int
+	lastErr     error
+}
+
+// present is the number of vaults that answered that they hold the handle in
+// some form: a share, a refusal of this measurement, a tombstone, or
+// something undecodable. A vault that gave no answer is not counted.
+func (c collected) present() int {
+	n := c.denied + c.deleted + c.undecodable
+	for _, shares := range c.byGen {
+		n += len(shares)
+	}
+	return n
 }
 
 // collect exports this vault's share of handle from every endpoint. Never
@@ -378,6 +396,7 @@ func collect(ctx context.Context, log *zap.Logger, cfg Config, opts vault.DialOp
 			gen, share, derr := decode(material)
 			if derr != nil {
 				log.Warn("undecodable share", zap.String("vault", ep), zap.Error(derr))
+				c.undecodable++
 				continue
 			}
 			c.byGen[gen] = append(c.byGen[gen], share)
@@ -394,6 +413,7 @@ func collect(ctx context.Context, log *zap.Logger, cfg Config, opts vault.DialOp
 			c.denied++
 		default:
 			c.lastErr = err
+			c.unavailable++
 			log.Warn("vault unavailable", zap.String("vault", ep), zap.Error(err))
 		}
 	}
@@ -516,8 +536,15 @@ func resolveOrProvision(ctx context.Context, log *zap.Logger, cfg Config, handle
 	// the carried value stands only if the carry reached threshold. Closing
 	// that needs a vault-side compare-and-create. Over a volume that holds
 	// data, the launcher's BeforeProvision refuses before any of this.
-	if again := collect(ctx, log, cfg, opts, handle, decodeShare); len(again.byGen) > 0 || again.denied > 0 || again.deleted > 0 || again.notFound != len(cfg.Endpoints) {
-		return "", "", false, fmt.Errorf("vaultkey: key %q appeared on %d of %d vaults while it was about to be created (a key move or another create in progress): refusing to create; retry once the move is done", handle, len(cfg.Endpoints)-again.notFound, len(cfg.Endpoints))
+	//
+	// Both cases refuse: a vault that holds the handle now, and a vault that
+	// did not answer (it cannot be shown absent). They are told apart, so a
+	// timeout does not read as a key move.
+	if again := collect(ctx, log, cfg, opts, handle, decodeShare); again.notFound != len(cfg.Endpoints) {
+		if p := again.present(); p > 0 {
+			return "", "", false, fmt.Errorf("vaultkey: key %q appeared on %d of %d vaults while it was about to be created (a key move or another create in progress): refusing to create; retry once the move is done", handle, p, len(cfg.Endpoints))
+		}
+		return "", "", false, fmt.Errorf("vaultkey: key %q could not be confirmed absent on %d of %d vaults just before it was created (no answer: %v): refusing to create; retry when every vault answers", handle, again.unavailable, len(cfg.Endpoints), again.lastErr)
 	}
 
 	// ---- Phase 2: first boot — generate + create -----------------------
