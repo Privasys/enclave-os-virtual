@@ -47,4 +47,10 @@ From the manifest (`proxy_uid`, the app port and the health check port):
 
 That is the normalised read-back: the runtime drops iptables-save's comment lines (they carry a timestamp) and sets every chain counter to `[0:0]`. The text is iptables-save's own canonical form for iptables 1.8.10 (nf_tables), the version in the runtime image. A different iptables in a later image could print the same rules differently; the reference implementation is `Egress.Rules` and `EgressFact` in `internal/network/egress.go`, and the release notes say when that version changes.
 
-Example: `proxy_uid` 9400, app port 10026, no separate health check port. The IPv4 text is the block above with those values, and the IPv6 text is the same without the `-s 10.88.0.1/32` line.
+Example: `proxy_uid` 9400, app port 10026, no separate health check port. The IPv4 text is the block above with those values, and the IPv6 text is the same without the `-s 10.88.0.1/32` line. The 5.3 value is:
+
+```
+proxy-only sha256:fd0a24c1bfd9272d83001a1c5ddfb3e0fcedc6c8c53b31960918ab5eea3b7c94
+```
+
+The runtime's tests pin this value (`TestEgressFactDocExample`), so the code and this note cannot drift apart unnoticed.

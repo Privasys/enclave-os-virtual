@@ -238,3 +238,15 @@ func TestInstallEgress(t *testing.T) {
 		})
 	}
 }
+
+// The worked example in docs/egress-proxy-only.md: proxy_uid 9400, app port
+// 10026, no separate health check port. A verifier checks its own
+// implementation against this value.
+func TestEgressFactDocExample(t *testing.T) {
+	e := &Egress{ProxyUID: 9400, InPorts: []int{10026}}
+	got := EgressFact(e.Rules(false), e.Rules(true))
+	const want = "proxy-only sha256:fd0a24c1bfd9272d83001a1c5ddfb3e0fcedc6c8c53b31960918ab5eea3b7c94"
+	if got != want {
+		t.Fatalf("doc example: %s, want %s", got, want)
+	}
+}
