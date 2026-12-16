@@ -219,6 +219,10 @@ Each container receives an independent **LVM logical volume** with its own LUKS2
 
 Container volumes live on the data PD's LVM volume group (not on the boot disk). Choose the PD size at instance creation time (e.g. `--create-disk=size=50,device-name=data` for ~46 GB of container storage).
 
+### Container network
+
+Containers reach public IPv4 addresses only. They cannot reach private or reserved addresses (RFC 1918, carrier-grade NAT, link-local including the cloud metadata service, loopback, multicast and the other reserved ranges), other containers except through the manager, or anything over IPv6. Container DNS uses the host's upstream resolvers only when they are public, and 1.1.1.1 and 8.8.8.8 otherwise. An app that needs a service on a private network must reach it through a public endpoint.
+
 ## Trusted time
 
 A TDX guest takes its wall clock from the host, and every expiry check

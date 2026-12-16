@@ -158,12 +158,8 @@ func Setup(log *zap.Logger) error {
 	// this FORWARD drop leaves platform access untouched. Inserted at the head
 	// of FORWARD so it wins over any later accept rule; check-then-insert keeps
 	// it idempotent across manager reboots.
-	for _, rule := range forwardDrops() {
-		if exec.Command("iptables", append([]string{"-C", "FORWARD"}, rule...)...).Run() != nil {
-			if err := run("iptables", append([]string{"-I", "FORWARD", "1"}, rule...)...); err != nil {
-				return fmt.Errorf("network: forward guard %v: %w", rule, err)
-			}
-		}
+	if err := guardForward(); err != nil {
+		return fmt.Errorf("network: %w", err)
 	}
 	// The management API binds on all interfaces so BOTH the host (Caddy,
 	// health probes at localhost:9443) and containers (at the gateway) reach it
@@ -214,11 +210,12 @@ func writeResolvConf() error {
 }
 
 // buildResolvConf returns the container resolv.conf body: systemd-resolved's
-// upstream nameservers with any link-local metadata resolver (169.254.x)
-// removed, falling back to public DNS when that leaves none. The strip is
-// essential, not cosmetic: on GCE the DHCP-issued upstream IS the metadata IP
-// (169.254.169.254), so copying it verbatim would black-hole container DNS now
-// that Setup drops container->link-local. Only nameserver lines are
+// upstream nameservers that are globally routable IPv4 addresses, falling back
+// to public DNS when that leaves none. Containers reach no private or reserved
+// address (forwardDrops) and have no IPv6, so any other upstream would
+// black-hole container DNS: on GCE the DHCP-issued upstream IS the metadata IP
+// (169.254.169.254). A host resolver on a private address would also see every
+// name a container looks up. Only nameserver lines are
 // propagated; search/options are dropped (they reference host-internal zones
 // containers should not chase).
 func buildResolvConf() []byte {
@@ -234,8 +231,8 @@ func resolvConfFrom(upstream []byte) []byte {
 	for _, line := range strings.Split(string(upstream), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) >= 2 && fields[0] == "nameserver" {
-			if strings.HasPrefix(fields[1], "169.254.") {
-				continue // link-local metadata resolver — unreachable from containers
+			if !isGlobalIPv4(fields[1]) {
+				continue // unreachable from containers (see forwardDrops), or IPv6
 			}
 			nameservers = append(nameservers, fields[1])
 		}
@@ -385,10 +382,82 @@ func Detach(port int) {
 //     identity header. Apps are reached only from the guest itself (the
 //     manager's proxy, a local path that never crosses FORWARD); replies to
 //     an app's own egress are ESTABLISHED and still pass.
+//   - containers never reach a private or reserved address outside the
+//     bridge (nonGlobalCIDRs): the guest's own network (on GCP the VPC, where
+//     other VMs' internal ports and sshd answer), carrier-grade NAT, and the
+//     documentation, benchmarking, multicast and reserved ranges. A customer
+//     app that needs its own private network goes through a public endpoint.
 func forwardDrops() [][]string {
-	return [][]string{
+	rules := [][]string{
 		{"-s", Subnet, "-d", linkLocalCIDR, "-j", "DROP"},
 		{"-i", BridgeName, "-o", BridgeName, "-j", "DROP"},
 		{"-o", BridgeName, "!", "-i", BridgeName, "-m", "conntrack", "--ctstate", "NEW", "-j", "DROP"},
 	}
+	for _, cidr := range nonGlobalCIDRs {
+		rules = append(rules, []string{"-s", Subnet, "!", "-o", BridgeName, "-d", cidr, "-j", "DROP"})
+	}
+	return rules
 }
+
+// nonGlobalCIDRs are the IPv4 ranges that are not globally routable (RFC 6890
+// and its updates), less 169.254.0.0/16, which keeps its own rule. The bridge
+// subnet sits inside 10.0.0.0/8: these rules carry "! -o privasys0", and
+// traffic between containers is dropped by its own rule.
+var nonGlobalCIDRs = []string{
+	"0.0.0.0/8",
+	"10.0.0.0/8",
+	"100.64.0.0/10",
+	"127.0.0.0/8",
+	"172.16.0.0/12",
+	"192.0.0.0/24",
+	"192.0.2.0/24",
+	"192.88.99.0/24",
+	"192.168.0.0/16",
+	"198.18.0.0/15",
+	"198.51.100.0/24",
+	"203.0.113.0/24",
+	"224.0.0.0/4",
+	"240.0.0.0/4",
+}
+
+// isGlobalIPv4 reports whether s is an IPv4 address outside every range a
+// container is kept from (link-local and nonGlobalCIDRs).
+func isGlobalIPv4(s string) bool {
+	ip := net.ParseIP(s)
+	if ip == nil || ip.To4() == nil {
+		return false
+	}
+	for _, cidr := range append([]string{linkLocalCIDR}, nonGlobalCIDRs...) {
+		if _, n, err := net.ParseCIDR(cidr); err != nil || n.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+// guardForward inserts at the head of FORWARD every forwardDrops rule that is
+// not there yet, then checks that each one is in force. A rule that did not
+// take is an error, and Setup refuses to start, as for the source filters.
+func guardForward() error {
+	for _, rule := range forwardDrops() {
+		if !iptablesHas(append([]string{"FORWARD"}, rule...)) {
+			if err := iptables(append([]string{"-I", "FORWARD", "1"}, rule...)...); err != nil {
+				return fmt.Errorf("forward guard %v: %w", rule, err)
+			}
+		}
+	}
+	for _, rule := range forwardDrops() {
+		if !iptablesHas(append([]string{"FORWARD"}, rule...)) {
+			return fmt.Errorf("forward guard %v is not in force after setup; refusing to start", rule)
+		}
+	}
+	return nil
+}
+
+// iptables and iptablesHas run the binary; a test replaces them.
+var (
+	iptables    = func(args ...string) error { return run("iptables", args...) }
+	iptablesHas = func(rule []string) bool {
+		return exec.Command("iptables", append([]string{"-C"}, rule...)...).Run() == nil
+	}
+)
