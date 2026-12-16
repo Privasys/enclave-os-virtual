@@ -869,7 +869,7 @@ func (m *Manager) Create(ctx context.Context, spec manifest.Container, img clien
 	// A confined container (manifest network.egress) gets its rules in the
 	// same step, read back before anything runs; it has no confinement
 	// without a port to attach, so that is refused too (EgressFor).
-	egress, eerr := network.EgressFor(spec.Network, spec.Port, spec.HealthCheck)
+	egress, eerr := egressFor(spec, m.usernsRemap)
 	if eerr != nil {
 		_, _ = task.Delete(ctx)
 		_ = container.Delete(ctx)
