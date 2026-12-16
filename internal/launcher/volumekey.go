@@ -129,3 +129,7 @@ func (l *Launcher) resolveVolumeKey(ctx context.Context, req LoadRequest, digest
 	vk.check = volumeKeyCheck(keyHex)
 	return vk, nil
 }
+
+// resolveSessionRelaySeed gets a session-relay identity seed from the vaults.
+// Replaced in tests.
+var resolveSessionRelaySeed = vaultkey.ResolveOrProvision

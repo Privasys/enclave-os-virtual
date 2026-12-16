@@ -379,6 +379,16 @@ func (m *Manager) SetEncStaticKeyForHost(host string, k *ecdh.PrivateKey) error 
 	return nil
 }
 
+// ClearEncStaticKeyForHost forgets a Host's identity key, vault-installed or
+// ephemeral, when the app behind it goes (unload, or a load that failed after
+// installing it). The next app on that Host gets its own key, never this one:
+// sessions are sealed to it.
+func (m *Manager) ClearEncStaticKeyForHost(host string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.encKeys, hostKey(host))
+}
+
 // EncStaticKeyFromSeed deterministically rebuilds the P-256 identity key
 // from 32 bytes of vault material (the private scalar stored at first
 // boot), so the same vault secret yields the same enc_pub across

@@ -25,6 +25,7 @@ func (*fakeAppHostRouter) RegisterAppHost(string, string)                      {
 func (*fakeAppHostRouter) UnregisterAppHost(string)                            {}
 func (*fakeAppHostRouter) RegisterIngressPolicy(string, IngressPolicy)         {}
 func (*fakeAppHostRouter) SetSessionRelayIdentityKeySeed(string, []byte) error { return nil }
+func (*fakeAppHostRouter) ClearSessionRelayIdentityKey(string)                 {}
 func (*fakeAppHostRouter) SetSurfaces(string, *surfaces.Surfaces)              {}
 func (f *fakeAppHostRouter) SetExpectedWorkloadDigest(_ string, d ...[32]byte) {
 	f.gotDigest = d[0]

@@ -29,6 +29,7 @@ func (r *recordingRouter) RegisterIngressPolicy(hostname string, policy IngressP
 	r.host, r.policy, r.calls = hostname, policy, r.calls+1
 }
 func (r *recordingRouter) SetSessionRelayIdentityKeySeed(string, []byte) error { return nil }
+func (r *recordingRouter) ClearSessionRelayIdentityKey(string)                 {}
 func (r *recordingRouter) SetExpectedWorkloadDigest(string, ...[32]byte)       {}
 func (r *recordingRouter) SetSurfaces(string, *surfaces.Surfaces)              {}
 

@@ -664,7 +664,7 @@ type Launcher struct {
 	// only on a successful install, so a transient vault failure retries on
 	// the next Load (enc-pub-plan.md, Sc 2).
 	srKeyMu       sync.Mutex
-	srKeyResolved map[string]bool
+	srKeyResolved map[string]string
 
 	// dekOrigin is the data-encryption key origin string
 	// ("byok:<fingerprint>").  Empty when the data partition is not
@@ -1367,6 +1367,10 @@ type AppHostRouter interface {
 	// container Load that carries a session-relay handle and hands the
 	// (host, seed) to the manager. Each app has its own enc_pub.
 	SetSessionRelayIdentityKeySeed(host string, seed []byte) error
+	// ClearSessionRelayIdentityKey forgets a Host's session-relay identity
+	// key when the app behind it goes, so the next app on that Host never
+	// serves with it.
+	ClearSessionRelayIdentityKey(host string)
 
 	// SetExpectedWorkloadDigest arms the per-app workload-digest wake for a
 	// Host (enc-pub-plan.md, Sc 1): a silent-rebind voucher whose field-4
@@ -1406,28 +1410,40 @@ func (l *Launcher) SetAppHostRouter(r AppHostRouter) {
 // It reuses req's vault addressing + this app's attested identity (image
 // digest + app-id): the key's policy pins the platform measurement and the
 // app-id but OMITS the image digest, so it survives app-code upgrades.
-// Resolved once per Host (each app independently); best-effort, so any
+// Resolved once per Host for one app id and handle; best-effort, so any
 // failure keeps the host's ephemeral key and the worst case is today's
-// behaviour (a restart forces a re-auth for that app).
-func (l *Launcher) resolveSessionRelayKey(ctx context.Context, req LoadRequest, host string, imageDigest []byte) {
-	if req.SessionRelayKeyHandle == "" || l.appHostRouter == nil || host == "" {
-		return
+// behaviour (a restart forces a re-auth for that app). It reports whether
+// this call installed a key, so a load that then fails can undo it.
+//
+// A Host whose key was installed for another app id or handle has that key
+// forgotten first, whatever happens next: sessions to a Host are sealed to
+// its key, so one app must never serve with another's.
+func (l *Launcher) resolveSessionRelayKey(ctx context.Context, req LoadRequest, host string, imageDigest []byte) bool {
+	if l.appHostRouter == nil || host == "" {
+		return false
 	}
+	id := srKeyID(req)
 	l.srKeyMu.Lock()
 	if l.srKeyResolved == nil {
-		l.srKeyResolved = make(map[string]bool)
+		l.srKeyResolved = make(map[string]string)
 	}
-	done := l.srKeyResolved[host]
+	prev, had := l.srKeyResolved[host]
 	l.srKeyMu.Unlock()
-	if done {
-		return
+	if had && prev == id && req.SessionRelayKeyHandle != "" {
+		return false
+	}
+	if had {
+		l.forgetSessionRelayKey(host)
+	}
+	if req.SessionRelayKeyHandle == "" {
+		return false
 	}
 
 	// Load calls this before it takes l.mu; the deadline still bounds a vault
 	// that never answers.
 	ctx, cancel := context.WithTimeout(ctx, vaultCallTimeout)
 	defer cancel()
-	seedHex, _, _, err := vaultkey.ResolveOrProvision(ctx, l.log, vaultkey.Config{
+	seedHex, _, _, err := resolveSessionRelaySeed(ctx, l.log, vaultkey.Config{
 		Endpoints:                req.VaultEndpoints,
 		MrenclaveHex:             req.VaultMrenclave,
 		AttestationServerURL:     req.VaultAttestationServer,
@@ -1439,20 +1455,41 @@ func (l *Launcher) resolveSessionRelayKey(ctx context.Context, req LoadRequest, 
 	if err != nil {
 		l.log.Warn("session-relay identity key: vault resolve failed; keeping ephemeral key (restarts force re-auth)",
 			zap.String("host", host), zap.String("handle", req.SessionRelayKeyHandle), zap.Error(err))
-		return
+		return false
 	}
 	seed, err := hex.DecodeString(seedHex)
 	if err != nil {
 		l.log.Warn("session-relay identity key: bad seed encoding; keeping ephemeral key", zap.Error(err))
-		return
+		return false
 	}
 	if err := l.appHostRouter.SetSessionRelayIdentityKeySeed(host, seed); err != nil {
 		l.log.Warn("session-relay identity key: install failed; keeping ephemeral key", zap.Error(err))
+		return false
+	}
+	l.srKeyMu.Lock()
+	l.srKeyResolved[host] = id
+	l.srKeyMu.Unlock()
+	return true
+}
+
+// srKeyID is what a Host's installed session-relay key belongs to: the app id
+// and the key's handle.
+func srKeyID(req LoadRequest) string {
+	return AppIDHex(req.AppId) + "|" + req.SessionRelayKeyHandle
+}
+
+// forgetSessionRelayKey drops a Host's session-relay identity key from the
+// manager and from the cache, so the next app on the Host resolves its own.
+func (l *Launcher) forgetSessionRelayKey(host string) {
+	if host == "" {
 		return
 	}
 	l.srKeyMu.Lock()
-	l.srKeyResolved[host] = true
+	delete(l.srKeyResolved, host)
 	l.srKeyMu.Unlock()
+	if l.appHostRouter != nil {
+		l.appHostRouter.ClearSessionRelayIdentityKey(host)
+	}
 }
 
 // armSessionRelayWorkloadDigest computes this container's workload digest
@@ -2006,9 +2043,18 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 	// keeps the host's ephemeral key, enc-pub-plan.md, Sc 2). Installing it
 	// before the route exists is harmless: the Host serves nothing until
 	// the route is added under l.mu below.
+	// A load that fails after installing it takes it away again: the
+	// hostname claim is released with the failed load, and the next app to
+	// claim the Host must not serve with this one's key.
+	srInstalled, loaded := false, false
 	if l.caddyClient != nil && spec.Hostname != "" && !req.Internal {
-		l.resolveSessionRelayKey(ctx, req, spec.Hostname, digest)
+		srInstalled = l.resolveSessionRelayKey(ctx, req, spec.Hostname, digest)
 	}
+	defer func() {
+		if srInstalled && !loaded {
+			l.forgetSessionRelayKey(spec.Hostname)
+		}
+	}()
 
 	// The rest changes launcher state, so it runs under l.mu again. A stop
 	// that came while the image was downloading ends the load here (the
@@ -2364,6 +2410,7 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		zap.Int("total_containers", len(l.specs)),
 	)
 
+	loaded = true
 	return digest, nil
 }
 
@@ -2508,6 +2555,9 @@ func (l *Launcher) unload(ctx context.Context, name string, keepOpen bool) error
 			}
 			if l.appHostRouter != nil {
 				l.appHostRouter.UnregisterAppHost(removedSpec.Hostname)
+				// The app goes with its session-relay key: the next app on this
+				// Host resolves its own.
+				l.forgetSessionRelayKey(removedSpec.Hostname)
 			}
 			if l.hostOwnerLocked(removedSpec.Hostname) == "" {
 				if err := extensions.Remove(l.cfg.ExtensionsDir, removedSpec.Hostname); err != nil {

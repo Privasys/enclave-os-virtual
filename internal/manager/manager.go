@@ -455,6 +455,13 @@ func (s *Server) SetSessionRelayIdentityKeySeed(host string, seed []byte) error 
 	return nil
 }
 
+// ClearSessionRelayIdentityKey forgets a Host's session-relay identity key
+// (launcher.AppHostRouter).
+func (s *Server) ClearSessionRelayIdentityKey(host string) {
+	s.sessionRelay.ClearEncStaticKeyForHost(host)
+	s.log.Info("session-relay identity key cleared", zap.String("host", host))
+}
+
 // RegisterAppHost wires a container hostname to its loopback upstream
 // (e.g. "localhost:8000"). Subsequent requests reaching the manager with
 // Host == hostname are reverse-proxied there, after passing through the
