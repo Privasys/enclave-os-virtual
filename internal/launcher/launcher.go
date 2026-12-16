@@ -1423,7 +1423,8 @@ func (l *Launcher) resolveSessionRelayKey(ctx context.Context, req LoadRequest, 
 		return
 	}
 
-	// Load calls this holding l.mu: a vault that never answers must not hold it.
+	// Load calls this before it takes l.mu; the deadline still bounds a vault
+	// that never answers.
 	ctx, cancel := context.WithTimeout(ctx, vaultCallTimeout)
 	defer cancel()
 	seedHex, _, _, err := vaultkey.ResolveOrProvision(ctx, l.log, vaultkey.Config{
@@ -1994,6 +1995,21 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		}
 	}
 
+	// The volume key, from the vaults, before l.mu (resolveVolumeKey says why).
+	vk, err := l.resolveVolumeKey(ctx, req, digest)
+	if err != nil {
+		return nil, err
+	}
+	// This app's session-relay identity key (enc_pub), installed under its
+	// Host, also before l.mu: another vault round-trip. It reuses the app's
+	// vault addressing and attested identity, and is best-effort (a failure
+	// keeps the host's ephemeral key, enc-pub-plan.md, Sc 2). Installing it
+	// before the route exists is harmless: the Host serves nothing until
+	// the route is added under l.mu below.
+	if l.caddyClient != nil && spec.Hostname != "" && !req.Internal {
+		l.resolveSessionRelayKey(ctx, req, spec.Hostname, digest)
+	}
+
 	// The rest changes launcher state, so it runs under l.mu again. A stop
 	// that came while the image was downloading ends the load here (the
 	// unload handler cancels ctx before it takes l.mu, so it cannot slip in
@@ -2022,96 +2038,10 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		if l.volMgr == nil {
 			return nil, fmt.Errorf("launcher: encrypted storage requested but no 'containers' VG available")
 		}
-		volumeKey := ""
-		volOrigin := ""
-		volReconstructed := false
-		if req.Restore != nil {
-			if req.KeyHandle == "" {
-				return nil, fmt.Errorf("launcher: restore needs a vault-backed volume (no key handle)")
-			}
-			if l.volMgr.Exists(req.Name) {
-				return nil, fmt.Errorf("launcher: restore of %q refused: the app already has a volume on this host, and a restore never overwrites data. Delete the volume first, then deploy with the restore", req.Name)
-			}
-		}
-		if req.KeyHandle != "" {
-			// The owner's approved constellation wins over the request's: a
-			// key must not be created or reconstructed anywhere else. A
-			// restore also needs one: it fills the volume from the app's
-			// repository with a key the request names, so that key must come
-			// from where the owner said it lives.
-			check := l.checkApprovedConstellation
-			if req.Restore != nil {
-				check = l.requireApprovedConstellation
-			}
-			if err := check(req.AppId, req.VaultMrenclave, req.VaultEndpoints); err != nil {
-				return nil, fmt.Errorf("vault constellation: %w", err)
-			}
-			// A replacing load rebuilt and tested this key against the open
-			// volume before the running app was stopped (PrepareReplace): use
-			// that very key, so nothing changes between the check and its use.
-			keyHex, origin, reconstructed := req.preparedKey, "vault:"+req.KeyHandle, true
-			var err error
-			if keyHex == "" {
-				vctx, vcancel := context.WithTimeout(ctx, vaultCallTimeout)
-				keyHex, origin, reconstructed, err = vaultkey.ResolveOrProvision(vctx, l.log, vaultkey.Config{
-					Endpoints:                req.VaultEndpoints,
-					MrenclaveHex:             req.VaultMrenclave,
-					AttestationServerURL:     req.VaultAttestationServer,
-					PinnedAttestationServers: l.pinnedVaultServers(),
-					// The manager fetches the attestation-server bearer from
-					// mgmt-service (it has no OIDC key); reuse the MGMT_URL +
-					// ENCLAVE_ID + ENCLAVE_TOKEN it already holds for
-					// runtime-status.
-					MgmtURL:      l.cfg.MgmtURL,
-					EnclaveID:    l.cfg.EnclaveID,
-					EnclaveToken: l.cfg.EnclaveToken,
-					// Secure the LV BEFORE the DEK is created, so the two commit in
-					// an order we can recover from. A key created for a volume that
-					// then cannot be allocated (an exhausted pool is the common
-					// case) is permanently poisoned: every retry reconstructs the
-					// key, expects the data that implies, and fails closed against
-					// the missing LV — and no rotate-key can clear it, because that
-					// needs the app running. Reserving first means a capacity
-					// failure leaves no key behind and the retry starts clean; the
-					// bare LV a later failure may leave is harmless, since Create
-					// keys its format decision on the LUKS header, not on existence.
-					BeforeProvision: func() error {
-						if err := refuseKeyOverData(l.volMgr.HoldsData, req.Name, req.KeyHandle); err != nil {
-							return err
-						}
-						return l.volMgr.Reserve(req.Name, req.Storage)
-					},
-				}, req.KeyHandle, restoreNeverCreates(req), digest, oids.IDBytes(req.AppId))
-				vcancel()
-			}
-			if err != nil {
-				return nil, fmt.Errorf("launcher: vault volume key: %w", err)
-			}
-			volumeKey = keyHex
-			volOrigin = origin
-			volReconstructed = reconstructed
-			// OID 6.2: whether a person may export this key, read from its
-			// policy for this very handle. Read after the load, off the
-			// lock (refreshKeyExportable); left out until then, and if the
-			// read fails: never a default.
-			keyExportableCfg = &vaultkey.Config{
-				Endpoints:                req.VaultEndpoints,
-				MrenclaveHex:             req.VaultMrenclave,
-				AttestationServerURL:     req.VaultAttestationServer,
-				PinnedAttestationServers: l.pinnedVaultServers(),
-				MgmtURL:                  l.cfg.MgmtURL,
-				EnclaveID:                l.cfg.EnclaveID,
-				EnclaveToken:             l.cfg.EnclaveToken,
-			}
-			// One-way branch for version-bound sovereign sealing keys
-			// (S_N). Derived here, while the DEK is in hand, so serving
-			// S_N later needs no vault round-trip; the DEK itself is
-			// still dropped after luksOpen as before.
-			sovereignBranch = deriveSovereignBranch(keyHex)
-			holderBranch = deriveHolderBranch(keyHex)
-			directBranch = deriveDirectBranch(keyHex)
-			keyCheck = volumeKeyCheck(keyHex)
-		}
+		// The key was resolved before l.mu was taken (resolveVolumeKey).
+		volumeKey, volOrigin, volReconstructed := vk.key, vk.origin, vk.reconstructed
+		keyExportableCfg = vk.exportableCfg
+		sovereignBranch, holderBranch, directBranch, keyCheck = vk.sovereign, vk.holder, vk.direct, vk.check
 		// A restore creates the volume afresh with the app's existing key: the
 		// data the key implies is about to come from the backup, not the disk.
 		// So does a first deploy on an owner-created key (NewVolume).
@@ -2389,11 +2319,9 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 				// so Caddy (host netns) reaches it at <gateway>:<mgmtPort>.
 				caddyUpstream = network.GatewayIP + ":" + mgmtPort
 				l.appHostRouter.RegisterAppHost(spec.Hostname, containerUpstream)
-				// Resolve THIS app's session-relay identity key (enc_pub) and
-				// install it under its Host, reusing the app's vault addressing +
-				// attested identity. Best-effort: a failure keeps the host's
-				// ephemeral key (enc-pub-plan.md, Sc 2).
-				l.resolveSessionRelayKey(ctx, req, spec.Hostname, digest)
+				// This app's session-relay identity key was resolved and
+				// installed under its Host before l.mu was taken (Load,
+				// before the lock).
 				// Arm the per-app workload-digest wake (Sc 1): a voucher whose
 				// field-4 digest no longer matches this app's measurement is
 				// rejected, so an app code/config change re-prompts the user.
