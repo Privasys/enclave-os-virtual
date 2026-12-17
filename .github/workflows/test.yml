@@ -101,3 +101,19 @@ jobs:
             exit 1
           fi
           grep -qE -- "--- PASS: TestReadOnlyBindReachesASlaveReadOnly " "$RUNNER_TEMP/root-tests.log"
+
+      # The insights store's safe opens (symlinks, hard links, foreign owners,
+      # special files, a full volume) check root ownership, so they only run
+      # as root. PRIVASYS_ROOT_TESTS makes them fail, not skip, if they ever
+      # run as a normal user here, and every one must PASS.
+      - name: Root-only tests (insights store)
+        run: |
+          go test -c -o "$RUNNER_TEMP/insights.test" ./internal/insights/
+          sudo PRIVASYS_ROOT_TESTS=1 "$RUNNER_TEMP/insights.test" -test.v -test.count=1 2>&1 | tee "$RUNNER_TEMP/insights-root.log"
+          if grep -E -- "--- (SKIP|FAIL)" "$RUNNER_TEMP/insights-root.log"; then
+            echo "::error::an insights store test skipped or failed as root"
+            exit 1
+          fi
+          for t in TestReserveAndReopen TestUnsafePathsAreMovedAside TestOtherGeometryMovedAside TestFullVolumeRefused; do
+            grep -qE -- "--- PASS: $t " "$RUNNER_TEMP/insights-root.log" || { echo "::error::$t did not pass as root"; exit 1; }
+          done

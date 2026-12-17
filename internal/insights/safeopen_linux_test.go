@@ -16,6 +16,11 @@ import (
 func requireRoot(t *testing.T) {
 	t.Helper()
 	if os.Geteuid() != 0 {
+		// The CI root step sets this: there a skip would look green while
+		// the safe-open checks never ran.
+		if os.Getenv("PRIVASYS_ROOT_TESTS") == "1" {
+			t.Fatal("must run as root here (PRIVASYS_ROOT_TESTS=1)")
+		}
 		t.Skip("needs root: the store checks root ownership")
 	}
 }
