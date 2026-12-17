@@ -85,6 +85,13 @@ type Config struct {
 	// boot-attestation-token endpoints instead. When set, MgmtURL /
 	// EnclaveID / EnclaveToken are not required and no fetch happens.
 	AttestationToken string
+	// EgressFact is the network confinement (OID 5.3) the runtime installs for
+	// the app whose key this is: planned before any vault call from the app's
+	// validated load request (network.PlannedEgressFact), and the installed
+	// rules must read back to it or the app does not start. The vault-leg
+	// identity carries it, so a key profile that requires 5.3 can be met.
+	// Empty: the app asks for no confinement.
+	EgressFact string
 	// BeforeProvision, when set, runs after Phase 1 has established that the
 	// handle exists on NO vault and before Phase 2 creates it. Returning an
 	// error aborts with that error and the key is never created.
@@ -243,7 +250,7 @@ func dialOptions(cfg Config, imageDigest, appID []byte, attToken string) (vault.
 		MRENCLAVE:         mre,
 		QuoteVerification: quoteChecks[0],
 	}
-	certFn := clientCertificateFn(imageDigest, appID)
+	certFn := clientCertificateFn(imageDigest, appID, cfg.EgressFact)
 	// Challenge mode (the SDK default): the vault's evidence is bound to this
 	// connection's exporter value and a fresh context, and the vault requires
 	// our own evidence for the presented identity (clientEvidenceFn).

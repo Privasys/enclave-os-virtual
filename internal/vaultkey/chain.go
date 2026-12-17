@@ -99,7 +99,8 @@ func KeyExportableChain(ctx context.Context, log *zap.Logger, cfg Config, handle
 		pc := Config{Endpoints: p.Endpoints, Threshold: p.Threshold, MrenclaveHex: p.Mrenclave,
 			AttestationServerURL: p.AttestationServer, AttestationToken: attToken,
 			PinnedAttestationServers: cfg.PinnedAttestationServers,
-			MgmtURL:                  cfg.MgmtURL, EnclaveID: cfg.EnclaveID, EnclaveToken: cfg.EnclaveToken}
+			MgmtURL:                  cfg.MgmtURL, EnclaveID: cfg.EnclaveID, EnclaveToken: cfg.EnclaveToken,
+			EgressFact: cfg.EgressFact}
 		g, err := readRecorded(ctx, log, pc, p.Handle, imageDigest, appID, appIDHex)
 		if err != nil {
 			if p.ExpiresAt > 0 && now.After(time.Unix(int64(p.ExpiresAt), 0).Add(expiryMargin)) {

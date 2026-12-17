@@ -40,6 +40,7 @@ func (l *Launcher) RecheckStaleKeys(ctx context.Context) {
 			MgmtURL:                  l.cfg.MgmtURL,
 			EnclaveID:                l.cfg.EnclaveID,
 			EnclaveToken:             l.cfg.EnclaveToken,
+			EgressFact:               e.EgressFact,
 		}
 		cctx, cancel := context.WithTimeout(ctx, vaultCallTimeout)
 		left := vaultkey.StaleRemaining(cctx, l.log, cfg, e.StaleHandle, e.ImageDigest, e.AppID, time.Since(e.At) < staleDiscardWindow)

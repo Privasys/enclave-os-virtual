@@ -70,24 +70,24 @@ func TestSessionRelayKeyIsPerAppOnAHost(t *testing.T) {
 	host := "app.apps.test.example"
 	ctx := context.Background()
 
-	if !l.resolveSessionRelayKey(ctx, LoadRequest{AppId: appA, SessionRelayKeyHandle: "h/a"}, host, nil) || r.seed(host) != seedA {
+	if !l.resolveSessionRelayKey(ctx, LoadRequest{AppId: appA, SessionRelayKeyHandle: "h/a"}, host, nil, "") || r.seed(host) != seedA {
 		t.Fatalf("app A: %q", r.seed(host))
 	}
 	// The same app again: cached, nothing installed, no vault call.
-	if l.resolveSessionRelayKey(ctx, LoadRequest{AppId: appA, SessionRelayKeyHandle: "h/a"}, host, nil) || calls != 1 {
+	if l.resolveSessionRelayKey(ctx, LoadRequest{AppId: appA, SessionRelayKeyHandle: "h/a"}, host, nil, "") || calls != 1 {
 		t.Fatalf("app A again: calls %d", calls)
 	}
 	// Another app id on the same Host resolves its own key.
-	if !l.resolveSessionRelayKey(ctx, LoadRequest{AppId: appB, SessionRelayKeyHandle: "h/b"}, host, nil) || r.seed(host) != seedB {
+	if !l.resolveSessionRelayKey(ctx, LoadRequest{AppId: appB, SessionRelayKeyHandle: "h/b"}, host, nil, "") || r.seed(host) != seedB {
 		t.Fatalf("app B: %q", r.seed(host))
 	}
 	// A third app whose resolve fails never serves with B's key.
-	if l.resolveSessionRelayKey(ctx, LoadRequest{AppId: appA, SessionRelayKeyHandle: "h/missing"}, host, nil) || r.seed(host) != "" {
+	if l.resolveSessionRelayKey(ctx, LoadRequest{AppId: appA, SessionRelayKeyHandle: "h/missing"}, host, nil, "") || r.seed(host) != "" {
 		t.Fatalf("failed resolve kept %q", r.seed(host))
 	}
 	// An app with no handle on that Host does not inherit a key either.
-	l.resolveSessionRelayKey(ctx, LoadRequest{AppId: appB, SessionRelayKeyHandle: "h/b"}, host, nil)
-	if l.resolveSessionRelayKey(ctx, LoadRequest{AppId: appA}, host, nil) || r.seed(host) != "" {
+	l.resolveSessionRelayKey(ctx, LoadRequest{AppId: appB, SessionRelayKeyHandle: "h/b"}, host, nil, "")
+	if l.resolveSessionRelayKey(ctx, LoadRequest{AppId: appA}, host, nil, "") || r.seed(host) != "" {
 		t.Fatalf("an app without a handle kept %q", r.seed(host))
 	}
 }
@@ -101,12 +101,12 @@ func TestForgetSessionRelayKey(t *testing.T) {
 	fakeSeeds(t, map[string]string{"h/a": seedA}, &calls)
 	host := "app.apps.test.example"
 	req := LoadRequest{AppId: appA, SessionRelayKeyHandle: "h/a"}
-	l.resolveSessionRelayKey(context.Background(), req, host, nil)
+	l.resolveSessionRelayKey(context.Background(), req, host, nil, "")
 	l.forgetSessionRelayKey(host)
 	if r.seed(host) != "" {
 		t.Fatal("the Host still serves the key")
 	}
-	if !l.resolveSessionRelayKey(context.Background(), req, host, nil) || calls != 2 {
+	if !l.resolveSessionRelayKey(context.Background(), req, host, nil, "") || calls != 2 {
 		t.Fatalf("not resolved again after forget (calls %d)", calls)
 	}
 }

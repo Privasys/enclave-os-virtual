@@ -133,7 +133,7 @@ func (l *Launcher) fillPredecessorExpiries(ctx context.Context, name string, cfg
 		}
 		pc := vaultkey.Config{Endpoints: p.Endpoints, Threshold: p.Threshold, MrenclaveHex: p.Mrenclave,
 			AttestationServerURL: p.AttestationServer, PinnedAttestationServers: cfg.PinnedAttestationServers,
-			MgmtURL: cfg.MgmtURL, EnclaveID: cfg.EnclaveID, EnclaveToken: cfg.EnclaveToken}
+			MgmtURL: cfg.MgmtURL, EnclaveID: cfg.EnclaveID, EnclaveToken: cfg.EnclaveToken, EgressFact: cfg.EgressFact}
 		exp, err := keyExpiryRead(ctx, l.log, pc, p.Handle, imageDigest, appID)
 		if err != nil || exp == 0 {
 			continue

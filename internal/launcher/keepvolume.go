@@ -56,7 +56,14 @@ type StopOptions struct {
 var vaultCallTimeoutPart0 = vaultCallTimeout
 
 // volumeVaultConfig addresses the group holding req's volume key.
+// Its vault leg carries the app's planned confinement (OID 5.3), from the
+// instance's own validated request; a request whose plan cannot be built
+// (never one that loaded) carries none, which a profile requiring 5.3 refuses.
 func (l *Launcher) volumeVaultConfig(req LoadRequest) vaultkey.Config {
+	plan, err := plannedEgressFact(req)
+	if err != nil {
+		l.log.Error("volume key call: the network confinement plan could not be built", zap.String("container", req.Name), zap.Error(err))
+	}
 	return vaultkey.Config{
 		Endpoints:                req.VaultEndpoints,
 		MrenclaveHex:             req.VaultMrenclave,
@@ -65,6 +72,7 @@ func (l *Launcher) volumeVaultConfig(req LoadRequest) vaultkey.Config {
 		MgmtURL:                  l.cfg.MgmtURL,
 		EnclaveID:                l.cfg.EnclaveID,
 		EnclaveToken:             l.cfg.EnclaveToken,
+		EgressFact:               plan,
 	}
 }
 

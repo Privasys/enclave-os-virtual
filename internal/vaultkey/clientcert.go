@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -37,9 +38,10 @@ type Identity struct {
 	NotAfter time.Time
 }
 
-// MintIdentity mints a client identity carrying imageDigest and appID. The
-// measured manager is the sole minter, so the app id it stamps is trustworthy.
-func MintIdentity(imageDigest, appID []byte) (*Identity, error) {
+// MintIdentity mints a client identity carrying imageDigest, appID and, when
+// not empty, egressFact (OID 5.3). The measured manager is the sole minter,
+// so the values it stamps are trustworthy.
+func MintIdentity(imageDigest, appID []byte, egressFact string) (*Identity, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("vaultkey: generate identity key: %w", err)
@@ -72,6 +74,7 @@ func MintIdentity(imageDigest, appID []byte) (*Identity, error) {
 	if len(appID) > 0 {
 		tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, oids.Extension(oids.WorkloadAppID, appID))
 	}
+	tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, oids.EgressExtensions(egressFact)...)
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
 		return nil, fmt.Errorf("vaultkey: create certificate: %w", err)
@@ -106,10 +109,12 @@ var identityCache = struct {
 }{m: map[string]*Identity{}}
 
 // clientCertificateFn returns the GetClientCertificate callback for the
-// manager's vault leg: the cached identity for (imageDigest, appID), minted
-// on first use and re-minted when it nears expiry.
-func clientCertificateFn(imageDigest, appID []byte) func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-	key := string(imageDigest) + "|" + string(appID)
+// manager's vault leg: the cached identity for (imageDigest, appID,
+// egressFact), minted on first use and re-minted when it nears expiry. The
+// egress fact is part of the key, so an identity with 5.3 is never presented
+// for an app without it, nor the other way round.
+func clientCertificateFn(imageDigest, appID []byte, egressFact string) func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	key := identityCacheKey(imageDigest, appID, egressFact)
 	return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 		identityCache.mu.Lock()
 		defer identityCache.mu.Unlock()
@@ -120,13 +125,19 @@ func clientCertificateFn(imageDigest, appID []byte) func(*tls.CertificateRequest
 		if id := identityCache.m[key]; id != nil && now.Add(time.Minute).Before(id.NotAfter) {
 			return id.Cert, nil
 		}
-		id, err := MintIdentity(imageDigest, appID)
+		id, err := MintIdentity(imageDigest, appID, egressFact)
 		if err != nil {
 			return nil, err
 		}
 		identityCache.m[key] = id
 		return id.Cert, nil
 	}
+}
+
+// identityCacheKey names one vault-leg identity: hex fields, so no value can
+// run into the next.
+func identityCacheKey(imageDigest, appID []byte, egressFact string) string {
+	return hex.EncodeToString(imageDigest) + "|" + hex.EncodeToString(appID) + "|" + egressFact
 }
 
 // clientEvidenceFn returns the ClientEvidenceSource of the manager's own vault

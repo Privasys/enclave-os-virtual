@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	vault "github.com/Privasys/enclave-vaults-client/go/vault"
 	"github.com/Privasys/enclave-os-virtual/internal/tdx"
+	vault "github.com/Privasys/enclave-vaults-client/go/vault"
 	"go.uber.org/zap"
 )
 
@@ -73,7 +73,7 @@ var canNarrow = []string{vault.CapabilityCarryNarrow}
 func TestRenewNarrowsWhenEveryMemberCanAndTheAppKeepsItsKey(t *testing.T) {
 	withOwnMeasurement(t, me)
 	vs := narrowFleet(t, canNarrow, canNarrow, canNarrow)
-		_, _, res, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
+	_, _, res, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
 	if err != nil || !res.Narrowed {
 		t.Fatalf("result %+v, %v", res, err)
 	}
@@ -91,7 +91,7 @@ func TestRenewNarrowsWhenEveryMemberCanAndTheAppKeepsItsKey(t *testing.T) {
 func TestRenewDoesNotNarrowAMixedGroup(t *testing.T) {
 	withOwnMeasurement(t, me)
 	vs := narrowFleet(t, canNarrow, nil, canNarrow)
-		_, _, res, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
+	_, _, res, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
 	if err != nil || res.Narrowed || res.Reason == "" {
 		t.Fatalf("result %+v, %v", res, err)
 	}
@@ -116,12 +116,12 @@ func TestRenewCarriesWhenTheNarrowingWouldLockTheAppOut(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			withOwnMeasurement(t, me)
 			vs := narrowFleet(t, canNarrow, canNarrow, canNarrow)
-						_, _, res, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", grantWith(p), material, narrowDigest, narrowApp, true)
+			_, _, res, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", grantWith(p), material, narrowDigest, narrowApp, true)
 			if err != nil || res.Narrowed || res.Reason == "" {
 				t.Fatalf("result %+v, %v", res, err)
 			}
 			for _, ep := range targets {
-		v := vs[ep]
+				v := vs[ep]
 				if r := v.created["k/v2"]; r == nil || r.Narrow {
 					t.Fatalf("%s: create = %+v", ep, r)
 				}
@@ -139,7 +139,7 @@ func TestRenewFallsBackWhenTheVaultsRefuseTheNarrowing(t *testing.T) {
 	for _, ep := range targets {
 		vs[ep].refuseNarrow = true
 	}
-		_, _, res, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
+	_, _, res, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", grantWith(narrowPolicy(true, me, narrowDigest, narrowApp)), material, narrowDigest, narrowApp, true)
 	if err != nil || res.Narrowed || res.Reason == "" {
 		t.Fatalf("result %+v, %v", res, err)
 	}
@@ -179,7 +179,7 @@ func TestNarrowPolicyComparesMeasurementsInAnyCase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkNarrowPolicy(p, me, narrowDigest, narrowApp); err != nil {
+	if err := checkNarrowPolicy(p, me, narrowDigest, narrowApp, ""); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -189,5 +189,39 @@ func TestGrantPolicyNeedsAPolicyClaim(t *testing.T) {
 		if _, err := grantPolicy(g); err == nil {
 			t.Fatalf("%q gave a policy", g)
 		}
+	}
+}
+
+// A narrowed profile that requires a network confinement (OID 5.3) admits
+// this enclave only when the vault leg carries that very fact; any OID the
+// vault leg does not carry refuses the narrowing, since the narrowed key
+// could not be opened again.
+func TestNarrowPolicyRequiresOnlyWhatTheVaultLegCarries(t *testing.T) {
+	const fact = "proxy-only sha256:41a939a9"
+	with := func(oid, value string) vault.KeyPolicy {
+		t.Helper()
+		raw := strings.Replace(string(narrowPolicy(true, me, narrowDigest, narrowApp)), `],"acceptable_tcb_statuses"`,
+			`,{"oid":"`+oid+`","value":"`+value+`"}],"acceptable_tcb_statuses"`, 1)
+		p, err := grantPolicy(grantWith(json.RawMessage(raw)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	egressHex := hex.EncodeToString([]byte(fact))
+	if err := checkNarrowPolicy(with(oidWorkloadNetworkEgress, egressHex), me, narrowDigest, narrowApp, fact); err != nil {
+		t.Fatalf("5.3 as hex, carried: %v", err)
+	}
+	if err := checkNarrowPolicy(with(oidWorkloadNetworkEgress, fact), me, narrowDigest, narrowApp, fact); err != nil {
+		t.Fatalf("5.3 as text, carried: %v", err)
+	}
+	if err := checkNarrowPolicy(with(oidWorkloadNetworkEgress, egressHex), me, narrowDigest, narrowApp, ""); err == nil {
+		t.Fatal("5.3 required, none carried: admitted")
+	}
+	if err := checkNarrowPolicy(with(oidWorkloadNetworkEgress, egressHex), me, narrowDigest, narrowApp, "proxy-only sha256:00"); err == nil {
+		t.Fatal("5.3 required, another carried: admitted")
+	}
+	if err := checkNarrowPolicy(with("1.3.6.1.4.1.65230.3.3", "00"), me, narrowDigest, narrowApp, fact); err == nil {
+		t.Fatal("an OID the vault leg never carries: admitted")
 	}
 }

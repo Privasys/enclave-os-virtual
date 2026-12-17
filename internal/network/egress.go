@@ -210,3 +210,16 @@ func installEgress(ns string, e *Egress) (string, error) {
 	}
 	return EgressFact(read[0], read[1]), nil
 }
+
+// PlannedEgressFact is the fact OID 5.3 will carry once e's rules are
+// installed: the EgressFact of the rules as built. installEgress refuses any
+// read-back that differs from what it wrote, so an installed confinement
+// always reads back to this value; the runtime computes it before any vault
+// call, so the vault-leg identity can carry it, and refuses the start if the
+// installed fact is not this one. Empty when e is nil (no confinement).
+func PlannedEgressFact(e *Egress) string {
+	if e == nil {
+		return ""
+	}
+	return EgressFact(e.Rules(false), e.Rules(true))
+}

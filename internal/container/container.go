@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -591,7 +592,17 @@ func taskIO(_ string) cio.Creator {
 	return cio.NullIO
 }
 
-func (m *Manager) Create(ctx context.Context, spec manifest.Container, img client.Image) (*ManagedContainer, error) {
+// ErrEgressRefused marks a create refused over its network confinement: the
+// rules could not be built, installed or read back, or read back to another
+// fact than plannedEgress, the one the app's vault keys were released for.
+// The task never started.
+var ErrEgressRefused = errors.New("network confinement refused")
+
+// Create creates and starts spec's container. plannedEgress is the OID 5.3
+// fact the launcher planned before any vault call (network.PlannedEgressFact,
+// "" for none): the rules installed must read back to exactly it, or the task
+// is deleted before it starts.
+func (m *Manager) Create(ctx context.Context, spec manifest.Container, img client.Image, plannedEgress string) (*ManagedContainer, error) {
 	ctx = m.ctx(ctx)
 	m.log.Info("creating container", zap.String("name", spec.Name))
 
@@ -884,7 +895,7 @@ func (m *Manager) Create(ctx context.Context, spec manifest.Container, img clien
 	if eerr != nil {
 		_, _ = task.Delete(ctx)
 		_ = container.Delete(ctx)
-		return nil, fmt.Errorf("container: refused %s: %w", spec.Name, eerr)
+		return nil, fmt.Errorf("container: refused %s: %w: %w", spec.Name, ErrEgressRefused, eerr)
 	}
 	var containerIP, egressFact string
 	if spec.Port > 0 {
@@ -892,9 +903,20 @@ func (m *Manager) Create(ctx context.Context, spec manifest.Container, img clien
 		if nerr != nil {
 			_, _ = task.Delete(ctx)
 			_ = container.Delete(ctx)
+			if egress != nil {
+				m.log.Error("container refused: its egress rules were not installed or did not read back as written", zap.String("name", spec.Name))
+				return nil, fmt.Errorf("container: refused %s: %w: %w", spec.Name, ErrEgressRefused, nerr)
+			}
 			return nil, fmt.Errorf("container: failed to attach network for %s: %w", spec.Name, nerr)
 		}
 		containerIP, egressFact = ip, fact
+	}
+	if egressFact != plannedEgress {
+		_, _ = task.Delete(ctx)
+		_ = container.Delete(ctx)
+		m.log.Error("container refused: the egress rules installed are not the ones its vault keys were released for", zap.String("name", spec.Name),
+			zap.Bool("planned", plannedEgress != ""), zap.Bool("installed", egressFact != ""))
+		return nil, fmt.Errorf("container: refused %s: %w: the installed confinement does not match the plan", spec.Name, ErrEgressRefused)
 	}
 
 	// The task's mount namespace exists now and nothing in it has run: the

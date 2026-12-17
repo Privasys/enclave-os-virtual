@@ -268,7 +268,7 @@ func planRenewal(ctx context.Context, log *zap.Logger, src, dst Config, oldHandl
 	}
 	// A narrowing this enclave cannot accept is not taken, and the renewal
 	// goes on carried: it must never be lost to the narrowing.
-	if err := narrowAcceptable(grant, imageDigest, appID); err != nil {
+	if err := narrowAcceptable(grant, imageDigest, appID, dst.EgressFact); err != nil {
 		if log != nil {
 			log.Error("renewal not narrowed: the grant's policy would not keep this app's key open to it; carrying the policy as before", zap.String("handle", oldHandle), zap.Error(err))
 		}
@@ -444,6 +444,8 @@ type StaleGenerationError struct {
 	AttestationServer string
 	ImageDigest       []byte
 	AppID             []byte
+	// EgressFact is the 5.3 the writer's vault leg carried (Config.EgressFact).
+	EgressFact string
 }
 
 func (e *StaleGenerationError) Error() string {
@@ -470,7 +472,7 @@ func discardCarried(ctx context.Context, log *zap.Logger, dst Config, oldHandle,
 			zap.Strings("target_endpoints", left), zap.Error(cause))
 	}
 	return &StaleGenerationError{StaleHandle: newHandle, SourceHandle: oldHandle, Members: left, At: time.Now().UTC(), Cause: cause,
-		VaultMrenclave: dst.MrenclaveHex, AttestationServer: dst.AttestationServerURL, ImageDigest: imageDigest, AppID: appID}
+		VaultMrenclave: dst.MrenclaveHex, AttestationServer: dst.AttestationServerURL, ImageDigest: imageDigest, AppID: appID, EgressFact: dst.EgressFact}
 }
 
 // discardOn asks every member of dst to discard handle and returns the

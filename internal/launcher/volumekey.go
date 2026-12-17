@@ -34,7 +34,7 @@ type volumeKey struct {
 // a stop that comes during it cancels ctx, and Load checks ctx again once it
 // holds l.mu. An empty result means no vault key: no storage, or a volume
 // with a throwaway key.
-func (l *Launcher) resolveVolumeKey(ctx context.Context, req LoadRequest, digest []byte) (volumeKey, error) {
+func (l *Launcher) resolveVolumeKey(ctx context.Context, req LoadRequest, digest []byte, egressPlan string) (volumeKey, error) {
 	var vk volumeKey
 	if req.Storage == "" {
 		return vk, nil
@@ -83,6 +83,7 @@ func (l *Launcher) resolveVolumeKey(ctx context.Context, req LoadRequest, digest
 			MgmtURL:      l.cfg.MgmtURL,
 			EnclaveID:    l.cfg.EnclaveID,
 			EnclaveToken: l.cfg.EnclaveToken,
+			EgressFact:   egressPlan,
 			// Secure the LV BEFORE the DEK is created, so the two commit in an
 			// order we can recover from. A key created for a volume that then
 			// cannot be allocated (an exhausted pool is the common case) is
@@ -118,6 +119,7 @@ func (l *Launcher) resolveVolumeKey(ctx context.Context, req LoadRequest, digest
 		MgmtURL:                  l.cfg.MgmtURL,
 		EnclaveID:                l.cfg.EnclaveID,
 		EnclaveToken:             l.cfg.EnclaveToken,
+		EgressFact:               egressPlan,
 	}
 	// One-way branches, derived while the DEK is in hand: version-bound
 	// sovereign sealing keys (S_N), holder folders, direct domains, and the

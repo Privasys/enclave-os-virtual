@@ -250,3 +250,29 @@ func TestEgressFactDocExample(t *testing.T) {
 		t.Fatalf("doc example: %s, want %s", got, want)
 	}
 }
+
+// The planned fact is the fact the install reads back, and it matches the
+// control plane's own computation for the apps it binds (Portal's
+// egressFact): uid 9400 with ports 10026, 10291 and 10292.
+func TestPlannedEgressFactMatchesTheReadBack(t *testing.T) {
+	if PlannedEgressFact(nil) != "" {
+		t.Fatal("no confinement, yet a plan")
+	}
+	for port, want := range map[int][2]string{
+		10026: {"proxy-only sha256:fd0a24c1bfd9272d83001a1c5ddfb3e0fcedc6c8c53b31960918ab5eea3b7c94", ""},
+		10291: {"proxy-only sha256:c1b65e70", "a1e6"},
+		10292: {"proxy-only sha256:41a939a9", "8df6"},
+	} {
+		e := &Egress{ProxyUID: 9400, InPorts: []int{port}}
+		plan := PlannedEgressFact(e)
+		if !strings.HasPrefix(plan, want[0]) || !strings.HasSuffix(plan, want[1]) {
+			t.Errorf("port %d: %s, want %s…%s", port, plan, want[0], want[1])
+		}
+		f := &fakeNS{}
+		f.install(t)
+		got, err := installEgress("4242", e)
+		if err != nil || got != plan {
+			t.Errorf("port %d: installed %q, planned %q, %v", port, got, plan, err)
+		}
+	}
+}

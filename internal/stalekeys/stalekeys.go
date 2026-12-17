@@ -32,6 +32,8 @@ type Entry struct {
 	AttestationServer string `json:"attestation_server,omitempty"`
 	ImageDigest       []byte `json:"image_digest,omitempty"`
 	AppID             []byte `json:"app_id,omitempty"`
+	// EgressFact is the OID 5.3 the writer's vault leg carried.
+	EgressFact string `json:"egress_fact,omitempty"`
 }
 
 // View is what the key-health route shows of an entry.
@@ -164,6 +166,6 @@ func (s *Store) Record(err error) (bool, error) {
 	return true, s.Add(Entry{
 		StaleHandle: st.StaleHandle, SourceHandle: st.SourceHandle, TargetEndpoints: slices.Clone(st.Members), At: st.At,
 		VaultMrenclave: st.VaultMrenclave, AttestationServer: st.AttestationServer,
-		ImageDigest: slices.Clone(st.ImageDigest), AppID: slices.Clone(st.AppID),
+		ImageDigest: slices.Clone(st.ImageDigest), AppID: slices.Clone(st.AppID), EgressFact: st.EgressFact,
 	})
 }

@@ -749,6 +749,11 @@ type Launcher struct {
 	// runtime installed in its netns and read back (network.EgressFact).
 	// Absent when the manifest asks for none.
 	egressFacts map[string]string
+	// egressPlans is the OID 5.3 each loaded instance planned before its vault
+	// calls (plannedEgressFact): what its later key calls (rotation, renewal)
+	// carry on the vault leg. Equal to egressFacts once loaded (Create refuses
+	// otherwise).
+	egressPlans map[string]string
 
 	// keyExportable is OID 6.2 per container: whether a person may export its
 	// volume key, from the key's policy read for the generation it opened.
@@ -929,6 +934,7 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 		directDomains:      make(map[string][]string),
 		storageFacts:       make(map[string]string),
 		egressFacts:        make(map[string]string),
+		egressPlans:        make(map[string]string),
 		keyExportable:      make(map[string]*bool),
 		exportablePending:  make(map[string]uint64),
 		backupRunner:       backup.NewRunner(log),
@@ -1446,7 +1452,7 @@ func (l *Launcher) SetAppHostRouter(r AppHostRouter) {
 // A Host whose key was installed for another app id or handle has that key
 // forgotten first, whatever happens next: sessions to a Host are sealed to
 // its key, so one app must never serve with another's.
-func (l *Launcher) resolveSessionRelayKey(ctx context.Context, req LoadRequest, host string, imageDigest []byte) bool {
+func (l *Launcher) resolveSessionRelayKey(ctx context.Context, req LoadRequest, host string, imageDigest []byte, egressPlan string) bool {
 	if l.appHostRouter == nil || host == "" {
 		return false
 	}
@@ -1479,6 +1485,7 @@ func (l *Launcher) resolveSessionRelayKey(ctx context.Context, req LoadRequest, 
 		MgmtURL:                  l.cfg.MgmtURL,
 		EnclaveID:                l.cfg.EnclaveID,
 		EnclaveToken:             l.cfg.EnclaveToken,
+		EgressFact:               egressPlan,
 	}, req.SessionRelayKeyHandle, req.SessionRelayKeyGrant, imageDigest, oids.IDBytes(req.AppId))
 	if err != nil {
 		l.log.Warn("session-relay identity key: vault resolve failed; keeping ephemeral key (restarts force re-auth)",
@@ -1858,6 +1865,15 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 
 	spec := req.toContainerSpec()
 
+	// The network confinement the app will run under, planned before any
+	// vault call: every vault leg of this load carries it (OID 5.3), so a key
+	// profile that requires it can be met, and the container manager refuses
+	// the start if the rules installed read back to anything else.
+	egressPlan, err := plannedEgressFact(req)
+	if err != nil {
+		return nil, fmt.Errorf("launcher: %s: %w", req.Name, err)
+	}
+
 	// Use the hostname from the deploy request for the Caddy route
 	// and extension files (e.g. "myapp.apps.privasys.org").
 	if req.Hostname != "" {
@@ -1934,6 +1950,7 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 			MgmtURL:                  l.cfg.MgmtURL,
 			EnclaveID:                l.cfg.EnclaveID,
 			EnclaveToken:             l.cfg.EnclaveToken,
+			EgressFact:               egressPlan,
 		}, req.RegistrySecretHandle, reqDigest, oids.IDBytes(req.AppId))
 		vcancel()
 		if err != nil {
@@ -2076,7 +2093,7 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 	}
 
 	// The volume key, from the vaults, before l.mu (resolveVolumeKey says why).
-	vk, err := l.resolveVolumeKey(ctx, req, digest)
+	vk, err := l.resolveVolumeKey(ctx, req, digest, egressPlan)
 	if err != nil {
 		return nil, err
 	}
@@ -2097,7 +2114,7 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		}
 	}()
 	if l.caddyClient != nil && spec.Hostname != "" && !req.Internal {
-		srInstalled = l.resolveSessionRelayKey(ctx, req, spec.Hostname, digest)
+		srInstalled = l.resolveSessionRelayKey(ctx, req, spec.Hostname, digest, egressPlan)
 	}
 	defer func() {
 		if srInstalled && !loaded {
@@ -2282,8 +2299,15 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 			runtimeSpec.Env[k] = v
 		}
 	}
-	mc, err := l.mgr.Create(ctx, runtimeSpec, img)
+	mc, err := l.mgr.Create(ctx, runtimeSpec, img, egressPlan)
 	if err != nil {
+		// Refused over its confinement: the volume key was released for rules
+		// that are not in place, so nothing of it stays in reach: the volume
+		// is closed and the branches derived from the key are zeroed.
+		if l.refusedOverConfinement(req, err) {
+			l.closeRefusedVolume(req.Name, appIns, sovereignBranch, holderBranch, directBranch, keyCheck)
+			appIns = nil
+		}
 		// Clean up the volume if container creation fails — but NEVER for a
 		// vault-keyed volume. It holds customer data, is encrypted at rest,
 		// and reattaches on the next load; lvremove'ing it here on a
@@ -2320,6 +2344,7 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 	l.restorePolicyStampLocked(req.Name, oids.IDBytes(req.AppId))
 	l.pulledImages[req.Name] = img
 	l.imageDigests[req.Name] = digest
+	l.egressPlans[req.Name] = egressPlan
 	if appID := oids.IDBytes(req.AppId); appID != nil {
 		l.appIDs[req.Name] = appID
 	}
@@ -2575,6 +2600,7 @@ func (l *Launcher) unload(ctx context.Context, name string, keepOpen bool) error
 	delete(l.holderNextWrapKeys, name)
 	delete(l.storageFacts, name)
 	delete(l.egressFacts, name)
+	delete(l.egressPlans, name)
 	delete(l.instances, name)
 	l.insightsApps[name].close()
 	delete(l.insightsApps, name)
@@ -2772,6 +2798,8 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		return fmt.Errorf("launcher: rotate: %q is not a loaded vault-backed app", req.Name)
 	}
 	digest := slices.Clone(l.imageDigests[req.Name])
+	// The vault leg carries the confinement this instance was loaded under.
+	egressPlan := l.egressPlans[req.Name]
 	if len(digest) == 0 {
 		l.mu.Unlock()
 		return fmt.Errorf("launcher: rotate: no image digest recorded for %q", req.Name)
@@ -2815,6 +2843,7 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 			MgmtURL:                  l.cfg.MgmtURL,
 			EnclaveID:                l.cfg.EnclaveID,
 			EnclaveToken:             l.cfg.EnclaveToken,
+			EgressFact:               egressPlan,
 		}
 	}
 	oldCfg := mkCfg(req.VaultEndpoints, req.VaultMrenclave, req.VaultAttestationServer)
@@ -3665,6 +3694,9 @@ func (l *Launcher) MintIdentity(name string) (certPEM, keyPEM []byte, err error)
 	l.mu.RLock()
 	digest := l.imageDigests[name]
 	appID := l.appIDs[name]
+	// OID 5.3 as installed and read back, so an app's own vault calls on a key
+	// whose profile requires its confinement are met too.
+	egress := l.egressFacts[name]
 	l.mu.RUnlock()
 	if len(digest) == 0 {
 		return nil, nil, fmt.Errorf("launcher: unknown container %q", name)
@@ -3672,7 +3704,7 @@ func (l *Launcher) MintIdentity(name string) (certPEM, keyPEM []byte, err error)
 	if !l.mintRoom(name) {
 		return nil, nil, fmt.Errorf("launcher: container %q holds %d live identities; retry later", name, maxMintedIdentities)
 	}
-	id, err := l.mintStored(name, digest, appID)
+	id, err := l.mintStored(name, digest, appID, egress)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -3681,8 +3713,8 @@ func (l *Launcher) MintIdentity(name string) (certPEM, keyPEM []byte, err error)
 
 // mintStored mints an identity for the container and records it, key
 // included, in the container's table.
-func (l *Launcher) mintStored(name string, digest, appID []byte) (*vaultkey.Identity, error) {
-	id, err := vaultkey.MintIdentity(digest, appID)
+func (l *Launcher) mintStored(name string, digest, appID []byte, egress string) (*vaultkey.Identity, error) {
+	id, err := vaultkey.MintIdentity(digest, appID, egress)
 	if err != nil {
 		return nil, err
 	}
@@ -3691,7 +3723,7 @@ func (l *Launcher) mintStored(name string, digest, appID []byte) (*vaultkey.Iden
 	// Unloaded while this one was signing, or unloaded and loaded again
 	// under the same name (a new image or app id): the identity carries the
 	// old ones and must not become the new container's.
-	if cur, ok := l.imageDigests[name]; !ok || !bytes.Equal(cur, digest) || !bytes.Equal(l.appIDs[name], appID) {
+	if cur, ok := l.imageDigests[name]; !ok || !bytes.Equal(cur, digest) || !bytes.Equal(l.appIDs[name], appID) || l.egressFacts[name] != egress {
 		return nil, fmt.Errorf("launcher: container %q changed while its identity was minted; retry", name)
 	}
 	if !l.mintedFor(name).Put(id.SPKIHash, id) {
@@ -3719,6 +3751,7 @@ func (l *Launcher) KeptIdentity(name string) (*vaultkey.Identity, error) {
 	cur := l.keptIdentity[name]
 	digest := l.imageDigests[name]
 	appID := l.appIDs[name]
+	egress := l.egressFacts[name]
 	l.mu.RUnlock()
 	if len(digest) == 0 {
 		return nil, fmt.Errorf("launcher: unknown container %q", name)
@@ -3729,7 +3762,7 @@ func (l *Launcher) KeptIdentity(name string) (*vaultkey.Identity, error) {
 	if !l.mintRoom(name) {
 		return nil, fmt.Errorf("launcher: container %q holds %d live identities; retry later", name, maxMintedIdentities)
 	}
-	id, err := l.mintStored(name, digest, appID)
+	id, err := l.mintStored(name, digest, appID, egress)
 	if err != nil {
 		return nil, err
 	}
