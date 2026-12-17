@@ -22,10 +22,15 @@ const (
 	maxEndedPerOwner = 256
 )
 
-// sessionOwner is who a session is for: the app host and the subject.
-type sessionOwner struct{ host, sub string }
+// sessionOwner is who a session is for: the app host and the subject, and the
+// client and page origin a statement named (both empty without one). A resend
+// is claimed only by a session of the same owner, so a session opened from
+// another site never answers for, or cancels, a request one page sent.
+type sessionOwner struct{ host, sub, client, origin string }
 
-func (s *Session) owner() sessionOwner { return sessionOwner{s.Host, s.Sub} }
+func (s *Session) owner() sessionOwner {
+	return sessionOwner{s.Host, s.Sub, s.ClientID, s.Origin}
+}
 
 // endedSession is what an expired session leaves: no keys, only whose it was
 // and which counters it accepted.

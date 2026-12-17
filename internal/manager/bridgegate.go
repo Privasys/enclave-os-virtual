@@ -39,8 +39,7 @@ func (s *Server) bridgeGate(full, platform http.Handler) http.Handler {
 		// The headers only the runtime or Caddy may set mean nothing from
 		// here; drop them so no platform route can ever read one.
 		r.Header.Del(edge.Header)
-		r.Header.Del(edge.SubHeader)
-		r.Header.Del(edge.SubViaHeader)
+		edge.StripAsserted(r.Header)
 		r.Header.Del(TransportHeader)
 		stripPeerHeaders(r)
 		platform.ServeHTTP(w, r)

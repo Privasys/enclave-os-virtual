@@ -244,9 +244,7 @@ func sealedRequestHeader(hs []sealedHeader, sess *Session) http.Header {
 	for _, kv := range hs {
 		h.Set(kv[0], kv[1])
 	}
-	if sess.Sub != "" {
-		h.Set(edge.SubHeader, sess.Sub)
-	}
+	sess.assert(h)
 	h.Set(TransportHeader, TransportSealed)
 	return h
 }

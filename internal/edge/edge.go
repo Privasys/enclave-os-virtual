@@ -21,7 +21,24 @@ const (
 	// tool token's act.client_id). Absent when the person signed in to the
 	// app itself.
 	SubViaHeader = "X-Privasys-Sub-Via"
+	// ClientHeader and OriginHeader are the client and the page origin that
+	// opened a sealed session, from privasys.id's verified encauth-bind
+	// statement. Only the session relay sets them, and only for a session
+	// bootstrapped with a statement: never on the direct leg or for a tool
+	// token. Stripped from anything a caller sends.
+	ClientHeader = "X-Privasys-Client"
+	OriginHeader = "X-Privasys-Origin"
 )
+
+// StripAsserted removes every header only the runtime asserts about the
+// caller: the subject, the tool it came through, and the client and origin
+// of a sealed session.
+func StripAsserted(h http.Header) {
+	h.Del(SubHeader)
+	h.Del(SubViaHeader)
+	h.Del(ClientHeader)
+	h.Del(OriginHeader)
+}
 
 // Says reports whether any copy of the edge marker carries one of values, in
 // any letter case: a marker a client duplicated or re-cased still counts,

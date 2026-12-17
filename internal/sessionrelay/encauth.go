@@ -32,6 +32,10 @@ type EncAuthEnvelope struct {
 	Payload string `json:"payload"` // base64url(canonical CBOR)
 	HwSig   string `json:"hw_sig"`  // base64url(64 B R||S)
 	IdpSig  string `json:"idp_sig"` // base64url(64 B R||S)
+	// Bind is privasys.id's encauth-bind statement for this use of the
+	// voucher (bind.go): checked when present, and the only source of the
+	// session's client and page origin.
+	Bind string `json:"bind,omitempty"`
 }
 
 // EncAuthPayload is the decoded payload. Field tags match the
@@ -52,6 +56,12 @@ type EncAuthPayload struct {
 	NotBefore      uint64 `cbor:"8,keyasint"`
 	NotAfter       uint64 `cbor:"9,keyasint"`
 	HwPub          []byte `cbor:"10,keyasint"`
+
+	// ClientID and Origin come from the verified encauth-bind statement,
+	// never from the voucher's CBOR: the client that opened the session
+	// and the page origin privasys.id checked. Empty without a statement.
+	ClientID string `cbor:"-"`
+	Origin   string `cbor:"-"`
 }
 
 // VerifyContext carries the per-bootstrap inputs the verifier checks a
@@ -87,6 +97,10 @@ type VerifyContext struct {
 	// manager — never by the app container — so the gated app cannot
 	// subvert it.
 	ExpectedWorkloadDigests [][32]byte
+
+	// SDKPub is the raw session key the bootstrap carries (the statement's
+	// spk is its SHA-256).
+	SDKPub []byte
 
 	// Now is the reference time for the not_before/not_after window.
 	Now time.Time
@@ -143,7 +157,7 @@ func RejectReason(err error) string {
 		return RejectEncChanged
 	case errors.Is(err, ErrWorkloadDigestMismatch):
 		return RejectWorkloadChanged
-	case errors.Is(err, ErrNotYetValid), errors.Is(err, ErrExpired):
+	case errors.Is(err, ErrNotYetValid), errors.Is(err, ErrExpired), errors.Is(err, ErrBindExpired):
 		return RejectVoucherExpired
 	default:
 		return RejectVoucherInvalid
@@ -164,6 +178,10 @@ type JWKSResolver interface {
 // signing key per IdP issuer).
 type DefaultEncAuthVerifier struct {
 	Resolver JWKSResolver
+	// Issuer is privasys.id's issuer URL as this runtime is configured with
+	// it: a statement's iss must equal it. Without it, a statement is
+	// refused.
+	Issuer string
 }
 
 // Verify implements EncAuthVerifier.
@@ -253,6 +271,15 @@ func (v *DefaultEncAuthVerifier) Verify(env *EncAuthEnvelope, vc VerifyContext) 
 	}
 	if payload.SID == "" {
 		return nil, errors.New("encauth: empty sid")
+	}
+	// The statement, when present, must hold for this voucher and this
+	// bootstrap's key; one that fails refuses the voucher.
+	if env.Bind != "" {
+		site, err := verifyBind(v.Resolver, v.Issuer, env.Bind, payloadBytes, payload.SID, vc.SDKPub, vc.Now)
+		if err != nil {
+			return nil, err
+		}
+		payload.ClientID, payload.Origin = site.ClientID, site.Origin
 	}
 	return &payload, nil
 }

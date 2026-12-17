@@ -322,7 +322,7 @@ func New(cfg Config, log *zap.Logger, l *launcher.Launcher, v *auth.Verifier) *S
 	sr := sessionrelay.NewManager()
 	if cfg.IdpIssuer != "" {
 		resolver := &sessionrelay.HTTPJWKSResolver{Issuer: cfg.IdpIssuer}
-		sr.SetEncAuthVerifier(&sessionrelay.DefaultEncAuthVerifier{Resolver: resolver})
+		sr.SetEncAuthVerifier(&sessionrelay.DefaultEncAuthVerifier{Resolver: resolver, Issuer: cfg.IdpIssuer})
 	}
 	feesPath := ""
 	if cfg.RegistryPath != "" {

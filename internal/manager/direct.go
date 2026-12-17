@@ -231,7 +231,7 @@ func isUpgrade(r *http.Request) bool {
 // hold, so nothing the runtime did not verify reaches the app as a
 // credential: the app learns the caller only from the asserted headers.
 func (s *Server) serveDirect(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
-	r.Header.Del(edge.SubHeader)
+	edge.StripAsserted(r.Header)
 	r.Header.Del(AttestationLevelHeader)
 	stripAssertedProfile(r.Header)
 	r.Header.Set(TransportHeader, TransportDirect)

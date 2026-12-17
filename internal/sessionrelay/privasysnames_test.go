@@ -17,7 +17,7 @@ import (
 // between its own parts. A name ending in a dash covers every name below it.
 var refusedPrivasysNames = []string{
 	// Asserted to the app.
-	"x-privasys-edge", "x-privasys-sub", "x-privasys-sub-via", "x-privasys-transport",
+	"x-privasys-edge", "x-privasys-sub", "x-privasys-sub-via", "x-privasys-client", "x-privasys-origin", "x-privasys-transport",
 	"x-privasys-attestation-level", "x-privasys-configure-authorized",
 	"x-privasys-email", "x-privasys-name", "x-privasys-peer-",
 	"x-privasys-voucher-claims", "x-privasys-voucher-jti", "x-privasys-voucher-provider", "x-privasys-voucher-rp-id",

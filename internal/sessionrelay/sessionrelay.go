@@ -228,6 +228,12 @@ type Session struct {
 	// X-Privasys-Sub header so apps behind the relay can attribute
 	// requests without a bearer ever crossing the gateway leg.
 	Sub string
+	// ClientID and Origin are the client and the page origin that opened the
+	// session, from a verified encauth-bind statement only (bind.go). Sent
+	// to the app as X-Privasys-Client and X-Privasys-Origin on every leg;
+	// empty, and the headers absent, for a session without a statement.
+	ClientID string
+	Origin   string
 	// Host is the app host (hostKey) the session was bootstrapped on, with
 	// that host's identity key. Every use (a sealed request, a mux stream
 	// OPEN, a rebind) must name the same host: the gateway carries the
@@ -441,8 +447,7 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 		// may set it (from an EncAuth-authenticated session). Strip any
 		// inbound value on EVERY path — passthrough (RA-TLS direct clients
 		// could otherwise spoof it) and sealed alike.
-		r.Header.Del(edge.SubHeader)
-		r.Header.Del(edge.SubViaHeader)
+		edge.StripAsserted(r.Header)
 		r.Header.Del(TransportHeader)
 		if r.URL.Path == initPath && r.Method == http.MethodPost {
 			m.handleInit(w, r)
@@ -569,6 +574,7 @@ func (m *Manager) handleInit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var sub, rejectReason string
+	var clientID, origin string // from a verified statement only
 	var voucherPayload []byte // of the voucher that was accepted
 
 	if req.EncAuth != nil && verifier != nil {
@@ -593,6 +599,7 @@ func (m *Manager) handleInit(w http.ResponseWriter, r *http.Request) {
 				QuoteDigest:             quoteDigest,
 				HasQuoteDigest:          hasQuoteDigest,
 				ExpectedWorkloadDigests: expectedWorkloadDigests,
+				SDKPub:                  sdkPubRaw,
 				Now:                     verifyAt,
 			})
 		}
@@ -609,6 +616,7 @@ func (m *Manager) handleInit(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Privasys-Reason", rejectReason)
 		} else {
 			sub = payload.Sub
+			clientID, origin = payload.ClientID, payload.Origin
 			voucherPayload, _ = base64.RawURLEncoding.DecodeString(req.EncAuth.Payload) // Verify decoded it
 			// Note: the enclave session_id stays random even when an
 			// EncAuth voucher authenticates the bootstrap — it's a
@@ -629,6 +637,7 @@ func (m *Manager) handleInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess.Sub = sub
+	sess.ClientID, sess.Origin = clientID, origin
 	sess.Host = hostKey(r.Host)
 	if len(voucherPayload) > 0 {
 		if err := sess.enableV2(sessionIDRaw, shared, voucherPayload); err != nil {
@@ -771,9 +780,7 @@ func (m *Manager) handleSealed(w http.ResponseWriter, r *http.Request, next http
 	// EncAuth-vouched sessions carry a Sub (a FIDO2-ceremony bootstrap
 	// leaves it empty — the enclave never learns the sub on that path);
 	// the Middleware entry already stripped any spoofed inbound value.
-	if sess.Sub != "" {
-		r2.Header.Set(edge.SubHeader, sess.Sub)
-	}
+	sess.assert(r2.Header)
 	r2.Header.Set(TransportHeader, TransportSealed)
 
 	sw := newSealedRespWriter(w, sess, ad, m)
