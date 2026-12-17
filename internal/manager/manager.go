@@ -647,11 +647,11 @@ func (s *Server) handler() http.Handler {
 	// Host-driven billing freeze (credits exhausted): pause/resume the
 	// container without tearing it down. Manager-role only.
 	mux.HandleFunc("POST /api/v1/containers/{name}/freeze", s.requireAuth(s.handleFreezeContainer))
-	mux.HandleFunc("POST /api/v1/containers/{name}/rotate-key", s.requireAuth(s.handleRotateKey))
+	mux.HandleFunc("POST /api/v1/containers/{name}/rotate-key", s.requireAuth(s.notWhileShuttingDown(s.handleRotateKey)))
 	// Move this enclave's own /data DEK to another constellation, so the one
 	// it was created on can be decommissioned (datakeyrotate.go).
-	mux.HandleFunc("POST /api/v1/data-key/rotate", s.requireAuth(s.handleRotateDataKey))
-	mux.HandleFunc("POST /api/v1/data-key/renew", s.requireAuth(s.handleRenewDataKey))
+	mux.HandleFunc("POST /api/v1/data-key/rotate", s.requireAuth(s.notWhileShuttingDown(s.handleRotateDataKey)))
+	mux.HandleFunc("POST /api/v1/data-key/renew", s.requireAuth(s.notWhileShuttingDown(s.handleRenewDataKey)))
 
 	// Attested dependency set (OID 65230.6.1): the platform installs or
 	// replaces a running container's declared dependencies; the manager
@@ -660,13 +660,13 @@ func (s *Server) handler() http.Handler {
 	// `wasm_set_dependencies` verb. Manager-role only; the app itself can
 	// only READ its set (below) — declared and enforced stay one object.
 	mux.HandleFunc("PUT /api/v1/containers/{name}/dependencies",
-		s.requireAuth(s.handleSetDependencies))
+		s.requireAuth(s.notWhileShuttingDown(s.handleSetDependencies)))
 
 	// Owner-signed app policy: owners, dependencies and allowed callers in
 	// one document the owner signed. No platform role gates this route; the
 	// signature is the authority, and once an app has accepted a document the
 	// manager-role routes above stop applying to it.
-	mux.HandleFunc("PUT /api/v1/containers/{name}/policy", s.handleSetAppPolicy)
+	mux.HandleFunc("PUT /api/v1/containers/{name}/policy", s.notWhileShuttingDown(s.handleSetAppPolicy))
 	// Read-only: which policies this host enforces (app id, seq, digest).
 	mux.HandleFunc("GET /api/v1/policies", s.requireAuth(s.handleListPolicies))
 
@@ -703,18 +703,18 @@ func (s *Server) handler() http.Handler {
 	// First-class volumes: inventory/usage, online grow, and owner-requested
 	// deletion (refused while the container is loaded). Named by container.
 	mux.HandleFunc("GET /api/v1/volumes", s.requireAuth(s.handleListVolumes))
-	mux.HandleFunc("POST /api/v1/volumes/{name}/resize", s.requireAuth(s.handleResizeVolume))
-	mux.HandleFunc("DELETE /api/v1/volumes/{name}", s.requireAuth(s.handleDeleteVolume))
+	mux.HandleFunc("POST /api/v1/volumes/{name}/resize", s.requireAuth(s.notWhileShuttingDown(s.handleResizeVolume)))
+	mux.HandleFunc("DELETE /api/v1/volumes/{name}", s.requireAuth(s.notWhileShuttingDown(s.handleDeleteVolume)))
 
 	// Content backups of a running vault-backed container's volume: start a
 	// job (asynchronous), read the latest job, and list the repository's
 	// snapshots. The platform supplies the bucket and vault addressing per
 	// request; the keys come from the vaults to this enclave only.
-	mux.HandleFunc("POST /api/v1/volumes/{name}/backups", s.requireAuth(s.handleStartBackup))
+	mux.HandleFunc("POST /api/v1/volumes/{name}/backups", s.requireAuth(s.notWhileShuttingDown(s.handleStartBackup)))
 	mux.HandleFunc("GET /api/v1/volumes/{name}/backups/status", s.requireAuth(s.handleBackupStatus))
 	mux.HandleFunc("POST /api/v1/volumes/{name}/backups/list", s.requireAuth(s.handleListBackups))
-	mux.HandleFunc("PUT /api/v1/volumes/{name}/backups/policy", s.requireAuth(s.handleSetBackupPolicy))
-	mux.HandleFunc("POST /api/v1/volumes/{name}/backups/move", s.requireAuth(s.handleStartBackupMove))
+	mux.HandleFunc("PUT /api/v1/volumes/{name}/backups/policy", s.requireAuth(s.notWhileShuttingDown(s.handleSetBackupPolicy)))
+	mux.HandleFunc("POST /api/v1/volumes/{name}/backups/move", s.requireAuth(s.notWhileShuttingDown(s.handleStartBackupMove)))
 
 	// SDK setAttestationExtension: container apps call this to install
 	// (or update) a per-app X.509 extension under

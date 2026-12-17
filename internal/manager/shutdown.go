@@ -26,3 +26,17 @@ func (s *Server) refuseWhileShuttingDown(w http.ResponseWriter) bool {
 	})
 	return true
 }
+
+// notWhileShuttingDown wraps a mutating route whose effect a host that is
+// shutting down would accept and then lose (a key carry cut off mid-way, a
+// policy not yet persisted, a volume or backup operation): it answers 503
+// "shutting down" instead, so the control plane retries on the next boot.
+// Placed inside requireAuth, so the role check still comes first.
+func (s *Server) notWhileShuttingDown(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.refuseWhileShuttingDown(w) {
+			return
+		}
+		h(w, r)
+	}
+}

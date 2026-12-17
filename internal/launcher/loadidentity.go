@@ -124,6 +124,3 @@ func (l *Launcher) ShuttingDown() (bool, time.Time) {
 	}
 	return true, time.Unix(0, n).UTC()
 }
-
-// MarkShuttingDownForTest sets the shutdown flag as SIGTERM would. Tests only.
-func MarkShuttingDownForTest(l *Launcher) { l.markShuttingDown() }

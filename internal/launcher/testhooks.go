@@ -142,3 +142,7 @@ func SetInsightsForTest(l *Launcher, name string, block string, dir string) (rea
 
 // InsightsRowForTest is a stored row as the read API gives it.
 type InsightsRowForTest = insights.Row
+
+// MarkShuttingDownForTest sets the shutdown flag as SIGTERM would. Built only
+// with the testhooks tag: in the binary, only the signal sets it.
+func MarkShuttingDownForTest(l *Launcher) { l.markShuttingDown() }
