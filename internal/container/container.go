@@ -654,6 +654,8 @@ func (m *Manager) Create(ctx context.Context, spec manifest.Container, img clien
 	}
 	// No raw sockets in app containers (hardening.go).
 	opts = append(opts, appHardening()...)
+	// The runtime's own directory on the app's volume is masked inside it.
+	opts = append(opts, withMaskedDataStore(spec.Volumes))
 
 	// User-namespace remap: map container ids [0, size) to an unprivileged
 	// host range so a container escape lands as a non-root host uid rather than
@@ -839,6 +841,15 @@ func (m *Manager) Create(ctx context.Context, spec manifest.Container, img clien
 		}
 		_ = container.Delete(ctx, client.WithSnapshotCleanup)
 		m.log.Error("container refused: no seccomp filter", zap.String("name", spec.Name), zap.Error(serr))
+		return nil, fmt.Errorf("container: refused %s: %w", spec.Name, serr)
+	}
+	// Nor without the mask over the runtime's directory on its volume.
+	if stored, serr := container.Spec(ctx); serr != nil || requireMaskedDataStore(spec.Volumes, stored) != nil {
+		if serr == nil {
+			serr = requireMaskedDataStore(spec.Volumes, stored)
+		}
+		_ = container.Delete(ctx, client.WithSnapshotCleanup)
+		m.log.Error("container refused: runtime directory not masked", zap.String("name", spec.Name), zap.Error(serr))
 		return nil, fmt.Errorf("container: refused %s: %w", spec.Name, serr)
 	}
 

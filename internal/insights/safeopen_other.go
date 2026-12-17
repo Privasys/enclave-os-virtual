@@ -14,3 +14,8 @@ var ErrNoRoom = errors.New("insights: the app volume cannot hold the insights st
 func OpenOnVolume(root string, rowsPerSlot int) (*os.File, *Store, []string, error) {
 	return nil, nil, nil, errors.New("insights: the store needs Linux")
 }
+
+// PrepareDir needs Linux, like the store.
+func PrepareDir(root string) ([]string, error) {
+	return nil, errors.New("insights: the store needs Linux")
+}

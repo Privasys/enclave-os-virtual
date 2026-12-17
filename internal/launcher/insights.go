@@ -70,7 +70,10 @@ func insightsBlockFromLabel(raw string) (*insights.Block, *insights.Vocab, error
 }
 
 // insightsOpen is replaced in tests.
-var insightsOpen = insights.OpenOnVolume
+var (
+	insightsOpen       = insights.OpenOnVolume
+	insightsPrepareDir = insights.PrepareDir
+)
 
 // openInsightsStore opens (or reserves) the store on the app's mounted
 // volume and starts its counter. The deploy is refused when the volume cannot

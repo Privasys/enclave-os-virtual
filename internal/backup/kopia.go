@@ -290,7 +290,11 @@ func (r *Runner) Backup(ctx context.Context, app, password string, t Target, kee
 	}
 	defer s.close()
 
-	policy := append([]string{"policy", "set", "--global", "--compression=zstd"}, keep.args()...)
+	// The runtime's own directory on the volume (the usage-insights store,
+	// holding rows before the threshold readers see) is never backed up. The
+	// rule is anchored to the snapshot root, so an app's own ".privasys"
+	// further down is kept; setting it again on every backup leaves one rule.
+	policy := append([]string{"policy", "set", "--global", "--compression=zstd", "--add-ignore=" + IgnoredRuntimeDir}, keep.args()...)
 	if _, err := s.run(ctx, policy...); err != nil {
 		return nil, err
 	}
@@ -524,3 +528,7 @@ func (r *Runner) List(ctx context.Context, app, password string, t Target) ([]Sn
 	}
 	return snaps, nil
 }
+
+// IgnoredRuntimeDir is the kopia ignore rule for the runtime's own directory
+// on an app's volume (container.MaskedDataStore, relative to /data).
+const IgnoredRuntimeDir = "/.privasys"

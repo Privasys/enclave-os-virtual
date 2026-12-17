@@ -122,7 +122,7 @@ func TestBackupCreatesRepositoryOnFirstUse(t *testing.T) {
 		"repository connect s3",
 		"repository create s3",
 		"maintenance set --owner=me --full-interval=24h --extend-object-locks=true",
-		"policy set --global --compression=zstd --keep-latest=0 --keep-hourly=0 --keep-daily=35 --keep-weekly=0 --keep-monthly=0 --keep-annual=0",
+		"policy set --global --compression=zstd --add-ignore=/.privasys --keep-latest=0 --keep-hourly=0 --keep-daily=35 --keep-weekly=0 --keep-monthly=0 --keep-annual=0",
 		"snapshot create /run/backups/myapp --json --no-progress --description=manual",
 		"maintenance run",
 		"snapshot list --all --json",

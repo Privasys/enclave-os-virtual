@@ -169,3 +169,23 @@ func moveAside(dirFD int, name string) (string, error) {
 	}
 	return aside, nil
 }
+
+// PrepareDir makes sure the store's directory exists on the volume mounted
+// at root as a root-owned plain directory (anything else is moved aside), so
+// the container's mask over /data/.privasys always has a directory to cover:
+// a container runtime skips a masked path that does not exist, and an app
+// running as root could then create its own there first. Run for every app
+// with a volume, insights or not, before its container starts.
+func PrepareDir(root string) ([]string, error) {
+	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("insights: open volume root: %w", err)
+	}
+	defer unix.Close(rootFD)
+	dirFD, moved, err := safeDir(rootFD)
+	if err != nil {
+		return moved, err
+	}
+	unix.Close(dirFD)
+	return moved, nil
+}

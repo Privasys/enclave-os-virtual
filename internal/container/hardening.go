@@ -1,12 +1,14 @@
 package container
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/containerd/containerd/v2/contrib/seccomp"
+	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/containerd/containerd/v2/pkg/oci"
 	"github.com/opencontainers/runtime-spec/specs-go"
 )
@@ -71,4 +73,59 @@ func requireSeccompRunning(pid int) error {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// MaskedDataStore is the runtime's own directory on an app's volume (the
+// usage-insights store, internal/insights), masked inside the container: an
+// empty read-only filesystem is laid over it after the volume is mounted, so
+// the app, root included and without CAP_SYS_ADMIN, can neither read, list,
+// replace nor unmount it. The runtime makes sure the directory exists before
+// the container starts (insights.PrepareDir), or the mask would be skipped.
+const MaskedDataStore = "/data/.privasys"
+
+// withMaskedDataStore adds MaskedDataStore to the spec's masked paths, after
+// containerd's own, when the container mounts a volume at /data.
+func withMaskedDataStore(volumes []string) oci.SpecOpts {
+	return func(_ context.Context, _ oci.Client, _ *containers.Container, s *specs.Spec) error {
+		if !mountsData(volumes) {
+			return nil
+		}
+		if s.Linux == nil {
+			s.Linux = &specs.Linux{}
+		}
+		for _, p := range s.Linux.MaskedPaths {
+			if p == MaskedDataStore {
+				return nil
+			}
+		}
+		s.Linux.MaskedPaths = append(s.Linux.MaskedPaths, MaskedDataStore)
+		return nil
+	}
+}
+
+// mountsData reports whether a volume list mounts something at /data.
+func mountsData(volumes []string) bool {
+	for _, v := range volumes {
+		parts := strings.SplitN(v, ":", 3)
+		if len(parts) >= 2 && parts[1] == "/data" {
+			return true
+		}
+	}
+	return false
+}
+
+// requireMaskedDataStore refuses a stored spec that mounts /data but does not
+// mask the runtime's directory on it.
+func requireMaskedDataStore(volumes []string, s *specs.Spec) error {
+	if !mountsData(volumes) {
+		return nil
+	}
+	if s != nil && s.Linux != nil {
+		for _, p := range s.Linux.MaskedPaths {
+			if p == MaskedDataStore {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("the container spec does not mask %s", MaskedDataStore)
 }

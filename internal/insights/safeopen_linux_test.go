@@ -155,3 +155,32 @@ func TestFullVolumeRefused(t *testing.T) {
 		t.Error("a partial store was left behind")
 	}
 }
+
+// PrepareDir leaves a root-owned plain directory for the mask to cover,
+// setting aside anything else an app may have put there first.
+func TestPrepareDir(t *testing.T) {
+	requireRoot(t)
+	outside := t.TempDir()
+	for name, setup := range map[string]func(root string){
+		"absent":                func(string) {},
+		"already right":         func(root string) { os.Mkdir(filepath.Join(root, DirName), 0o700) },
+		"a symlink":             func(root string) { os.Symlink(outside, filepath.Join(root, DirName)) },
+		"a file":                func(root string) { os.WriteFile(filepath.Join(root, DirName), []byte("x"), 0o600) },
+		"owned by another user": func(root string) { p := filepath.Join(root, DirName); os.Mkdir(p, 0o777); os.Chown(p, 1000, 1000) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			setup(root)
+			if _, err := PrepareDir(root); err != nil {
+				t.Fatal(err)
+			}
+			st, err := os.Lstat(filepath.Join(root, DirName))
+			if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+				t.Fatalf("not a plain directory: %v %v", st, err)
+			}
+			if sys := st.Sys().(*syscall.Stat_t); sys.Uid != 0 {
+				t.Fatalf("owned by %d", sys.Uid)
+			}
+		})
+	}
+}

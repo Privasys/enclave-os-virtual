@@ -122,3 +122,42 @@ func TestRequireSeccompRunning(t *testing.T) {
 		t.Error("an unreadable status passed")
 	}
 }
+
+// An app with a volume at /data has the runtime's directory on it masked, in
+// the spec built and in the one checked before start; one without has none.
+func TestMaskedDataStore(t *testing.T) {
+	vols := []string{"/run/containers/app:/data"}
+	s := &specs.Spec{Linux: &specs.Linux{MaskedPaths: []string{"/proc/kcore"}}}
+	if err := withMaskedDataStore(vols)(context.Background(), nil, nil, s); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Linux.MaskedPaths) != 2 || s.Linux.MaskedPaths[0] != "/proc/kcore" || s.Linux.MaskedPaths[1] != MaskedDataStore {
+		t.Fatalf("masked paths %v", s.Linux.MaskedPaths)
+	}
+	// Idempotent.
+	_ = withMaskedDataStore(vols)(context.Background(), nil, nil, s)
+	if len(s.Linux.MaskedPaths) != 2 {
+		t.Fatalf("added twice: %v", s.Linux.MaskedPaths)
+	}
+	if err := requireMaskedDataStore(vols, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireMaskedDataStore(vols, &specs.Spec{Linux: &specs.Linux{MaskedPaths: []string{"/proc/kcore"}}}); err == nil {
+		t.Fatal("a spec without the mask passed")
+	}
+	if err := requireMaskedDataStore(vols, nil); err == nil {
+		t.Fatal("no spec passed")
+	}
+	// No /data volume: nothing to mask, nothing required.
+	bare := &specs.Spec{Linux: &specs.Linux{}}
+	_ = withMaskedDataStore(nil)(context.Background(), nil, nil, bare)
+	if len(bare.Linux.MaskedPaths) != 0 || requireMaskedDataStore(nil, bare) != nil {
+		t.Fatalf("an app without a volume: %v", bare.Linux.MaskedPaths)
+	}
+	if mountsData([]string{"/x:/datas"}) || !mountsData([]string{"/x:/data:ro"}) {
+		t.Fatal("mountsData")
+	}
+	if MaskedDataStore != "/data/.privasys" {
+		t.Fatal("the mask and the store's directory differ")
+	}
+}

@@ -108,12 +108,27 @@ jobs:
       # run as a normal user here, and every one must PASS.
       - name: Root-only tests (insights store)
         run: |
+          set -o pipefail
           go test -c -o "$RUNNER_TEMP/insights.test" ./internal/insights/
           sudo PRIVASYS_ROOT_TESTS=1 "$RUNNER_TEMP/insights.test" -test.v -test.count=1 2>&1 | tee "$RUNNER_TEMP/insights-root.log"
           if grep -E -- "--- (SKIP|FAIL)" "$RUNNER_TEMP/insights-root.log"; then
             echo "::error::an insights store test skipped or failed as root"
             exit 1
           fi
-          for t in TestReserveAndReopen TestUnsafePathsAreMovedAside TestOtherGeometryMovedAside TestFullVolumeRefused; do
+          for t in TestReserveAndReopen TestUnsafePathsAreMovedAside TestOtherGeometryMovedAside TestFullVolumeRefused TestPrepareDir; do
             grep -qE -- "--- PASS: $t " "$RUNNER_TEMP/insights-root.log" || { echo "::error::$t did not pass as root"; exit 1; }
           done
+
+      # The mask over the runtime's directory on an app's volume, as runc lays
+      # it, against uid 0 without CAP_SYS_ADMIN: nothing read, listed, written,
+      # unmounted, renamed or removed. Root only, never skipped here.
+      - name: Root-only tests (masked runtime directory)
+        run: |
+          set -o pipefail
+          go test -c -tags testhooks -o "$RUNNER_TEMP/container.test" ./internal/container/
+          sudo PRIVASYS_ROOT_TESTS=1 "$RUNNER_TEMP/container.test" -test.v -test.count=1 -test.run 'TestMaskedDataStore' 2>&1 | tee "$RUNNER_TEMP/mask-root.log"
+          if grep -E -- "--- (SKIP|FAIL)" "$RUNNER_TEMP/mask-root.log"; then
+            echo "::error::the masked-directory test skipped or failed as root"
+            exit 1
+          fi
+          grep -qE -- "--- PASS: TestMaskedDataStoreHoldsAgainstAppRoot " "$RUNNER_TEMP/mask-root.log" || { echo "::error::TestMaskedDataStoreHoldsAgainstAppRoot did not pass as root"; exit 1; }
