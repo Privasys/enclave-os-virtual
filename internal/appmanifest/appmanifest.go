@@ -67,6 +67,9 @@ type Doc struct {
 		// could verify.
 		AttributeProvider string `json:"attribute_provider"`
 	} `json:"x-privasys"`
+	// Insights is the app's usage-insights block, read strictly by
+	// insights.ParseBlock (eov-usage-insights.md §3). Absent: insights off.
+	Insights json.RawMessage `json:"insights"`
 }
 
 // Decode reads the label in either encoding in the wild: raw JSON, or

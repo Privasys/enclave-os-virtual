@@ -707,6 +707,10 @@ type Launcher struct {
 	instances map[string]uint64
 	loadSeq   uint64
 
+	// insightsApps is each app's usage insights (insights.go): its block, and
+	// its open store and counter when it has them. Guarded by mu.
+	insightsApps map[string]*appInsights
+
 	// oidExts is the per-container set of X.509 attestation extensions
 	// under 1.3.6.1.4.1.65230.3.5.* installed at Load time and updated
 	// in-place via the SDK setAttestationExtension API. Map shape is
@@ -897,6 +901,7 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 		persistentVolume:   make(map[string]bool),
 		rotating:           make(map[string]bool),
 		instances:          make(map[string]uint64),
+		insightsApps:       make(map[string]*appInsights),
 		oidExts:            make(map[string]map[string][]byte),
 		configAPI:          make(map[string]*ConfigAPISpec),
 		configured:         make(map[string]bool),
@@ -2009,6 +2014,21 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		}
 	}
 	l.setMaintenancePage(req.Name, labelPage, req.MaintenanceMessage)
+	// Usage insights: the block in the measured manifest label (insights.go).
+	var appIns *appInsights
+	if lerr == nil {
+		b, v, ierr := insightsBlockFromLabel(labels[appmanifest.Label])
+		if ierr != nil {
+			return nil, fmt.Errorf("launcher: %s: %w", req.Name, ierr)
+		}
+		if b != nil {
+			if insightsVolumeOK(req) {
+				appIns = &appInsights{block: b, vocab: v}
+			} else {
+				l.log.Warn("insights declared but the app has no vault-backed volume: insights off", zap.String("name", req.Name))
+			}
+		}
+	}
 	if raw := labels[appmanifest.Label]; lerr == nil && raw != "" {
 		ra, aerr := routeauth.Parse(raw)
 		if aerr != nil {
@@ -2070,6 +2090,12 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 	// hostname claim is released with the failed load, and the next app to
 	// claim the Host must not serve with this one's key.
 	srInstalled, loaded := false, false
+	// An insights store opened by a load that then fails is closed again.
+	defer func() {
+		if !loaded && appIns != nil {
+			appIns.close()
+		}
+	}()
 	if l.caddyClient != nil && spec.Hostname != "" && !req.Internal {
 		srInstalled = l.resolveSessionRelayKey(ctx, req, spec.Hostname, digest)
 	}
@@ -2126,6 +2152,13 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 					l.log.Error("restore failed and its fresh volume could not be removed",
 						zap.String("container", req.Name), zap.Error(rerr))
 				}
+				return nil, err
+			}
+		}
+		// The insights store, on the volume just opened, for lists the
+		// manifest names; lists from the configuration wait for it (§3).
+		if appIns != nil && appIns.vocab != nil {
+			if err := l.openInsightsStore(req.Name, vi.MountPath, appIns); err != nil {
 				return nil, err
 			}
 		}
@@ -2327,6 +2360,14 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		l.instances = make(map[string]uint64)
 	}
 	l.instances[req.Name] = l.loadSeq
+	if old := l.insightsApps[req.Name]; old != nil && old != appIns {
+		old.close()
+	}
+	if appIns != nil {
+		l.insightsApps[req.Name] = appIns
+	} else {
+		delete(l.insightsApps, req.Name)
+	}
 	l.freezeMu.Lock()
 	if req.ConfigAPI != nil {
 		l.configAPI[req.Name] = req.ConfigAPI
@@ -2525,6 +2566,8 @@ func (l *Launcher) unload(ctx context.Context, name string, keepOpen bool) error
 	delete(l.storageFacts, name)
 	delete(l.egressFacts, name)
 	delete(l.instances, name)
+	l.insightsApps[name].close()
+	delete(l.insightsApps, name)
 	delete(l.keyExportable, name)
 	delete(l.exportablePending, name)
 	l.freezeMu.Lock()
