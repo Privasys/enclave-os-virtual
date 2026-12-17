@@ -91,6 +91,11 @@ func TestUnsafePathsAreMovedAside(t *testing.T) {
 		"directory is a file": func(root string) {
 			os.WriteFile(filepath.Join(root, DirName), []byte("x"), 0o600)
 		},
+		// Opened without blocking, refused by its type, moved aside.
+		"file is a FIFO": func(root string) {
+			os.Mkdir(filepath.Join(root, DirName), 0o700)
+			syscall.Mkfifo(filepath.Join(root, DirName, FileName), 0o600)
+		},
 	}
 	for name, setup := range cases {
 		t.Run(name, func(t *testing.T) {

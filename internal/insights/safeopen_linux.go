@@ -142,8 +142,11 @@ func openFile(dirFD int) (fd int, created bool, note string, err error) {
 	if !errors.Is(err, unix.EEXIST) {
 		return -1, false, "", fmt.Errorf("insights: create: %w", err)
 	}
+	// O_NONBLOCK: a FIFO or a device node planted here is refused by the type
+	// check on the open descriptor, and the open itself must neither block nor
+	// wait on it. It changes nothing for the regular file this must be.
 	fd, err = unix.Openat2(dirFD, FileName, &unix.OpenHow{
-		Flags:   unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Flags:   unix.O_RDWR | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC,
 		Resolve: resolveSafe,
 	})
 	if err != nil {
