@@ -23,6 +23,8 @@ type insightsHour struct {
 	overflow    int64
 	unreadable  bool
 	movedAside  int64
+	refused     map[insights.Refusal]int64 // beacons refused, by reason
+	rateLimited int64
 	hasOverflow bool // overflowAt was read
 }
 
@@ -186,10 +188,14 @@ func (l *Launcher) InsightsHealth(now time.Time) (time.Time, []InsightsAppHealth
 				"p95": percentileBound(p.latency, 95),
 				"p99": percentileBound(p.latency, 99),
 			},
-			RefusedBeacons:  map[string]int64{}, // beacons are not received yet (piece 6)
+			RefusedBeacons:  map[string]int64{},
+			RateLimited:     p.rateLimited,
 			OverflowRows:    p.overflow,
 			StoreUnreadable: p.unreadable,
 			StoreMovedAside: p.movedAside,
+		}
+		for r, n := range p.refused {
+			h.RefusedBeacons[string(r)] = n
 		}
 		for i, name := range latencyBucketNames {
 			h.LatencyBuckets[name] = p.latency[i]
@@ -198,4 +204,20 @@ func (l *Launcher) InsightsHealth(now time.Time) (time.Time, []InsightsAppHealth
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].AppID < out[j].AppID })
 	return hourStart, out
+}
+
+// noteRefused counts a beacon refused for reason in the current hour.
+func (a *appInsights) noteRefused(now time.Time, reason insights.Refusal) {
+	o := a.overflowed()
+	a.health.mu.Lock()
+	defer a.health.mu.Unlock()
+	a.health.rollLocked(now, o)
+	c := &a.health.cur
+	if c.refused == nil {
+		c.refused = map[insights.Refusal]int64{}
+	}
+	c.refused[reason]++
+	if reason == insights.RefusedRateLimited {
+		c.rateLimited++
+	}
 }

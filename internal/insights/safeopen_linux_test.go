@@ -133,8 +133,11 @@ func TestOtherGeometryMovedAside(t *testing.T) {
 	f.Close()
 	f, moved := reopen(t, root, 20)
 	f.Close()
-	if len(moved) != 1 || !strings.Contains(moved[0], "another size") {
+	if len(moved) != 2 || !strings.Contains(moved[0], "another size") || !strings.Contains(moved[1], "removed") {
 		t.Fatalf("moved %v", moved)
+	}
+	if left, _ := filepath.Glob(filepath.Join(root, DirName, FileName+".bad-*")); len(left) != 0 {
+		t.Fatalf("a moved-aside store was kept: %v", left)
 	}
 }
 
@@ -182,5 +185,62 @@ func TestPrepareDir(t *testing.T) {
 				t.Fatalf("owned by %d", sys.Uid)
 			}
 		})
+	}
+}
+
+// A store in the old format (32-byte rows, magic PVINS001) is never read as
+// the new one: it is unreadable, moved aside, and removed once the fresh
+// store is in place.
+func TestOldFormatStoreIsReplaced(t *testing.T) {
+	requireRoot(t)
+	root := t.TempDir()
+	f, _ := reopen(t, root, 10)
+	old := make([]byte, headerSize)
+	copy(old, "PVINS001")
+	for c := 0; c < headerCopies; c++ {
+		if _, err := f.WriteAt(old, int64(c*headerSize)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.Close()
+	f, moved := reopen(t, root, 10)
+	f.Close()
+	if len(moved) != 2 || !strings.Contains(moved[0], "unreadable") || !strings.Contains(moved[1], "removed") {
+		t.Fatalf("moved %v", moved)
+	}
+}
+
+// Pruning never follows what an app may have planted under the aside name: a
+// symlink is removed itself and its target is untouched, and a directory is
+// left in place.
+func TestPruneAsideNeverFollows(t *testing.T) {
+	requireRoot(t)
+	root := t.TempDir()
+	f, _ := reopen(t, root, 10)
+	f.Close()
+	outside := filepath.Join(t.TempDir(), "keep")
+	if err := os.WriteFile(outside, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, DirName)
+	if err := os.Symlink(outside, filepath.Join(dir, FileName+".bad-1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, FileName+".bad-2"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, moved := reopen(t, root, 10)
+	f.Close()
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatal("the symlink's target was removed")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, FileName+".bad-1")); err == nil {
+		t.Fatal("the symlink was kept")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, FileName+".bad-2")); err != nil {
+		t.Fatal("a directory was removed")
+	}
+	if len(moved) != 2 {
+		t.Fatalf("notes %v", moved)
 	}
 }

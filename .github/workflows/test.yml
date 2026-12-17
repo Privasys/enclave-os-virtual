@@ -115,7 +115,7 @@ jobs:
             echo "::error::an insights store test skipped or failed as root"
             exit 1
           fi
-          for t in TestReserveAndReopen TestUnsafePathsAreMovedAside TestOtherGeometryMovedAside TestFullVolumeRefused TestPrepareDir; do
+          for t in TestReserveAndReopen TestUnsafePathsAreMovedAside TestOtherGeometryMovedAside TestFullVolumeRefused TestPrepareDir TestOldFormatStoreIsReplaced TestPruneAsideNeverFollows; do
             grep -qE -- "--- PASS: $t " "$RUNNER_TEMP/insights-root.log" || { echo "::error::$t did not pass as root"; exit 1; }
           done
 

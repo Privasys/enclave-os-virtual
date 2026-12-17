@@ -25,7 +25,8 @@ type appInsights struct {
 	stop    chan struct{}
 	done    chan struct{}
 
-	health insightsHealth // the hourly figures of the health feed
+	health  insightsHealth // the hourly figures of the health feed
+	beacons beaconState    // page beacons: vouched values, limits, duplicates
 }
 
 func (a *appInsights) close() {
@@ -64,7 +65,7 @@ func insightsBlockFromLabel(raw string) (*insights.Block, *insights.Vocab, error
 		return nil, nil, err
 	}
 	if b.FromConfiguration() {
-		if len(b.Routes) > 0 || len(b.Dimensions) > 0 || b.Events != nil || b.RowsPerSlot != 0 || b.Vocabulary != 0 {
+		if len(b.Routes) > 0 || len(b.Dimensions) > 0 || len(b.PageDimensions) > 0 || b.Events != nil || b.RowsPerSlot != 0 || b.Vocabulary != 0 {
 			return nil, nil, errors.New("insights: a block that defers its lists to the configuration names no lists itself")
 		}
 		return b, nil, nil
@@ -149,6 +150,9 @@ func (l *Launcher) RecordRequest(host, path string, status int, latency time.Dur
 		// no dimension, never a guessed one.
 		if d, ok := a.vocab.ParseDimensionsHeader(dims); ok {
 			k.Dims = d
+			// What the app named for a signed-in person vouches for that
+			// person's page beacons for a while (4d).
+			a.beacons.vouch(time.Now(), subject, d, a.vocab)
 		}
 	}
 	if err := a.counter.Add(k, insights.Counters{Count: 1}, subject); err != nil {

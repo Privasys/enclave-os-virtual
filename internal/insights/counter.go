@@ -182,6 +182,9 @@ type Row struct {
 	Kind     string            `json:"kind,omitempty"`
 	Action   string            `json:"action,omitempty"`
 	Outcome  string            `json:"outcome,omitempty"`
+	From     string            `json:"from,omitempty"` // beacon moves: regions
+	To       string            `json:"to,omitempty"`
+	Via      string            `json:"via,omitempty"` // beacon returns: the route come back from
 	Count    uint32            `json:"count"`
 	Senders  uint32            `json:"senders"`
 	Visible  uint32            `json:"visible_seconds,omitempty"`
@@ -262,11 +265,25 @@ var sourceNames = map[Source]string{SourceRequest: "request", SourceApp: "app", 
 func (c *Counter) label(k Key, n Counters, day, week uint32) Row {
 	r := Row{Day: day, Week: week, Source: sourceNames[k.Source], Count: n.Count, Senders: n.Senders,
 		Visible: n.Visible, Active: n.Active, Status: k.Status, Latency: k.Latency, SignedIn: k.SignedIn}
-	if k.Source == SourceRequest {
+	if k.Source == SourceRequest || k.Source == SourceBeacon {
 		r.Route = c.vocab.RouteName(k.Route)
 	}
-	if k.Source != SourceRequest {
+	switch k.Source {
+	case SourceApp:
 		r.Kind, r.Action, r.Outcome = c.vocab.KindName(k.Kind), c.vocab.ActionName(k.Action), c.vocab.OutcomeName(k.Outcome)
+	case SourceBeacon:
+		// On a beacon row 0 is "none": the seconds row has no kind, and a
+		// signal may name no action, outcome or region.
+		none := func(i uint8, name func(uint8) string) string {
+			if i == 0 {
+				return "none"
+			}
+			return name(i)
+		}
+		r.Kind = none(k.Kind, c.vocab.KindName)
+		r.Action = none(k.Action, c.vocab.ActionName)
+		r.Outcome = none(k.Outcome, c.vocab.OutcomeName)
+		r.From, r.To, r.Via = c.vocab.RegionName(k.From), c.vocab.RegionName(k.To), c.vocab.ViaName(k.Via)
 	}
 	for d, name := range c.vocab.DimNames {
 		if k.Dims[d] != 0 {

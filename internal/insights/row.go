@@ -6,8 +6,10 @@ import (
 )
 
 // RowSize is the fixed size of one stored row (plan section 6): a key of
-// indexes into the vocabulary, then four counters.
-const RowSize = 32
+// indexes into the vocabulary, then four counters. It was 32 bytes until the
+// beacon's regions and via were added (2026-12-17); the store's magic changed
+// with it, so a store of the old size is unreadable and moved aside.
+const RowSize = 40
 
 // Source says where a row's counts came from (plan section 4).
 type Source uint8
@@ -65,7 +67,13 @@ type Key struct {
 	Kind     uint8
 	Action   uint8
 	Outcome  uint8
-	Vocab    uint16 // the vocabulary version the row was counted under
+	// From and To are a beacon move's regions (0: none); Via is the route a
+	// person came back from (0: none, ViaOther for a path the routes do not
+	// name).
+	From  uint8
+	To    uint8
+	Via   uint8
+	Vocab uint16 // the vocabulary version the row was counted under
 }
 
 // Counters are a row's figures. Senders is the number of distinct senders
@@ -109,11 +117,12 @@ func encodeRow(b []byte, k Key, c Counters) {
 	b[10] = k.Action
 	b[11] = k.Outcome
 	binary.LittleEndian.PutUint16(b[12:14], k.Vocab)
-	b[14], b[15] = 0, 0
-	binary.LittleEndian.PutUint32(b[16:20], c.Count)
-	binary.LittleEndian.PutUint32(b[20:24], c.Senders)
-	binary.LittleEndian.PutUint32(b[24:28], c.Visible)
-	binary.LittleEndian.PutUint32(b[28:32], c.Active)
+	b[14], b[15], b[16] = k.From, k.To, k.Via
+	clear(b[17:24]) // reserved
+	binary.LittleEndian.PutUint32(b[24:28], c.Count)
+	binary.LittleEndian.PutUint32(b[28:32], c.Senders)
+	binary.LittleEndian.PutUint32(b[32:36], c.Visible)
+	binary.LittleEndian.PutUint32(b[36:40], c.Active)
 }
 
 var errBadRow = errors.New("insights: malformed row")
@@ -122,7 +131,7 @@ func decodeRow(b []byte) (Key, Counters, error) {
 	if len(b) != RowSize {
 		return Key{}, Counters{}, errBadRow
 	}
-	if b[4] > 1 || b[14] != 0 || b[15] != 0 {
+	if b[4] > 1 || !allZero(b[17:24]) {
 		return Key{}, Counters{}, errBadRow
 	}
 	var k Key
@@ -132,11 +141,12 @@ func decodeRow(b []byte) (Key, Counters, error) {
 	copy(k.Dims[:], b[5:9])
 	k.Kind, k.Action, k.Outcome = b[9], b[10], b[11]
 	k.Vocab = binary.LittleEndian.Uint16(b[12:14])
+	k.From, k.To, k.Via = b[14], b[15], b[16]
 	c := Counters{
-		Count:   binary.LittleEndian.Uint32(b[16:20]),
-		Senders: binary.LittleEndian.Uint32(b[20:24]),
-		Visible: binary.LittleEndian.Uint32(b[24:28]),
-		Active:  binary.LittleEndian.Uint32(b[28:32]),
+		Count:   binary.LittleEndian.Uint32(b[24:28]),
+		Senders: binary.LittleEndian.Uint32(b[28:32]),
+		Visible: binary.LittleEndian.Uint32(b[32:36]),
+		Active:  binary.LittleEndian.Uint32(b[36:40]),
 	}
 	return k, c, nil
 }
@@ -217,4 +227,16 @@ func decodeTable(b []byte, rows int) (*table, error) {
 		}
 	}
 	return t, nil
+}
+
+// ViaOther is the via index of a path the declared routes do not name.
+const ViaOther uint8 = 255
+
+func allZero(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
 }

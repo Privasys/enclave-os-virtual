@@ -20,7 +20,8 @@ const (
 	dataStart    = headerSize * headerCopies
 )
 
-var magic = [8]byte{'P', 'V', 'I', 'N', 'S', '0', '0', '1'}
+// magic names the store format; 002 has 40-byte rows (RowSize).
+var magic = [8]byte{'P', 'V', 'I', 'N', 'S', '0', '0', '2'}
 
 // FileSize is the exact size of a store for rowsPerSlot rows: two header
 // copies, the slots and the scratch slot. It never grows.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -84,11 +85,11 @@ func OpenOnVolume(root string, rowsPerSlot int) (f *os.File, s *Store, moved []s
 				file.Close()
 				return nil, nil, moved, err
 			}
-			return file, s, moved, nil
+			return file, s, append(moved, pruneAside(dirFD)...), nil
 		}
 		if st.Size == size {
 			if s, err := Open(file, rowsPerSlot); err == nil {
-				return file, s, moved, nil
+				return file, s, append(moved, pruneAside(dirFD)...), nil
 			}
 		}
 		// Another geometry (rows_per_slot changed: a new vocabulary) or an
@@ -188,4 +189,36 @@ func PrepareDir(root string) ([]string, error) {
 	}
 	unix.Close(dirFD)
 	return moved, nil
+}
+
+// pruneAside removes, once a fresh store is in place, every store an earlier
+// open moved aside in the runtime's directory ("insights.bad-*"): their rows
+// are from before the threshold, nobody can read them, and keeping them
+// would let what sits on the volume grow without bound (Security,
+// 2026-12-17). Each is removed with unlinkat beneath the directory already
+// opened safely, so a symlink is removed itself, never followed; a directory
+// is left in place. It returns one note per entry removed or left.
+func pruneAside(dirFD int) []string {
+	dup, err := unix.Dup(dirFD)
+	if err != nil {
+		return []string{"moved-aside stores not listed: " + err.Error()}
+	}
+	d := os.NewFile(uintptr(dup), DirName)
+	names, err := d.Readdirnames(-1)
+	d.Close()
+	if err != nil {
+		return []string{"moved-aside stores not listed: " + err.Error()}
+	}
+	var notes []string
+	for _, n := range names {
+		if !strings.HasPrefix(n, FileName+".bad-") {
+			continue
+		}
+		if err := unix.Unlinkat(dirFD, n, 0); err != nil {
+			notes = append(notes, "moved-aside entry "+n+" left in place: "+err.Error())
+			continue
+		}
+		notes = append(notes, "moved-aside store "+n+" removed")
+	}
+	return notes
 }

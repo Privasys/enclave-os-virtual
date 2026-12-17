@@ -21,6 +21,7 @@ const (
 	MaxDimensions      = 4
 	MaxDimensionValues = 32
 	MaxEventValues     = 32
+	MaxRegions         = 64
 	DefaultRowsPerSlot = 1000
 	MaxRowsPerSlot     = 20000
 )
@@ -35,13 +36,16 @@ var (
 type Block struct {
 	// Lists is "configuration" when the manifest defers the lists to the
 	// frozen configuration; empty when the lists are in this block.
-	Lists       string              `json:"lists,omitempty"`
-	Vocabulary  uint32              `json:"vocabulary"`
-	Routes      []string            `json:"routes,omitempty"`
-	Dimensions  map[string][]string `json:"dimensions,omitempty"`
-	Events      *Events             `json:"events,omitempty"`
-	Beacon      bool                `json:"beacon,omitempty"`
-	RowsPerSlot int                 `json:"rows_per_slot,omitempty"`
+	Lists      string              `json:"lists,omitempty"`
+	Vocabulary uint32              `json:"vocabulary"`
+	Routes     []string            `json:"routes,omitempty"`
+	Dimensions map[string][]string `json:"dimensions,omitempty"`
+	// PageDimensions are facts of the page the app cannot know (a display
+	// mode, a device size class): taken from a beacon as sent if listed.
+	PageDimensions map[string][]string `json:"page_dimensions,omitempty"`
+	Events         *Events             `json:"events,omitempty"`
+	Beacon         bool                `json:"beacon,omitempty"`
+	RowsPerSlot    int                 `json:"rows_per_slot,omitempty"`
 }
 
 // Events are the closed lists an app's own counts and page beacons use.
@@ -49,6 +53,8 @@ type Events struct {
 	Kinds    []string `json:"kinds,omitempty"`
 	Actions  []string `json:"actions,omitempty"`
 	Outcomes []string `json:"outcomes,omitempty"`
+	// Regions are parts of a screen a beacon move goes from and to.
+	Regions []string `json:"regions,omitempty"`
 }
 
 // FromConfiguration reports whether the manifest defers the lists to the
@@ -77,11 +83,13 @@ type Vocab struct {
 	Routes      []route
 	routeNames  []string
 	DimNames    []string // sorted, at most MaxDimensions
+	dimPage     []bool   // per dimension: a page dimension (beacons only)
 	dimValues   [][]string
 	dimIndex    []map[string]uint8
 	kinds       list
 	actions     list
 	outcomes    list
+	regions     list
 	Beacon      bool
 	RowsPerSlot int
 }
@@ -99,6 +107,9 @@ func newList(field string, values []string, max int) (list, error) {
 	for i, v := range values {
 		if !wordRule.MatchString(v) {
 			return list{}, fmt.Errorf("insights: %s: value %d does not follow the word rule", field, i)
+		}
+		if reservedWords[v] {
+			return list{}, fmt.Errorf("insights: %s: value %d is a word the runtime reserves (none, other, unvouched)", field, i)
 		}
 		if _, dup := l.index[v]; dup {
 			return list{}, fmt.Errorf("insights: %s: value %d is listed twice", field, i)
@@ -161,23 +172,41 @@ func Compile(b *Block) (*Vocab, error) {
 		v.Routes = append(v.Routes, route{pattern: p, segs: splitPath(p)})
 		v.routeNames = append(v.routeNames, p)
 	}
-	if len(b.Dimensions) > MaxDimensions {
-		return nil, fmt.Errorf("insights: dimensions: %d, at most %d", len(b.Dimensions), MaxDimensions)
+	// Both sources of dimension share the limit and the names: the key space
+	// is bounded here, so an app cannot make every row unique by design.
+	if n := len(b.Dimensions) + len(b.PageDimensions); n > MaxDimensions {
+		return nil, fmt.Errorf("insights: dimensions and page_dimensions: %d, at most %d in all", n, MaxDimensions)
 	}
+	page := map[string]bool{}
 	for name := range b.Dimensions {
 		if !wordRule.MatchString(name) {
 			return nil, errors.New("insights: dimensions: a name does not follow the word rule")
 		}
 		v.DimNames = append(v.DimNames, name)
 	}
+	for name := range b.PageDimensions {
+		if !wordRule.MatchString(name) {
+			return nil, errors.New("insights: page_dimensions: a name does not follow the word rule")
+		}
+		if _, dup := b.Dimensions[name]; dup {
+			return nil, errors.New("insights: page_dimensions: a name is also an app dimension")
+		}
+		page[name] = true
+		v.DimNames = append(v.DimNames, name)
+	}
 	sort.Strings(v.DimNames)
 	for _, name := range v.DimNames {
-		l, err := newList("dimension "+name, b.Dimensions[name], MaxDimensionValues)
+		values := b.Dimensions[name]
+		if page[name] {
+			values = b.PageDimensions[name]
+		}
+		l, err := newList("dimension "+name, values, MaxDimensionValues)
 		if err != nil {
 			return nil, err
 		}
 		v.dimValues = append(v.dimValues, l.values)
 		v.dimIndex = append(v.dimIndex, l.index)
+		v.dimPage = append(v.dimPage, page[name])
 	}
 	if b.Events != nil {
 		var err error
@@ -188,6 +217,9 @@ func Compile(b *Block) (*Vocab, error) {
 			return nil, err
 		}
 		if v.outcomes, err = newList("events.outcomes", b.Events.Outcomes, MaxEventValues); err != nil {
+			return nil, err
+		}
+		if v.regions, err = newList("events.regions", b.Events.Regions, MaxRegions); err != nil {
 			return nil, err
 		}
 	}
@@ -264,6 +296,9 @@ func (v *Vocab) DimValue(d int, value string) uint8 {
 
 // DimValueName is the value at index i of dimension d, "none" for 0.
 func (v *Vocab) DimValueName(d int, i uint8) string {
+	if i == Unvouched && !v.IsPageDimension(d) {
+		return "unvouched"
+	}
 	if d < 0 || d >= len(v.dimValues) || i == 0 || int(i) > len(v.dimValues[d]) {
 		return "none"
 	}
@@ -301,7 +336,8 @@ func (v *Vocab) ParseDimensionsHeader(h string) (dims [MaxDimensions]uint8, ok b
 			return [MaxDimensions]uint8{}, false
 		}
 		d := v.DimIndex(strings.TrimSpace(name))
-		if d < 0 || seen[d] {
+		// A page dimension is the page's fact, never the app's to name.
+		if d < 0 || seen[d] || v.dimPage[d] {
 			return [MaxDimensions]uint8{}, false
 		}
 		i := v.DimValue(d, strings.TrimSpace(value))
@@ -312,4 +348,26 @@ func (v *Vocab) ParseDimensionsHeader(h string) (dims [MaxDimensions]uint8, ok b
 		dims[d] = i
 	}
 	return dims, true
+}
+
+// reservedWords are the names the runtime gives to positions no list holds:
+// none (absent), other (unlisted) and unvouched (a beacon's app dimension the
+// app did not vouch for). No list may declare them.
+var reservedWords = map[string]bool{"none": true, "other": true, "unvouched": true}
+
+// Unvouched is the dimension index of a beacon's app dimension the app did
+// not vouch for on that session (plan 4d): counted, never guessed.
+const Unvouched uint8 = 255
+
+// IsPageDimension says whether dimension d is a page dimension.
+func (v *Vocab) IsPageDimension(d int) bool { return d >= 0 && d < len(v.dimPage) && v.dimPage[d] }
+
+// noneOr reads a beacon field that may be "none" (index 0) or a listed value;
+// anything else is not ok.
+func noneOr(l list, s string) (uint8, bool) {
+	if s == "none" {
+		return 0, true
+	}
+	i := l.lookup(s)
+	return i, i != 0
 }

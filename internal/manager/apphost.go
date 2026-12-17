@@ -51,6 +51,13 @@ func (s *Server) serveAppHost(w http.ResponseWriter, r *http.Request, host strin
 	// From here on the credential headers stay as they are, so every step
 	// below reads one verification of each (caller.go).
 	r = s.withCaller(r)
+	// Page usage beacons: the runtime's own path on the app's name, taken
+	// only on a leg that asserted who is signed in (insightsbeacon.go). Any
+	// other reading of a reserved path reaches the app proxy's 404.
+	if r.URL.Path == insightsBeaconPath {
+		s.serveInsightsBeacon(w, r, host)
+		return
+	}
 	s.assertToolSubject(r)
 
 	containerName := s.launcher.AppHostnameToContainer(host)

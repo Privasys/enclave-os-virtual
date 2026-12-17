@@ -161,7 +161,7 @@ func TestFixedSizeAndOverflow(t *testing.T) {
 	if len(rows) != 3 || q.Overflow != 1 || c.Overflowed() != 1 {
 		t.Fatalf("rows %d overflow %d", len(rows), q.Overflow)
 	}
-	if FileSize(1000) > 7_000_000 || FileSize(20000) > 125_000_000 {
+	if FileSize(1000) > 7_500_000 || FileSize(20000) > 150_000_000 {
 		t.Errorf("sizes beyond the plan: %d, %d", FileSize(1000), FileSize(20000))
 	}
 }
