@@ -627,6 +627,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /readyz", s.requireAuth(s.handleReadyz))
 	mux.HandleFunc("GET /api/v1/status", s.requireAuth(s.handleStatus))
 	mux.HandleFunc("GET /api/v1/key-health", s.requireAuth(s.handleKeyHealth))
+	mux.HandleFunc("GET /api/v1/insights-health", s.requireAuth(s.handleInsightsHealth))
 	// Per-call API-fee events (x-privasys.price) for the management-service
 	// pull path; the puller keeps its own seq cursor (see apifee.go).
 	mux.HandleFunc("GET /api/v1/api-fees", s.requireAuth(s.handleAPIFees))

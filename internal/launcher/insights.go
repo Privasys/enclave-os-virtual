@@ -24,6 +24,8 @@ type appInsights struct {
 	counter *insights.Counter
 	stop    chan struct{}
 	done    chan struct{}
+
+	health insightsHealth // the hourly figures of the health feed
 }
 
 func (a *appInsights) close() {
@@ -108,8 +110,9 @@ func (l *Launcher) openInsightsStore(name, mountPath string, a *appInsights) err
 		return fmt.Errorf("launcher: %s: insights counter: %w", name, err)
 	}
 	a.file, a.store, a.counter = f, s, c
+	a.noteOpened(time.Now(), len(moved))
 	a.stop, a.done = make(chan struct{}), make(chan struct{})
-	go flushLoop(c, a.stop, a.done, l.log, name)
+	go flushLoop(a, a.stop, a.done, l.log, name)
 	return nil
 }
 
@@ -149,8 +152,11 @@ func (l *Launcher) RecordRequest(host, path string, status int, latency time.Dur
 		}
 	}
 	if err := a.counter.Add(k, insights.Counters{Count: 1}, subject); err != nil {
+		a.noteStoreError(time.Now(), err)
 		l.log.Warn("insights: a request was not counted", zap.Error(err))
+		return
 	}
+	a.noteRequest(time.Now(), status, latency, subject == "")
 }
 
 func stripPort(host string) string {
@@ -165,7 +171,7 @@ const insightsFlushEvery = 5 * time.Minute
 
 // flushLoop writes the app's counts to its store every insightsFlushEvery,
 // until stop is closed (close flushes once more).
-func flushLoop(c *insights.Counter, stop <-chan struct{}, done chan<- struct{}, log *zap.Logger, name string) {
+func flushLoop(a *appInsights, stop <-chan struct{}, done chan<- struct{}, log *zap.Logger, name string) {
 	defer close(done)
 	t := time.NewTicker(insightsFlushEvery)
 	defer t.Stop()
@@ -174,7 +180,8 @@ func flushLoop(c *insights.Counter, stop <-chan struct{}, done chan<- struct{}, 
 		case <-stop:
 			return
 		case <-t.C:
-			if err := c.Flush(); err != nil {
+			if err := a.counter.Flush(); err != nil {
+				a.noteStoreError(time.Now(), err)
 				log.Warn("insights: the store was not written", zap.String("container", name), zap.Error(err))
 			}
 		}

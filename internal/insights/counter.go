@@ -33,6 +33,8 @@ type Counter struct {
 	senders map[Key]map[[16]byte]struct{}
 	dayKey  [32]byte
 	dirty   bool
+
+	overflowed uint64 // signals counted in an overflow row since the start
 }
 
 // NewCounter starts counting for v on s. Today's stored rows are kept: their
@@ -93,6 +95,7 @@ func (c *Counter) Add(k Key, n Counters, sender string) error {
 	k.Vocab = uint16(c.vocab.Version)
 	n.Senders = 0
 	if !c.today.add(k, n) {
+		c.overflowed++
 		c.dirty = true
 		return nil
 	}
@@ -126,6 +129,7 @@ func (c *Counter) AddContributors(k Key, count, contributors uint32) error {
 	}
 	k.Vocab = uint16(c.vocab.Version)
 	if !c.today.add(k, Counters{Count: count}) {
+		c.overflowed++
 		c.dirty = true
 		return nil
 	}
@@ -273,4 +277,12 @@ func (c *Counter) label(k Key, n Counters, day, week uint32) Row {
 		}
 	}
 	return r
+}
+
+// Overflowed is how many signals went to an overflow row, because the day's
+// table was full, since the counter started.
+func (c *Counter) Overflowed() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.overflowed
 }
