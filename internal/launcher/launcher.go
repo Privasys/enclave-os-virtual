@@ -696,6 +696,11 @@ type Launcher struct {
 	// load's reattach.
 	persistentVolume map[string]bool
 
+	// rotating marks an app whose volume key a RotateVolumeKey phase is
+	// working on: one at a time per app, since the vault calls run without
+	// l.mu. Guarded by mu.
+	rotating map[string]bool
+
 	// oidExts is the per-container set of X.509 attestation extensions
 	// under 1.3.6.1.4.1.65230.3.5.* installed at Load time and updated
 	// in-place via the SDK setAttestationExtension API. Map shape is
@@ -884,6 +889,7 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 		specs:              make(map[string]manifest.Container),
 		volumeEncryption:   make(map[string]string),
 		persistentVolume:   make(map[string]bool),
+		rotating:           make(map[string]bool),
 		oidExts:            make(map[string]map[string][]byte),
 		configAPI:          make(map[string]*ConfigAPISpec),
 		configured:         make(map[string]bool),
@@ -2687,15 +2693,48 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		return fmt.Errorf("launcher: rotate: new_handle is required for the %s phase", req.Phase)
 	}
 
+	// The vault round-trips of a rotation (seconds each, up to
+	// vaultCallTimeout) run WITHOUT l.mu: every app's call to the manager
+	// reads launcher state under it, and a key move renews every app on the
+	// host one after another (2026-12-17: the dev monitor's calls timed out
+	// for twenty minutes during a dev vault roll). l.mu is held only to read
+	// the app's state and to apply each change, after checking the app is
+	// still loaded with the same image. One rotation per app at a time.
 	l.mu.Lock()
-	defer l.mu.Unlock()
-
 	if !l.persistentVolume[req.Name] {
+		l.mu.Unlock()
 		return fmt.Errorf("launcher: rotate: %q is not a loaded vault-backed app", req.Name)
 	}
-	digest := l.imageDigests[req.Name]
+	digest := slices.Clone(l.imageDigests[req.Name])
 	if len(digest) == 0 {
+		l.mu.Unlock()
 		return fmt.Errorf("launcher: rotate: no image digest recorded for %q", req.Name)
+	}
+	if l.rotating[req.Name] {
+		l.mu.Unlock()
+		return fmt.Errorf("launcher: rotate: a key rotation of %q is already running", req.Name)
+	}
+	if l.rotating == nil {
+		l.rotating = make(map[string]bool)
+	}
+	l.rotating[req.Name] = true
+	runningOn := l.volumeEncryption[req.Name]
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		delete(l.rotating, req.Name)
+		l.mu.Unlock()
+	}()
+	// locked runs f under l.mu once the app is still the one this rotation
+	// read: loaded, vault-backed, on the same image. Anything else stops the
+	// rotation before it changes the volume or the launcher's state.
+	locked := func(f func() error) error {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if !l.persistentVolume[req.Name] || !bytes.Equal(l.imageDigests[req.Name], digest) {
+			return fmt.Errorf("launcher: rotate: %q was unloaded or replaced while its key was being rotated; nothing applied", req.Name)
+		}
+		return f()
 	}
 	appID := oids.IDBytes(req.AppId)
 	mkCfg := func(endpoints []string, mrenclave, attServer string) vaultkey.Config {
@@ -2731,76 +2770,82 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 			l.recordStale(err)
 			return fmt.Errorf("launcher: rotate add: provision new key: %w", err)
 		}
-		if err := l.volMgr.AddKey(req.Name, oldDEK, newDEK); err != nil {
-			return fmt.Errorf("launcher: rotate add: %w", err)
-		}
-		// The backup repository's password derives from the app key: move it
-		// now, while both keys are in hand. On failure the platform does not
-		// advance the key pointer, so the volume and the repository both stay
-		// on the old key (the new slot is harmless) and the add is retried.
-		if req.BackupTarget != nil {
-			l.checkBackupDestination(req.Name, l.recordedAppID(req.Name), *req.BackupTarget, backupOpRotateKey)
-			oldPw, perr := backup.RepositoryPassword(oldDEK)
-			if perr != nil {
-				return fmt.Errorf("launcher: rotate add: %w", perr)
-			}
-			newPw, perr := backup.RepositoryPassword(newDEK)
-			if perr != nil {
-				return fmt.Errorf("launcher: rotate add: %w", perr)
-			}
-			if err := l.backupRunner.ChangePassword(ctx, req.Name, oldPw, newPw, *req.BackupTarget); err != nil {
-				return fmt.Errorf("launcher: rotate add: backup repository password: %w", err)
-			}
-		}
-		// Holders' keys are wrapped under a key of the app key too: the manager
-		// wraps them under the new one before the platform moves to it.
-		if err := l.addHolderWrapKey(req.Name, oldDEK, newDEK); err != nil {
-			return fmt.Errorf("launcher: rotate add: %w", err)
-		}
-		// The ACME account of its direct domains is sealed under the new key
-		// too, so CAA pins on it survive the rotation.
-		if err := l.carryACMEAccount(req.Name, oldDEK, newDEK); err != nil {
-			return fmt.Errorf("launcher: rotate add: ACME account: %w", err)
-		}
-		// The new handle is now a live keyslot; reflect it as the volume's
-		// attested key origin (OID 3.4) for the running app.
-		l.volumeEncryption[req.Name] = newOrigin
 		// A renewal onto another group leaves the old generation (same bytes,
 		// older rules) there until that group is retired or the key expires:
-		// record where, so 6.2 counts it until it is gone.
+		// record where, so 6.2 counts it until it is gone. Read from its
+		// vaults, so before l.mu; recorded even if the add then stops, which
+		// only keeps 6.2 out longer.
 		if !sameVaultGroup(oldCfg, newCfg) {
 			l.recordMovedPredecessor(ctx, req, oldCfg, digest, appID)
 		}
-		// OID 6.2 follows the generation the app now runs on.
-		l.refreshKeyExportable(req.Name, newCfg, req.NewHandle, digest, appID)
-		l.noteKeyMoved(req.Name, req.NewHandle, newEndpoints, newMre, newAtt)
-		// Backups now resolve the new handle: they must find the new key.
-		l.volumeKeyChecks[req.Name] = volumeKeyCheck(newDEK)
-		l.recomputeAttestation()
-		if err := l.remintServingExtensions(req.Name); err != nil {
-			l.log.Warn("rotate add: rewrite extensions failed", zap.String("name", req.Name), zap.Error(err))
-		}
-		// The key source is hashed into the voucher digest armed at Load: re-arm
-		// it, or every wallet sign-in is refused as workload-changed until a
-		// redeploy.
-		l.rearmWorkloadDigest(req.Name)
-		l.log.Info("volume key rotation: new slot added", zap.String("name", req.Name), zap.String("new_handle", req.NewHandle))
-		return nil
+		return locked(func() error {
+			if err := l.volMgr.AddKey(req.Name, oldDEK, newDEK); err != nil {
+				return fmt.Errorf("launcher: rotate add: %w", err)
+			}
+			// The backup repository's password derives from the app key: move it
+			// now, while both keys are in hand. On failure the platform does not
+			// advance the key pointer, so the volume and the repository both stay
+			// on the old key (the new slot is harmless) and the add is retried.
+			if req.BackupTarget != nil {
+				l.checkBackupDestination(req.Name, l.recordedAppID(req.Name), *req.BackupTarget, backupOpRotateKey)
+				oldPw, perr := backup.RepositoryPassword(oldDEK)
+				if perr != nil {
+					return fmt.Errorf("launcher: rotate add: %w", perr)
+				}
+				newPw, perr := backup.RepositoryPassword(newDEK)
+				if perr != nil {
+					return fmt.Errorf("launcher: rotate add: %w", perr)
+				}
+				if err := l.backupRunner.ChangePassword(ctx, req.Name, oldPw, newPw, *req.BackupTarget); err != nil {
+					return fmt.Errorf("launcher: rotate add: backup repository password: %w", err)
+				}
+			}
+			// Holders' keys are wrapped under a key of the app key too: the manager
+			// wraps them under the new one before the platform moves to it.
+			if err := l.addHolderWrapKey(req.Name, oldDEK, newDEK); err != nil {
+				return fmt.Errorf("launcher: rotate add: %w", err)
+			}
+			// The ACME account of its direct domains is sealed under the new key
+			// too, so CAA pins on it survive the rotation.
+			if err := l.carryACMEAccount(req.Name, oldDEK, newDEK); err != nil {
+				return fmt.Errorf("launcher: rotate add: ACME account: %w", err)
+			}
+			// The new handle is now a live keyslot; reflect it as the volume's
+			// attested key origin (OID 3.4) for the running app.
+			l.volumeEncryption[req.Name] = newOrigin
+			// OID 6.2 follows the generation the app now runs on.
+			l.refreshKeyExportable(req.Name, newCfg, req.NewHandle, digest, appID)
+			l.noteKeyMoved(req.Name, req.NewHandle, newEndpoints, newMre, newAtt)
+			// Backups now resolve the new handle: they must find the new key.
+			l.volumeKeyChecks[req.Name] = volumeKeyCheck(newDEK)
+			l.recomputeAttestation()
+			if err := l.remintServingExtensions(req.Name); err != nil {
+				l.log.Warn("rotate add: rewrite extensions failed", zap.String("name", req.Name), zap.Error(err))
+			}
+			// The key source is hashed into the voucher digest armed at Load: re-arm
+			// it, or every wallet sign-in is refused as workload-changed until a
+			// redeploy.
+			l.rearmWorkloadDigest(req.Name)
+			l.log.Info("volume key rotation: new slot added", zap.String("name", req.Name), zap.String("new_handle", req.NewHandle))
+			return nil
+		})
 
 	case RotatePhaseRetire:
 		oldDEK, _, _, err := vaultkey.ResolveOrProvision(ctx, l.log, oldCfg, req.OldHandle, "", digest, appID)
 		if err != nil {
 			return fmt.Errorf("launcher: rotate retire: reconstruct old key: %w", err)
 		}
-		if err := l.volMgr.RemoveKey(req.Name, oldDEK); err != nil {
-			return fmt.Errorf("launcher: rotate retire: %w", err)
-		}
-		l.retireHolderWrapKey(req.Name)
-		if err := l.retireACMEAccount(req.Name); err != nil {
-			l.log.Warn("rotate retire: ACME account envelope kept", zap.String("name", req.Name), zap.Error(err))
-		}
-		l.log.Info("volume key rotation: old slot retired", zap.String("name", req.Name), zap.String("old_handle", req.OldHandle))
-		return nil
+		return locked(func() error {
+			if err := l.volMgr.RemoveKey(req.Name, oldDEK); err != nil {
+				return fmt.Errorf("launcher: rotate retire: %w", err)
+			}
+			l.retireHolderWrapKey(req.Name)
+			if err := l.retireACMEAccount(req.Name); err != nil {
+				l.log.Warn("rotate retire: ACME account envelope kept", zap.String("name", req.Name), zap.Error(err))
+			}
+			l.log.Info("volume key rotation: old slot retired", zap.String("name", req.Name), zap.String("old_handle", req.OldHandle))
+			return nil
+		})
 
 	case RotatePhaseRenew:
 		// Moving the key to another constellation must not leave the owner's
@@ -2817,7 +2862,7 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		// The old handle and its vaults come from the request: the key they
 		// give must be the one that opens this volume, or the renewal would
 		// record vaults that hold some other key as this volume's.
-		if err := testVolumeKeyFn(l, req.Name, oldHex); err != nil {
+		if err := locked(func() error { return testVolumeKeyFn(l, req.Name, oldHex) }); err != nil {
 			return fmt.Errorf("launcher: renew: the key at %s does not open this volume; not renewing it: %w", req.OldHandle, err)
 		}
 		oldDEK, err := hex.DecodeString(oldHex)
@@ -2839,38 +2884,42 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		if subtle.ConstantTimeCompare([]byte(newHex), []byte(oldHex)) != 1 {
 			return fmt.Errorf("launcher: renew: %s holds a different key than %s; not switching to it", req.NewHandle, req.OldHandle)
 		}
-		l.volumeEncryption[req.Name] = newOrigin
-		// OID 6.2 follows the generation the app now runs on.
-		l.refreshKeyExportable(req.Name, newCfg, req.NewHandle, digest, appID)
-		l.noteKeyMoved(req.Name, req.NewHandle, newEndpoints, newMre, newAtt)
-		// The key check value is left as it is: a renewal keeps the key, which
-		// was tested against the volume's header above.
-		l.recomputeAttestation()
-		if err := l.remintServingExtensions(req.Name); err != nil {
-			l.log.Warn("renew: rewrite extensions failed", zap.String("name", req.Name), zap.Error(err))
-		}
-		// The key source is hashed into the voucher digest armed at Load: re-arm
-		// it, or every wallet sign-in is refused as workload-changed until a
-		// redeploy.
-		l.rearmWorkloadDigest(req.Name)
-		l.log.Info("volume key renewed under a new generation", zap.String("name", req.Name), zap.String("new_handle", req.NewHandle))
-		return nil
+		return locked(func() error {
+			l.volumeEncryption[req.Name] = newOrigin
+			// OID 6.2 follows the generation the app now runs on.
+			l.refreshKeyExportable(req.Name, newCfg, req.NewHandle, digest, appID)
+			l.noteKeyMoved(req.Name, req.NewHandle, newEndpoints, newMre, newAtt)
+			// The key check value is left as it is: a renewal keeps the key, which
+			// was tested against the volume's header above.
+			l.recomputeAttestation()
+			if err := l.remintServingExtensions(req.Name); err != nil {
+				l.log.Warn("renew: rewrite extensions failed", zap.String("name", req.Name), zap.Error(err))
+			}
+			// The key source is hashed into the voucher digest armed at Load: re-arm
+			// it, or every wallet sign-in is refused as workload-changed until a
+			// redeploy.
+			l.rearmWorkloadDigest(req.Name)
+			l.log.Info("volume key renewed under a new generation", zap.String("name", req.Name), zap.String("new_handle", req.NewHandle))
+			return nil
+		})
 
 	case RotatePhaseRenewRetire:
 		// The running app must already use the new generation.
-		if l.volumeEncryption[req.Name] != "vault:"+req.NewHandle {
+		if runningOn != "vault:"+req.NewHandle {
 			return fmt.Errorf("%w: %s does not run on %s", vaultkey.ErrNotRetired, req.Name, req.NewHandle)
 		}
 		if err := vaultkey.RetirePredecessor(ctx, l.log, oldCfg, newCfg, req.OldHandle, req.NewHandle, digest, appID); err != nil {
 			return err
 		}
-		// The old generation is gone: 6.2 may now say what the new one allows.
-		l.refreshKeyExportable(req.Name, newCfg, req.NewHandle, digest, appID)
-		l.recomputeAttestation()
-		if err := l.remintServingExtensions(req.Name); err != nil {
-			l.log.Warn("renew retire: rewrite extensions failed", zap.String("name", req.Name), zap.Error(err))
-		}
-		return nil
+		return locked(func() error {
+			// The old generation is gone: 6.2 may now say what the new one allows.
+			l.refreshKeyExportable(req.Name, newCfg, req.NewHandle, digest, appID)
+			l.recomputeAttestation()
+			if err := l.remintServingExtensions(req.Name); err != nil {
+				l.log.Warn("renew retire: rewrite extensions failed", zap.String("name", req.Name), zap.Error(err))
+			}
+			return nil
+		})
 
 	default:
 		return fmt.Errorf("launcher: rotate: unknown phase %q", req.Phase)
