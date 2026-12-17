@@ -39,6 +39,26 @@ func isInsightsDimensions(name string) bool {
 // http.ResponseController.
 type dimsStripWriter struct {
 	http.ResponseWriter
+
+	// status and dims are the final answer's status and the dimensions
+	// value the app named on it, read before the strip, for the app's
+	// usage counts (Launcher.RecordRequest).
+	status int
+	dims   string
+}
+
+// capture records the final answer once: a 1xx is not one.
+func (d *dimsStripWriter) capture(code int) {
+	if d.status != 0 || (code >= 100 && code < 200 && code != http.StatusSwitchingProtocols) {
+		return
+	}
+	d.status = code
+	for name, vs := range d.ResponseWriter.Header() {
+		if isInsightsDimensions(name) && len(vs) > 0 {
+			d.dims = vs[0]
+			break
+		}
+	}
 }
 
 func (d *dimsStripWriter) clean() {
@@ -62,12 +82,14 @@ func (d *dimsStripWriter) clean() {
 }
 
 func (d *dimsStripWriter) WriteHeader(code int) {
+	d.capture(code)
 	d.clean()
 	d.ResponseWriter.WriteHeader(code)
 }
 
 func (d *dimsStripWriter) Write(b []byte) (int, error) {
-	d.clean() // an implicit 200
+	d.capture(http.StatusOK) // an implicit 200
+	d.clean()
 	return d.ResponseWriter.Write(b)
 }
 
@@ -81,6 +103,29 @@ func (d *dimsStripWriter) stripTrailers() {
 	for name := range h {
 		if isInsightsDimensions(strings.TrimPrefix(name, http.TrailerPrefix)) {
 			delete(h, name)
+		}
+	}
+}
+
+// dimsWriterKey carries the proxy entry's dimsStripWriter in the request's
+// context, so ModifyResponse (which strips the header before the proxy copies
+// any header to the writer) can hand it the value first.
+type dimsWriterKey struct{}
+
+// noteDims records the dimensions value of the app's final answer on the
+// request's dimsStripWriter, before ModifyResponse strips it.
+func noteDims(resp *http.Response) {
+	if resp == nil || resp.Request == nil {
+		return
+	}
+	dw, ok := resp.Request.Context().Value(dimsWriterKey{}).(*dimsStripWriter)
+	if !ok || dw.dims != "" || (resp.StatusCode >= 100 && resp.StatusCode < 200 && resp.StatusCode != http.StatusSwitchingProtocols) {
+		return
+	}
+	for name, vs := range resp.Header {
+		if isInsightsDimensions(name) && len(vs) > 0 {
+			dw.dims = vs[0]
+			return
 		}
 	}
 }

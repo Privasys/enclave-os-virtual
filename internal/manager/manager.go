@@ -406,6 +406,11 @@ func New(cfg Config, log *zap.Logger, l *launcher.Launcher, v *auth.Verifier) *S
 	sr.SetWSUpstream(func(host string) (string, bool) {
 		return s.lookupAppHost(host)
 	})
+	// Every answered request counts towards its app's usage insights, for an
+	// app that has them (launcher.RecordRequest; a no-op otherwise).
+	s.appProxy.record = func(r *http.Request, status int, latency time.Duration, dims string) {
+		l.RecordRequest(r.Host, r.URL.Path, status, latency, r.Header.Get(edge.SubHeader), dims)
+	}
 	s.appProxy.next = &httputil.ReverseProxy{
 		Rewrite: s.rewriteAppRequest,
 		// Billing headers are runtime-asserted, never app-asserted: scrub
@@ -415,6 +420,7 @@ func New(cfg Config, log *zap.Logger, l *launcher.Launcher, v *auth.Verifier) *S
 		ModifyResponse: func(resp *http.Response) error {
 			resp.Header.Del(billingChargedHeader)
 			resp.Header.Del(billingPriceHeader)
+			noteDims(resp) // for the app's usage counts, before the strip
 			stripInsightsDimensions(resp.Header)
 			stripInsightsDimensions(resp.Trailer)
 			answerWSProtocol(resp)

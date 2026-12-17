@@ -8,9 +8,11 @@ package launcher
 
 import (
 	"encoding/hex"
+	"os"
 
 	"github.com/Privasys/enclave-os-virtual/internal/apifees"
 	"github.com/Privasys/enclave-os-virtual/internal/container"
+	"github.com/Privasys/enclave-os-virtual/internal/insights"
 	"github.com/Privasys/enclave-os-virtual/internal/manifest"
 )
 
@@ -98,3 +100,45 @@ func UnloadIdentitiesForTest(l *Launcher, name string) {
 	delete(l.mintedIdentities, name)
 	delete(l.keptIdentity, name)
 }
+
+// SetInsightsForTest gives a registered app usage insights from block (the
+// manifest's insights JSON), with its store in a temporary file, and returns
+// a reader of its stored rows (after a flush, threshold applied) and a close.
+func SetInsightsForTest(l *Launcher, name string, block string, dir string) (read func() ([]InsightsRowForTest, uint32, error), closeFn func(), err error) {
+	b, v, err := insightsBlockFromLabel(`{"insights":` + block + `}`)
+	if err != nil {
+		return nil, nil, err
+	}
+	a := &appInsights{block: b, vocab: v}
+	prev := insightsOpen
+	insightsOpen = func(_ string, rows int) (*os.File, *insights.Store, []string, error) {
+		f, err := os.CreateTemp(dir, "insights")
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if err := f.Truncate(insights.FileSize(rows)); err != nil {
+			return nil, nil, nil, err
+		}
+		s, err := insights.Format(f, rows)
+		return f, s, nil, err
+	}
+	err = l.openInsightsStore(name, dir, a)
+	insightsOpen = prev
+	if err != nil {
+		return nil, nil, err
+	}
+	l.mu.Lock()
+	l.insightsApps[name] = a
+	l.mu.Unlock()
+	read = func() ([]InsightsRowForTest, uint32, error) {
+		if err := a.counter.Flush(); err != nil {
+			return nil, 0, err
+		}
+		rows, q, err := a.counter.Read(1, 0)
+		return rows, q.Held, err
+	}
+	return read, a.close, nil
+}
+
+// InsightsRowForTest is a stored row as the read API gives it.
+type InsightsRowForTest = insights.Row

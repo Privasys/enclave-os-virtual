@@ -1,10 +1,12 @@
 package manager
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
+	"time"
 )
 
 // ReservedPrefix is the runtime's own path prefix on every app host. The
@@ -46,6 +48,9 @@ func reservedPath(u *url.URL) bool {
 // ever see one.
 type reservedGuard struct {
 	next http.Handler
+	// record counts each answered request for the app's usage insights
+	// (Launcher.RecordRequest); nil counts nothing.
+	record func(r *http.Request, status int, latency time.Duration, dims string)
 }
 
 func (g reservedGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -57,6 +62,11 @@ func (g reservedGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// them: the final headers, a 1xx interim answer (forwarded by the proxy
 	// without ModifyResponse) or a trailer (insightsdims.go).
 	dw := &dimsStripWriter{ResponseWriter: w}
+	r = r.WithContext(context.WithValue(r.Context(), dimsWriterKey{}, dw))
+	start := time.Now()
 	g.next.ServeHTTP(dw, r)
 	dw.stripTrailers()
+	if g.record != nil {
+		g.record(r, dw.status, time.Since(start), dw.dims)
+	}
 }

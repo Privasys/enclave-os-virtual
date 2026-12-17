@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -21,11 +22,18 @@ type appInsights struct {
 	file    *os.File
 	store   *insights.Store
 	counter *insights.Counter
+	stop    chan struct{}
+	done    chan struct{}
 }
 
 func (a *appInsights) close() {
 	if a == nil {
 		return
+	}
+	if a.stop != nil {
+		close(a.stop)
+		<-a.done // the flush loop has stopped before the file closes
+		a.stop, a.done = nil, nil
 	}
 	if a.counter != nil {
 		_ = a.counter.Flush()
@@ -100,6 +108,8 @@ func (l *Launcher) openInsightsStore(name, mountPath string, a *appInsights) err
 		return fmt.Errorf("launcher: %s: insights counter: %w", name, err)
 	}
 	a.file, a.store, a.counter = f, s, c
+	a.stop, a.done = make(chan struct{}), make(chan struct{})
+	go flushLoop(c, a.stop, a.done, l.log, name)
 	return nil
 }
 
@@ -107,4 +117,66 @@ func (l *Launcher) openInsightsStore(name, mountPath string, a *appInsights) err
 // vault-backed encrypted volume (§6: apps without a volume get no insights).
 func insightsVolumeOK(req LoadRequest) bool {
 	return req.Storage != "" && req.KeyHandle != ""
+}
+
+// RecordRequest counts one request an app answered (§4a, §4b): its route
+// pattern, status class, latency bucket, whether it was signed in, and the
+// dimensions the app named for it in its response. host is the request's
+// Host, subject the runtime-asserted X-Privasys-Sub ("" for an anonymous
+// request). Distinct senders are counted by subject, the person, so a row
+// names at least the threshold of different people, however many sessions
+// each opened; an anonymous request adds no sender and its row stays held
+// (§5). Only for an app whose insights store is open; otherwise a no-op.
+func (l *Launcher) RecordRequest(host, path string, status int, latency time.Duration, subject, dims string) {
+	l.mu.RLock()
+	a := l.insightsApps[l.hostOwnerLocked(stripPort(host))]
+	l.mu.RUnlock()
+	if a == nil || a.counter == nil || a.vocab == nil {
+		return
+	}
+	k := insights.Key{
+		Source:   insights.SourceRequest,
+		Route:    a.vocab.MatchRoute(path),
+		Status:   insights.StatusClass(status),
+		Latency:  insights.LatencyBucket(latency.Milliseconds()),
+		SignedIn: subject != "",
+	}
+	if dims != "" {
+		// A header naming values outside the lists counts the request under
+		// no dimension, never a guessed one.
+		if d, ok := a.vocab.ParseDimensionsHeader(dims); ok {
+			k.Dims = d
+		}
+	}
+	if err := a.counter.Add(k, insights.Counters{Count: 1}, subject); err != nil {
+		l.log.Warn("insights: a request was not counted", zap.Error(err))
+	}
+}
+
+func stripPort(host string) string {
+	if i := strings.LastIndexByte(host, ':'); i > 0 && !strings.Contains(host[i:], "]") {
+		return host[:i]
+	}
+	return host
+}
+
+// insightsFlushEvery is how often an app's day is written to its store.
+const insightsFlushEvery = 5 * time.Minute
+
+// flushLoop writes the app's counts to its store every insightsFlushEvery,
+// until stop is closed (close flushes once more).
+func flushLoop(c *insights.Counter, stop <-chan struct{}, done chan<- struct{}, log *zap.Logger, name string) {
+	defer close(done)
+	t := time.NewTicker(insightsFlushEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			if err := c.Flush(); err != nil {
+				log.Warn("insights: the store was not written", zap.String("container", name), zap.Error(err))
+			}
+		}
+	}
 }
