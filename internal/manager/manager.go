@@ -731,6 +731,11 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/containers/{name}/config-complete",
 		s.requireContainerSelf(s.handleSetConfigComplete))
 
+	// Usage insights: the app's own counts (insightsevents.go). Container
+	// token, self only.
+	mux.HandleFunc("POST /api/v1/containers/{name}/insights",
+		s.requireContainerSelf(s.handleInsightsCounts))
+
 	// Sovereign sealing key (sovereign-data framework, Phase 1): a container
 	// app fetches S_N, the sealing key bound to ITS currently-running image
 	// digest, under which it keeps each data owner's wallet-delivered key

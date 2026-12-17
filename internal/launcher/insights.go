@@ -180,3 +180,100 @@ func flushLoop(c *insights.Counter, stop <-chan struct{}, done chan<- struct{}, 
 		}
 	}
 }
+
+// AppCount is one of an app's own counts (§4c): an event the app saw, which
+// the runtime cannot, with the app's figure of how many distinct people it
+// rests on.
+type AppCount struct {
+	Kind         string            `json:"kind"`
+	Action       string            `json:"action,omitempty"`
+	Outcome      string            `json:"outcome,omitempty"`
+	Bucket       *int              `json:"bucket,omitempty"` // a latency bucket, 0 to 4
+	Count        uint32            `json:"count"`
+	Contributors uint32            `json:"contributors"`
+	Dimensions   map[string]string `json:"dimensions,omitempty"`
+}
+
+// MaxAppCounts bounds one report of an app's own counts.
+const MaxAppCounts = 100
+
+var (
+	// ErrInsightsOff is an app without usage insights (or whose lists are
+	// not known yet): its counts have nowhere to go.
+	ErrInsightsOff = errors.New("insights: this app has no usage insights")
+	// ErrInsightsVocabulary is a report for another vocabulary version.
+	ErrInsightsVocabulary = errors.New("insights: the report is for another vocabulary")
+)
+
+// RecordAppCounts counts an app's own report (§4c), all or nothing: every
+// value must be in the app's lists and every count must name its
+// contributors, or the whole report is refused and nothing is counted. The
+// threshold applies to the contributors figure, which rests on the app's
+// word; the app holds the underlying data anyway, so it can show no more
+// than it already could [S1].
+func (l *Launcher) RecordAppCounts(name string, vocabulary uint32, counts []AppCount) error {
+	l.mu.RLock()
+	a := l.insightsApps[name]
+	l.mu.RUnlock()
+	if a == nil || a.counter == nil || a.vocab == nil {
+		return ErrInsightsOff
+	}
+	if vocabulary != a.vocab.Version {
+		return fmt.Errorf("%w: %d, the app runs %d", ErrInsightsVocabulary, vocabulary, a.vocab.Version)
+	}
+	if len(counts) == 0 || len(counts) > MaxAppCounts {
+		return fmt.Errorf("insights: a report holds 1 to %d counts", MaxAppCounts)
+	}
+	keys := make([]insights.Key, len(counts))
+	for i, c := range counts {
+		if c.Count == 0 || c.Contributors == 0 {
+			return fmt.Errorf("insights: count %d: count and contributors are required", i)
+		}
+		k := insights.Key{Source: insights.SourceApp}
+		var ok bool
+		if k.Kind, ok = listed(a.vocab.Kind, c.Kind, false); !ok {
+			return fmt.Errorf("insights: count %d: kind %q is not in the lists", i, c.Kind)
+		}
+		if k.Action, ok = listed(a.vocab.Action, c.Action, true); !ok {
+			return fmt.Errorf("insights: count %d: action %q is not in the lists", i, c.Action)
+		}
+		if k.Outcome, ok = listed(a.vocab.Outcome, c.Outcome, true); !ok {
+			return fmt.Errorf("insights: count %d: outcome %q is not in the lists", i, c.Outcome)
+		}
+		if c.Bucket != nil {
+			if *c.Bucket < 0 || *c.Bucket > 4 {
+				return fmt.Errorf("insights: count %d: bucket %d is not 0 to 4", i, *c.Bucket)
+			}
+			k.Latency = uint8(*c.Bucket)
+		}
+		for dim, val := range c.Dimensions {
+			d := a.vocab.DimIndex(dim)
+			if d < 0 {
+				return fmt.Errorf("insights: count %d: dimension %q is not in the lists", i, dim)
+			}
+			v := a.vocab.DimValue(d, val)
+			if v == 0 {
+				return fmt.Errorf("insights: count %d: %s %q is not in the lists", i, dim, val)
+			}
+			k.Dims[d] = v
+		}
+		keys[i] = k
+	}
+	for i, c := range counts {
+		if err := a.counter.AddContributors(keys[i], c.Count, c.Contributors); err != nil {
+			return fmt.Errorf("insights: %w", err)
+		}
+	}
+	return nil
+}
+
+// listed looks a value up in one of the event lists: index 0 is never a
+// declared value, so 0 means not listed. An empty value is allowed where
+// optional (no action, no outcome) and is index 0, "none".
+func listed(lookup func(string) uint8, v string, optional bool) (uint8, bool) {
+	if v == "" {
+		return 0, optional
+	}
+	i := lookup(v)
+	return i, i != 0
+}
