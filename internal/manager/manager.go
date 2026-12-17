@@ -1304,7 +1304,7 @@ func (s *Server) handleLoadContainer(w http.ResponseWriter, r *http.Request) {
 			// the container vanishing when a failed pull removed the stub).
 			// Prod enclaves expose no journal — this is the only error
 			// channel the control plane and the operator get.
-			s.launcher.MarkFailed(req.Name, err.Error())
+			s.launcher.MarkLoadFailed(loadCtx, req.Name, err.Error())
 			return
 		}
 		// Persist for replay-on-restart only after a successful Load. A
@@ -1341,6 +1341,9 @@ func (s *Server) handleLoadContainer(w http.ResponseWriter, r *http.Request) {
 		"name":   req.Name,
 		"image":  req.Image,
 		"status": "loading",
+		// The id this load is reported under in /status (loadidentity.go).
+		"load_id": launcher.LoadIDFrom(loadCtx),
+		"boot_id": launcher.BootID(),
 	})
 }
 
@@ -2582,6 +2585,10 @@ func (s *Server) replayRegistry(ctx context.Context) error {
 					zap.String("name", req.Name),
 					zap.Error(err),
 				)
+				// Reported like any other failed load, under this replay's id: a
+				// replay that failed must read "failed" with its reason, never
+				// vanish from the status (m1, 2026-12-17).
+				s.launcher.MarkLoadFailed(loadCtx, req.Name, err.Error())
 			}
 		}()
 	}

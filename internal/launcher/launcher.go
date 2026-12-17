@@ -818,6 +818,12 @@ type Launcher struct {
 	// Guarded by failMu (standalone).
 	failMu   sync.Mutex
 	failures map[string]string
+	// failMarks and loadedMarks say which load each failure or loaded
+	// instance belongs to (loadidentity.go), and loadCounter numbers this
+	// boot's loads. Guarded by failMu.
+	failMarks   map[string]loadMark
+	loadedMarks map[string]loadMark
+	loadCounter uint64
 
 	// loading counts the loads announced per container and not finished yet,
 	// and loadTurns runs one load per container at a time. Guarded by failMu.
@@ -1164,12 +1170,16 @@ func (l *Launcher) MarkFailed(name, reason string) {
 func (l *Launcher) clearFailure(name string) {
 	l.failMu.Lock()
 	delete(l.failures, name)
+	delete(l.failMarks, name)
+	delete(l.loadedMarks, name)
 	l.failMu.Unlock()
 }
 
 // pendingLoad is a load the manager has accepted but not finished.
 type pendingLoad struct {
 	image string
+	// loadID is the id of the most recently announced load (loadidentity.go).
+	loadID string
 	// cancels holds one entry per announced load, so a stop can end them all.
 	cancels map[*int]context.CancelCauseFunc
 }
@@ -1196,6 +1206,8 @@ func (l *Launcher) AnnounceLoad(name, image string) (ctx context.Context, done f
 		l.loading[name] = p
 	}
 	p.image = image
+	p.loadID = l.nextLoadIDLocked()
+	ctx = context.WithValue(ctx, loadIDKey{}, p.loadID)
 	p.cancels[key] = cancel
 	var once sync.Once
 	return ctx, func() {
@@ -2437,7 +2449,9 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		delete(l.surfaces, req.Name)
 	}
 	l.freezeMu.Unlock()
-	l.clearFailure(req.Name)
+	l.failMu.Lock()
+	l.noteLoadedLocked(req.Name, LoadIDFrom(ctx))
+	l.failMu.Unlock()
 	l.containerTokens[req.Name] = containerToken
 
 	// Recompute attestation.
@@ -3176,6 +3190,17 @@ func (l *Launcher) StatusReport() []ContainerStatus {
 	if mgr := l.mgr; mgr != nil {
 		containers = mgr.List()
 	}
+	// The image digests each loaded container runs, read before failMu (the
+	// lock order is l.mu, then failMu).
+	l.mu.RLock()
+	digests := make(map[string]string, len(l.imageDigests))
+	for name, d := range l.imageDigests {
+		if len(d) > 0 {
+			digests[name] = "sha256:" + hex.EncodeToString(d)
+		}
+	}
+	l.mu.RUnlock()
+	boot := BootID()
 	l.freezeMu.RLock()
 	defer l.freezeMu.RUnlock()
 	l.failMu.Lock()
@@ -3192,6 +3217,8 @@ func (l *Launcher) StatusReport() []ContainerStatus {
 			AwaitingConfig: l.configAPI[mc.Name] != nil && !l.configured[mc.Name],
 			Surfaces:       l.surfaces[mc.Name],
 		}
+		cs.BootID, cs.ImageDigest = boot, digests[mc.Name]
+		l.markEntryLocked(&cs, mc.Name)
 		cs.KeyMargin = l.keyMarginOf(mc.Name)
 		progress := mc.GetPullProgress()
 		if progress.TotalBytes > 0 {
@@ -3209,6 +3236,8 @@ func (l *Launcher) StatusReport() []ContainerStatus {
 				Name:   name,
 				Image:  p.image,
 				Status: string(container.StatusPulling),
+				BootID: boot,
+				LoadID: p.loadID,
 			})
 		}
 	}
@@ -3219,9 +3248,12 @@ func (l *Launcher) StatusReport() []ContainerStatus {
 	for name, reason := range l.failures {
 		if !seen[name] {
 			result = append(result, ContainerStatus{
-				Name:   name,
-				Status: string(container.StatusFailed),
-				Error:  reason,
+				Name:     name,
+				Status:   string(container.StatusFailed),
+				Error:    reason,
+				BootID:   boot,
+				LoadID:   l.failMarks[name].id,
+				FailedAt: rfc3339(l.failMarks[name].at),
 			})
 		}
 	}
@@ -3230,9 +3262,19 @@ func (l *Launcher) StatusReport() []ContainerStatus {
 
 // ContainerStatus is a JSON-serializable container status summary.
 type ContainerStatus struct {
-	Name         string                  `json:"name"`
-	Image        string                  `json:"image"`
-	Status       string                  `json:"status"`
+	Name   string `json:"name"`
+	Image  string `json:"image"`
+	Status string `json:"status"`
+	// BootID is this manager start; LoadID the load this entry describes
+	// ("<boot_id>-<n>"), with when it loaded (LoadedAt) or failed (FailedAt),
+	// RFC 3339 UTC. ImageDigest is the digest the loaded container runs
+	// ("sha256:<hex>"). The control plane graduates or fails only the load
+	// it sent (loadidentity.go).
+	BootID       string                  `json:"boot_id,omitempty"`
+	LoadID       string                  `json:"load_id,omitempty"`
+	LoadedAt     string                  `json:"loaded_at,omitempty"`
+	FailedAt     string                  `json:"failed_at,omitempty"`
+	ImageDigest  string                  `json:"image_digest,omitempty"`
 	PullProgress *container.PullProgress `json:"pull_progress,omitempty"`
 	// Error carries the load-failure reason when Status is "failed" —
 	// prod enclaves expose no journal, so this is the operator's only
