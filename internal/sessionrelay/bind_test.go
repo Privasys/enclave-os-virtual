@@ -369,3 +369,27 @@ func TestBindHeadersOnEveryLeg(t *testing.T) {
 		}
 	})
 }
+
+// A member named twice is refused, in the claims and in the header: two
+// readers could otherwise take different copies of what was signed.
+func TestBindDuplicateMembersRefused(t *testing.T) {
+	f := newBindFixture(t)
+	signRawJSON := func(header, claims string) string {
+		in := base64.RawURLEncoding.EncodeToString([]byte(header)) + "." + base64.RawURLEncoding.EncodeToString([]byte(claims))
+		return in + "." + base64.RawURLEncoding.EncodeToString(signRaw64(t, f.voucher, []byte(in)))
+	}
+	hdr := `{"alg":"ES256","typ":"` + bindTyp + `","kid":"vk"}`
+	cb, _ := json.Marshal(f.claims())
+	good := string(cb)
+	if _, err := f.verify(signRawJSON(hdr, good)); err != nil {
+		t.Fatalf("baseline: %v", err)
+	}
+	dupOrg := strings.TrimSuffix(good, "}") + `,"org":"https://evil.example"}`
+	if _, err := f.verify(signRawJSON(hdr, dupOrg)); err == nil || RejectReason(err) != RejectVoucherInvalid {
+		t.Fatalf("a duplicated org was accepted (%v)", err)
+	}
+	dupKid := `{"alg":"ES256","typ":"` + bindTyp + `","kid":"nope","kid":"vk"}`
+	if _, err := f.verify(signRawJSON(dupKid, good)); err == nil {
+		t.Fatal("a duplicated kid was accepted")
+	}
+}

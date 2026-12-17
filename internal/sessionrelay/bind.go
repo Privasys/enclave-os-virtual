@@ -168,9 +168,13 @@ func verifyBind(resolver JWKSResolver, issuer, jws string, payloadBytes []byte, 
 }
 
 // strictJSON decodes one JSON object and nothing after it. Unknown members
-// are ignored (privasys.id may add claims), duplicates and trailing data are
-// not taken.
+// are ignored (privasys.id may add claims); a member named twice and trailing
+// data are refused: encoding/json alone would keep the last copy, so two
+// readers could disagree on what was signed.
 func strictJSON(b []byte, v any) error {
+	if err := uniqueMembers(b); err != nil {
+		return err
+	}
 	dec := json.NewDecoder(strings.NewReader(string(b)))
 	dec.UseNumber()
 	if err := dec.Decode(v); err != nil {
@@ -246,4 +250,39 @@ func (s *Session) assert(h http.Header) {
 	if s.Origin != "" {
 		h.Set(edge.OriginHeader, s.Origin)
 	}
+}
+
+// uniqueMembers refuses a JSON object that names a member twice at its top
+// level, where every value the statement is read for lives.
+func uniqueMembers(b []byte) error {
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.UseNumber()
+	t, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := t.(json.Delim); !ok || d != '{' {
+		return errors.New("not an object")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		name, ok := t.(string)
+		if !ok {
+			return errors.New("member name")
+		}
+		if seen[name] {
+			return fmt.Errorf("member %q named twice", name)
+		}
+		seen[name] = true
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return err
+		}
+	}
+	_, err = dec.Token() // the closing brace
+	return err
 }
