@@ -415,6 +415,7 @@ func New(cfg Config, log *zap.Logger, l *launcher.Launcher, v *auth.Verifier) *S
 		ModifyResponse: func(resp *http.Response) error {
 			resp.Header.Del(billingChargedHeader)
 			resp.Header.Del(billingPriceHeader)
+			stripInsightsDimensions(resp.Header)
 			answerWSProtocol(resp)
 			return nil
 		},
