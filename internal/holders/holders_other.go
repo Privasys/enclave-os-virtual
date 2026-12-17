@@ -64,3 +64,6 @@ func ContainerViewReadOnly(pid int, containerPath string) (bool, error) {
 	return false, errors.New("holders: not supported on this OS")
 }
 func Unbind(dir string) error { return nil }
+
+// WithMutableRoot runs fn: no inode flags off Linux.
+func WithMutableRoot(path string, fn func() error) error { return fn() }
