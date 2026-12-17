@@ -17,7 +17,12 @@ import (
 // let an app craft frames to the bridge gateway addressed to another app; the
 // FORWARD drop (network.forwardDrops) closes that path, and without raw
 // sockets an app cannot even try. Costs ping inside apps.
-var droppedCapabilities = []string{"CAP_NET_RAW"}
+//
+// CAP_SYS_ADMIN and CAP_DAC_READ_SEARCH are not in containerd's defaults, and
+// are dropped here all the same, so a change of defaults cannot hand them
+// out: either would let an app's root get past the mask over the runtime's
+// directory on its volume (unmount it, or open_by_handle_at beneath it).
+var droppedCapabilities = []string{"CAP_NET_RAW", "CAP_SYS_ADMIN", "CAP_DAC_READ_SEARCH"}
 
 // appHardening are the spec options every app container gets on top of the
 // image's own configuration: no raw sockets, and containerd's RuntimeDefault
@@ -30,6 +35,7 @@ var droppedCapabilities = []string{"CAP_NET_RAW"}
 func appHardening() []oci.SpecOpts {
 	return []oci.SpecOpts{
 		oci.WithDroppedCapabilities(droppedCapabilities),
+		withDroppedAmbient(droppedCapabilities),
 		seccomp.WithDefaultProfile(),
 	}
 }
@@ -128,4 +134,30 @@ func requireMaskedDataStore(volumes []string, s *specs.Spec) error {
 		}
 	}
 	return fmt.Errorf("the container spec does not mask %s", MaskedDataStore)
+}
+
+// withDroppedAmbient removes caps from the ambient set too, which
+// oci.WithDroppedCapabilities leaves alone. The kernel would drop an ambient
+// capability that is no longer permitted and inheritable anyway; this keeps
+// the spec itself free of them.
+func withDroppedAmbient(caps []string) oci.SpecOpts {
+	return func(_ context.Context, _ oci.Client, _ *containers.Container, s *specs.Spec) error {
+		if s.Process == nil || s.Process.Capabilities == nil {
+			return nil
+		}
+		var keep []string
+		for _, c := range s.Process.Capabilities.Ambient {
+			drop := false
+			for _, d := range caps {
+				if c == d {
+					drop = true
+				}
+			}
+			if !drop {
+				keep = append(keep, c)
+			}
+		}
+		s.Process.Capabilities.Ambient = keep
+		return nil
+	}
 }

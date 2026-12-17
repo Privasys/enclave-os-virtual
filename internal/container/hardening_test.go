@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/containerd/v2/core/containers"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/containerd/containerd/v2/pkg/oci"
 	"github.com/opencontainers/runtime-spec/specs-go"
 )
 
@@ -159,5 +162,38 @@ func TestMaskedDataStore(t *testing.T) {
 	}
 	if MaskedDataStore != "/data/.privasys" {
 		t.Fatal("the mask and the store's directory differ")
+	}
+}
+
+// From containerd's real default spec, an app container holds neither
+// CAP_SYS_ADMIN nor CAP_DAC_READ_SEARCH in any capability set: either would
+// get an app's root past the mask over the runtime's directory on its volume
+// (unmount, or open_by_handle_at). Pinned so a change of defaults is caught.
+func TestAppContainerHoldsNoMaskBypassCapability(t *testing.T) {
+	ctx := namespaces.WithNamespace(context.Background(), "test")
+	s, err := oci.GenerateSpec(ctx, nil, &containers.Container{ID: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As if a default had changed: both handed out everywhere.
+	c := s.Process.Capabilities
+	for _, set := range []*[]string{&c.Bounding, &c.Effective, &c.Permitted, &c.Inheritable, &c.Ambient} {
+		*set = append(*set, "CAP_SYS_ADMIN", "CAP_DAC_READ_SEARCH")
+	}
+	for _, opt := range appHardening() {
+		if err := opt(ctx, nil, nil, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c = s.Process.Capabilities
+	for name, set := range map[string][]string{"bounding": c.Bounding, "effective": c.Effective, "permitted": c.Permitted, "inheritable": c.Inheritable, "ambient": c.Ambient} {
+		for _, bad := range []string{"CAP_SYS_ADMIN", "CAP_DAC_READ_SEARCH", "CAP_NET_RAW"} {
+			if slices.Contains(set, bad) {
+				t.Errorf("%s set holds %s", name, bad)
+			}
+		}
+	}
+	if !slices.Contains(c.Bounding, "CAP_CHOWN") {
+		t.Error("an unrelated default was lost")
 	}
 }
