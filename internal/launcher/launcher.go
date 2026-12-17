@@ -701,6 +701,12 @@ type Launcher struct {
 	// l.mu. Guarded by mu.
 	rotating map[string]bool
 
+	// instances numbers each committed load of an app (loadSeq, under mu), so
+	// a rotation can tell the instance it read from one reloaded meanwhile on
+	// the same image. Guarded by mu.
+	instances map[string]uint64
+	loadSeq   uint64
+
 	// oidExts is the per-container set of X.509 attestation extensions
 	// under 1.3.6.1.4.1.65230.3.5.* installed at Load time and updated
 	// in-place via the SDK setAttestationExtension API. Map shape is
@@ -890,6 +896,7 @@ func New(cfg Config, log *zap.Logger) *Launcher {
 		volumeEncryption:   make(map[string]string),
 		persistentVolume:   make(map[string]bool),
 		rotating:           make(map[string]bool),
+		instances:          make(map[string]uint64),
 		oidExts:            make(map[string]map[string][]byte),
 		configAPI:          make(map[string]*ConfigAPISpec),
 		configured:         make(map[string]bool),
@@ -2315,6 +2322,11 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 	} else {
 		delete(l.egressFacts, req.Name)
 	}
+	l.loadSeq++
+	if l.instances == nil {
+		l.instances = make(map[string]uint64)
+	}
+	l.instances[req.Name] = l.loadSeq
 	l.freezeMu.Lock()
 	if req.ConfigAPI != nil {
 		l.configAPI[req.Name] = req.ConfigAPI
@@ -2512,6 +2524,7 @@ func (l *Launcher) unload(ctx context.Context, name string, keepOpen bool) error
 	delete(l.holderNextWrapKeys, name)
 	delete(l.storageFacts, name)
 	delete(l.egressFacts, name)
+	delete(l.instances, name)
 	delete(l.keyExportable, name)
 	delete(l.exportablePending, name)
 	l.freezeMu.Lock()
@@ -2719,6 +2732,7 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 	}
 	l.rotating[req.Name] = true
 	runningOn := l.volumeEncryption[req.Name]
+	instance := l.instances[req.Name]
 	l.mu.Unlock()
 	defer func() {
 		l.mu.Lock()
@@ -2726,12 +2740,14 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		l.mu.Unlock()
 	}()
 	// locked runs f under l.mu once the app is still the one this rotation
-	// read: loaded, vault-backed, on the same image. Anything else stops the
-	// rotation before it changes the volume or the launcher's state.
+	// read: loaded, vault-backed, on the same image, and the same load of it
+	// (an unload and reload of the same image opened its volume key on its
+	// own). Anything else stops the rotation before it changes the volume or
+	// the launcher's state.
 	locked := func(f func() error) error {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		if !l.persistentVolume[req.Name] || !bytes.Equal(l.imageDigests[req.Name], digest) {
+		if !l.persistentVolume[req.Name] || !bytes.Equal(l.imageDigests[req.Name], digest) || l.instances[req.Name] != instance {
 			return fmt.Errorf("launcher: rotate: %q was unloaded or replaced while its key was being rotated; nothing applied", req.Name)
 		}
 		return f()

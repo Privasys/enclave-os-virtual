@@ -24,6 +24,12 @@ func (l *Launcher) reserveLoadLocked(name string, r loadReservation) error {
 	if _, exists := l.specs[name]; exists {
 		return fmt.Errorf("launcher: container %q already loaded", name)
 	}
+	// A key rotation of this app is talking to the vaults without l.mu: a
+	// load now would open the volume with whatever generation the vaults
+	// hold mid-rotation. Refused; the platform retries the load.
+	if l.rotating[name] {
+		return fmt.Errorf("launcher: container %q has a volume key rotation running; load it again when it ends", name)
+	}
 	if _, exists := l.reserved[name]; exists {
 		return fmt.Errorf("launcher: container %q is already being loaded", name)
 	}

@@ -31,6 +31,8 @@ func rotateTestLauncher(t *testing.T, inRenew chan<- struct{}, release <-chan st
 	l.persistentVolume["app"] = true
 	l.imageDigests["app"] = []byte{1}
 	l.volumeEncryption["app"] = "vault:app/v1"
+	l.loadSeq = 1
+	l.instances["app"] = 1
 	return l
 }
 
@@ -85,6 +87,9 @@ func TestRotateAppliesNothingToAnAppThatChanged(t *testing.T) {
 	for name, change := range map[string]func(l *Launcher){
 		"unloaded": func(l *Launcher) { delete(l.persistentVolume, "app") },
 		"replaced": func(l *Launcher) { l.imageDigests["app"] = []byte{2} },
+		// An unload and a reload of the same image: the new instance opened
+		// its volume key on its own, so it is not the one being rotated.
+		"reloaded on the same image": func(l *Launcher) { l.loadSeq++; l.instances["app"] = l.loadSeq },
 	} {
 		t.Run(name, func(t *testing.T) {
 			inRenew, release := make(chan struct{}), make(chan struct{})
@@ -103,5 +108,33 @@ func TestRotateAppliesNothingToAnAppThatChanged(t *testing.T) {
 				t.Fatalf("applied anyway: %q", l.volumeEncryption["app"])
 			}
 		})
+	}
+}
+
+// A load of an app whose key rotation is running is refused: it would open
+// the volume with whatever generation the vaults hold mid-rotation.
+func TestLoadRefusedDuringItsRotation(t *testing.T) {
+	inRenew, release := make(chan struct{}), make(chan struct{})
+	l := rotateTestLauncher(t, inRenew, release)
+	done := make(chan error, 1)
+	go func() { done <- l.RotateVolumeKey(context.Background(), renewReq()) }()
+	<-inRenew
+	l.mu.Lock()
+	err := l.reserveLoadLocked("app", loadReservation{image: "img@sha256:ab"})
+	other := l.reserveLoadLocked("other", loadReservation{image: "img@sha256:cd"})
+	l.mu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "rotation running") {
+		t.Fatalf("a load during its rotation: %v", err)
+	}
+	if other != nil {
+		t.Fatalf("another app's load was refused: %v", other)
+	}
+	close(release)
+	<-done
+	l.mu.Lock()
+	err = l.reserveLoadLocked("app", loadReservation{image: "img@sha256:ab"})
+	l.mu.Unlock()
+	if err != nil && strings.Contains(err.Error(), "rotation running") {
+		t.Fatalf("still refused after the rotation ended: %v", err)
 	}
 }
