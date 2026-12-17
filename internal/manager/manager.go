@@ -1092,6 +1092,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusForbidden, "monitoring role required")
 		return
 	}
+	if s.refuseWhileShuttingDown(w) {
+		return
+	}
 
 	statuses := s.launcher.StatusReport()
 	s.addVolumeKeys(statuses)
@@ -1199,6 +1202,10 @@ func (s *Server) handleLoadContainer(w http.ResponseWriter, r *http.Request) {
 	// Mutating operation requires manager-level access.
 	if !result.HasManagerAccess() {
 		s.jsonError(w, http.StatusForbidden, "manager role required for container operations")
+		return
+	}
+	// A load sent to a host that is shutting down would be accepted and lost.
+	if s.refuseWhileShuttingDown(w) {
 		return
 	}
 

@@ -109,3 +109,21 @@ func (l *Launcher) markEntryLocked(cs *ContainerStatus, name string) {
 		cs.LoadID, cs.LoadedAt = m.id, rfc3339(m.at)
 	}
 }
+
+func (l *Launcher) markShuttingDown() {
+	l.shuttingDownSince.CompareAndSwap(0, time.Now().UnixNano())
+}
+
+// ShuttingDown reports whether the manager is stopping its containers for a
+// shutdown, and since when. While it is, the manager answers its status and
+// any new load with 503: the containers it stops are not missing apps.
+func (l *Launcher) ShuttingDown() (bool, time.Time) {
+	n := l.shuttingDownSince.Load()
+	if n == 0 {
+		return false, time.Time{}
+	}
+	return true, time.Unix(0, n).UTC()
+}
+
+// MarkShuttingDownForTest sets the shutdown flag as SIGTERM would. Tests only.
+func MarkShuttingDownForTest(l *Launcher) { l.markShuttingDown() }

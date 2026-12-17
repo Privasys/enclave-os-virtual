@@ -42,6 +42,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -824,6 +825,9 @@ type Launcher struct {
 	failMarks   map[string]loadMark
 	loadedMarks map[string]loadMark
 	loadCounter uint64
+	// shuttingDownSince is when the manager received SIGTERM or SIGINT (unix
+	// nanoseconds), 0 while it runs. Set once, only by waitForShutdown.
+	shuttingDownSince atomic.Int64
 
 	// loading counts the loads announced per container and not finished yet,
 	// and loadTurns runs one load per container at a time. Guarded by failMu.
@@ -3943,6 +3947,11 @@ func (l *Launcher) waitForShutdown(ctx context.Context) error {
 	select {
 	case sig := <-sigCh:
 		l.log.Info("received signal, shutting down", zap.String("signal", sig.String()))
+		// From here the host is going away: /status and new loads answer 503
+		// "shutting down", so the control plane never reads the containers
+		// being stopped as missing and redeploys into a dying host (m1,
+		// 2026-12-17). Only this signal sets it, never an API call.
+		l.markShuttingDown()
 	case <-ctx.Done():
 		l.log.Info("context cancelled, shutting down")
 	}
