@@ -7,6 +7,7 @@ package holders
 
 import (
 	"crypto/rand"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -65,6 +66,32 @@ func TestHolderFoldersOnALoopDevice(t *testing.T) {
 	// Immutable root: nothing can be created outside holders/.
 	if err := os.Mkdir(filepath.Join(mount, "appdata"), 0o755); err == nil {
 		t.Fatal("the volume root must be immutable")
+	}
+	// The runtime's own step at the root (the insights directory, made before
+	// the app's container starts) runs with the flag lifted, and the flag is
+	// back after, on success and on failure (m1, tdx-v0.2.183, 2026-12-17).
+	immutable := func() bool {
+		flags, f, err := getFlags(mount)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		return flags&fsImmutableFL != 0
+	}
+	if err := WithMutableRoot(mount, func() error { return os.Mkdir(filepath.Join(mount, ".privasys"), 0o700) }); err != nil {
+		t.Fatalf("the runtime's directory at an immutable root: %v", err)
+	}
+	if !immutable() {
+		t.Fatal("the root was left mutable after a step that succeeded")
+	}
+	if err := WithMutableRoot(mount, func() error { return errors.New("refused") }); err == nil {
+		t.Fatal("a failed step was reported as done")
+	}
+	if !immutable() {
+		t.Fatal("the root was left mutable after a step that failed")
+	}
+	if err := os.Mkdir(filepath.Join(mount, "appdata2"), 0o755); err == nil {
+		t.Fatal("the volume root must still be immutable")
 	}
 
 	// A kernel without CONFIG_FS_ENCRYPTION (a workstation's WSL, say) cannot

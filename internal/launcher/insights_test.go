@@ -55,8 +55,10 @@ func TestInsightsVolumeOK(t *testing.T) {
 // A volume that cannot hold the store refuses the deploy, with the size; a
 // store that opens starts a counter and closes with the app.
 func TestOpenInsightsStore(t *testing.T) {
-	prev := insightsOpen
-	t.Cleanup(func() { insightsOpen = prev })
+	prev, prevMutable := insightsOpen, volumeRootMutable
+	t.Cleanup(func() { insightsOpen, volumeRootMutable = prev, prevMutable })
+	// The fakes below open no real volume: the root flag step only runs fn.
+	volumeRootMutable = func(_ string, fn func() error) error { return fn() }
 	l := New(Config{}, zap.NewNop())
 	_, v, err := insightsBlockFromLabel(`{"insights":{"vocabulary":1,"routes":["/"]}}`)
 	if err != nil {

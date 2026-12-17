@@ -513,3 +513,10 @@ func Chown(mount, holderKey string, hostUID int) error {
 	}
 	return os.Chown(FolderPath(mount, holderKey), hostUID, hostUID)
 }
+
+// WithMutableRoot runs fn with the immutable flag lifted from path (a
+// volume's root, which this package makes immutable for holder folders) and
+// restores the flag after, as the holder layout does for its own entries.
+// On a path without the flag it only runs fn. Only the runtime calls it,
+// before the app's container starts.
+func WithMutableRoot(path string, fn func() error) error { return withMutable(path, fn) }

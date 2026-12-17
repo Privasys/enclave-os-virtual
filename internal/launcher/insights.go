@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/Privasys/enclave-os-virtual/internal/appmanifest"
+	"github.com/Privasys/enclave-os-virtual/internal/holders"
 	"github.com/Privasys/enclave-os-virtual/internal/insights"
 )
 
@@ -83,6 +84,13 @@ func insightsBlockFromLabel(raw string) (*insights.Block, *insights.Vocab, error
 var (
 	insightsOpen       = insights.OpenOnVolume
 	insightsPrepareDir = insights.PrepareDir
+	// volumeRootMutable runs a step that creates or renames an entry at a
+	// volume's root. For an app with holder folders the runtime keeps that
+	// root immutable (holders.go), and the flag stays on the volume across
+	// loads: without lifting it, the mkdir of /data/.privasys fails with EPERM
+	// and the app does not load (m1, tdx-v0.2.183, 2026-12-17). Only called
+	// before the app's container starts; the flag is restored on every path.
+	volumeRootMutable = holders.WithMutableRoot
 )
 
 // openInsightsStore opens (or reserves) the store on the app's mounted
@@ -93,7 +101,14 @@ func (l *Launcher) openInsightsStore(name, mountPath string, a *appInsights) err
 	if rows == 0 {
 		rows = insights.DefaultRowsPerSlot
 	}
-	f, s, moved, err := insightsOpen(mountPath, rows)
+	var f *os.File
+	var s *insights.Store
+	var moved []string
+	err := volumeRootMutable(mountPath, func() error {
+		var oerr error
+		f, s, moved, oerr = insightsOpen(mountPath, rows)
+		return oerr
+	})
 	for _, m := range moved {
 		l.log.Warn("insights store moved aside", zap.String("container", name), zap.String("why", m))
 	}

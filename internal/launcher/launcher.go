@@ -2158,7 +2158,12 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		// The runtime's directory on the volume, for every app with one: the
 		// container masks it (container.MaskedDataStore), and the mask covers
 		// only a directory that exists, so it is made (or set right) first.
-		if moved, err := insightsPrepareDir(vi.MountPath); err != nil {
+		var moved []string
+		if err := volumeRootMutable(vi.MountPath, func() error {
+			var perr error
+			moved, perr = insightsPrepareDir(vi.MountPath)
+			return perr
+		}); err != nil {
 			return nil, fmt.Errorf("launcher: %s: the runtime directory on the volume: %w", req.Name, err)
 		} else {
 			for _, m := range moved {
