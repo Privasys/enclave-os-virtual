@@ -393,3 +393,41 @@ func TestBindDuplicateMembersRefused(t *testing.T) {
 		t.Fatal("a duplicated kid was accepted")
 	}
 }
+
+// A name that folds to one the statement is read for, without being it, is
+// refused: never read as that member, never ignored next to it.
+func TestBindCaseFoldedNamesRefused(t *testing.T) {
+	f := newBindFixture(t)
+	signRawJSON := func(header, claims string) string {
+		in := base64.RawURLEncoding.EncodeToString([]byte(header)) + "." + base64.RawURLEncoding.EncodeToString([]byte(claims))
+		return in + "." + base64.RawURLEncoding.EncodeToString(signRaw64(t, f.voucher, []byte(in)))
+	}
+	hdr := `{"alg":"ES256","typ":"` + bindTyp + `","kid":"vk"}`
+	claims := func(edit func(c map[string]any)) string {
+		c := f.claims()
+		edit(c)
+		b, _ := json.Marshal(c)
+		return string(b)
+	}
+	for name, st := range map[string]string{
+		`"Org" beside "org"`:                signRawJSON(hdr, claims(func(c map[string]any) { c["Org"] = "https://evil.example" })),
+		`"ORG" alone`:                       signRawJSON(hdr, claims(func(c map[string]any) { c["ORG"] = c["org"]; delete(c, "org") })),
+		`"ſid" (U+017F) for sid`:            signRawJSON(hdr, claims(func(c map[string]any) { c["ſid"] = c["sid"]; delete(c, "sid") })),
+		`"Cid" beside "cid"`:                signRawJSON(hdr, claims(func(c map[string]any) { c["Cid"] = "other-client" })),
+		`"Kid" in the header`:               signRawJSON(`{"alg":"ES256","typ":"`+bindTyp+`","kid":"vk","Kid":"nope"}`, claims(func(map[string]any) {})),
+		`"\u212aid" (Kelvin) in the header`: signRawJSON(`{"alg":"ES256","typ":"`+bindTyp+`","kid":"vk","\u212aid":"nope"}`, claims(func(map[string]any) {})),
+	} {
+		p, err := f.verify(st)
+		if err == nil {
+			t.Errorf("%s: accepted (%+v)", name, p)
+		} else if RejectReason(err) != RejectVoucherInvalid {
+			t.Errorf("%s: reason %q", name, RejectReason(err))
+		}
+	}
+	// "ORG" refused, so it can never be read as org: a statement whose only
+	// origin is ORG does not yield one either way.
+	// An unknown member that folds to nothing known stays ignored.
+	if _, err := f.verify(signRawJSON(hdr, claims(func(c map[string]any) { c["Origin"] = "x" }))); err != nil {
+		t.Fatalf("an unknown member was refused: %v", err)
+	}
+}

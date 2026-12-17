@@ -44,24 +44,6 @@ var (
 	ErrBindExpired = errors.New("encauth: bind statement expired")
 )
 
-type bindHeader struct {
-	Alg string `json:"alg"`
-	Typ string `json:"typ"`
-	Kid string `json:"kid"`
-}
-
-type bindClaims struct {
-	Iss string          `json:"iss"`
-	Aud json.RawMessage `json:"aud"`
-	Sid string          `json:"sid"`
-	Vch string          `json:"vch"`
-	Spk string          `json:"spk"`
-	Cid *string         `json:"cid"`
-	Org *string         `json:"org"`
-	Iat *json.Number    `json:"iat"`
-	Exp *json.Number    `json:"exp"`
-}
-
 // boundSite is what a verified statement says about the session: the client
 // (empty for an older statement that names none) and the page origin (empty
 // when the frame named none).
@@ -94,20 +76,26 @@ func verifyBind(resolver JWKSResolver, issuer, jws string, payloadBytes []byte, 
 	if err != nil {
 		return site, bindErr("header encoding")
 	}
-	var hdr bindHeader
-	if err := strictJSON(hb, &hdr); err != nil {
+	hm, err := jsonMembers(hb, "alg", "typ", "kid")
+	if err != nil {
 		return site, bindErr("header: %v", err)
 	}
-	if hdr.Alg != "ES256" || hdr.Typ != bindTyp || hdr.Kid == "" {
-		return site, bindErr("header alg %q typ %q kid %q", hdr.Alg, hdr.Typ, hdr.Kid)
+	alg, _, err1 := memberString(hm, "alg")
+	typ, _, err2 := memberString(hm, "typ")
+	kid, _, err3 := memberString(hm, "kid")
+	if err := errors.Join(err1, err2, err3); err != nil {
+		return site, bindErr("header: %v", err)
+	}
+	if alg != "ES256" || typ != bindTyp || kid == "" {
+		return site, bindErr("header alg %q typ %q kid %q", alg, typ, kid)
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil || len(sig) != 64 {
 		return site, bindErr("signature encoding")
 	}
-	key, err := resolver.PublicKey(context.Background(), hdr.Kid)
+	key, err := resolver.PublicKey(context.Background(), kid)
 	if err != nil {
-		return site, bindErr("key %q: %v", hdr.Kid, err)
+		return site, bindErr("key %q: %v", kid, err)
 	}
 	if err := verifyES256Raw(key, sig, []byte(parts[0]+"."+parts[1])); err != nil {
 		return site, bindErr("signature")
@@ -117,77 +105,120 @@ func verifyBind(resolver JWKSResolver, issuer, jws string, payloadBytes []byte, 
 	if err != nil {
 		return site, bindErr("claims encoding")
 	}
-	var c bindClaims
-	if err := strictJSON(cb, &c); err != nil {
+	c, err := jsonMembers(cb, "iss", "aud", "sid", "vch", "spk", "iat", "exp", "cid", "org")
+	if err != nil {
 		return site, bindErr("claims: %v", err)
 	}
-	if c.Iss != issuer {
-		return site, bindErr("iss %q", c.Iss)
+	iss, _, err1 := memberString(c, "iss")
+	aud, _, err2 := memberString(c, "aud") // a string only, never a list
+	csid, _, err3 := memberString(c, "sid")
+	cvch, _, err4 := memberString(c, "vch")
+	cspk, _, err5 := memberString(c, "spk")
+	cid, hasCid, err6 := memberString(c, "cid")
+	org, hasOrg, err7 := memberString(c, "org")
+	if err := errors.Join(err1, err2, err3, err4, err5, err6, err7); err != nil {
+		return site, bindErr("claims: %v", err)
 	}
-	var aud string
-	if err := json.Unmarshal(c.Aud, &aud); err != nil || aud != bindAud {
+	if iss != issuer {
+		return site, bindErr("iss %q", iss)
+	}
+	if aud != bindAud {
 		return site, bindErr("aud")
 	}
-	if c.Sid == "" || c.Sid != sid {
+	if csid == "" || csid != sid {
 		return site, bindErr("sid is not this voucher's")
 	}
 	vch := sha256.Sum256(payloadBytes)
-	if c.Vch != base64.RawURLEncoding.EncodeToString(vch[:]) {
+	if cvch != base64.RawURLEncoding.EncodeToString(vch[:]) {
 		return site, bindErr("vch is not this voucher's")
 	}
 	spk := sha256.Sum256(sdkPub)
-	if c.Spk != base64.RawURLEncoding.EncodeToString(spk[:]) {
+	if cspk != base64.RawURLEncoding.EncodeToString(spk[:]) {
 		return site, bindErr("spk is not this session's key")
 	}
-	iat, ok1 := unixSeconds(c.Iat)
-	exp, ok2 := unixSeconds(c.Exp)
+	iat, ok1 := unixSeconds(c["iat"])
+	exp, ok2 := unixSeconds(c["exp"])
 	if !ok1 || !ok2 || exp <= iat || exp-iat > bindMaxLife {
-		return site, bindErr("dates iat %v exp %v", c.Iat, c.Exp)
+		return site, bindErr("dates iat %s exp %s", c["iat"], c["exp"])
 	}
 	t := now.Unix()
 	if t+bindSkew < iat || t-bindSkew >= exp {
 		return site, fmt.Errorf("%w: now %d, iat %d, exp %d", ErrBindExpired, t, iat, exp)
 	}
 
-	if c.Cid != nil {
-		if !validClientID(*c.Cid) {
-			return site, bindErr("cid %q", *c.Cid)
+	if hasCid {
+		if !validClientID(cid) {
+			return site, bindErr("cid %q", cid)
 		}
-		site.ClientID = *c.Cid
+		site.ClientID = cid
 	}
-	if c.Org != nil {
+	if hasOrg {
 		if site.ClientID == "" {
 			return site, bindErr("org without cid")
 		}
-		if !isSerialisedOrigin(*c.Org) {
-			return site, bindErr("org %q is not a serialised origin", *c.Org)
+		if !isSerialisedOrigin(org) {
+			return site, bindErr("org %q is not a serialised origin", org)
 		}
-		site.Origin = *c.Org
+		site.Origin = org
 	}
 	return site, nil
 }
 
-// strictJSON decodes one JSON object and nothing after it. Unknown members
-// are ignored (privasys.id may add claims); a member named twice and trailing
-// data are refused: encoding/json alone would keep the last copy, so two
-// readers could disagree on what was signed.
-func strictJSON(b []byte, v any) error {
+// jsonMembers reads one JSON object into its members by their exact names,
+// never into a struct: encoding/json matches struct fields without regard to
+// case, with Unicode folding ("ORG", "ſid" with the long s), and keeps the
+// last of two matches, so two readers could take different values for what
+// was signed. Refused: trailing data, a member named twice, and a member
+// whose name folds to one of known without being exactly it. Unknown members
+// are otherwise ignored (privasys.id may add claims).
+func jsonMembers(b []byte, known ...string) (map[string]json.RawMessage, error) {
 	if err := uniqueMembers(b); err != nil {
-		return err
+		return nil, err
 	}
 	dec := json.NewDecoder(strings.NewReader(string(b)))
-	dec.UseNumber()
-	if err := dec.Decode(v); err != nil {
-		return err
+	var m map[string]json.RawMessage
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return nil, errors.New("not an object")
 	}
 	if dec.More() {
-		return errors.New("trailing data")
+		return nil, errors.New("trailing data")
 	}
-	return nil
+	for name := range m {
+		for _, k := range known {
+			if name != k && strings.EqualFold(name, k) {
+				return nil, fmt.Errorf("member %q is %q in another case", name, k)
+			}
+		}
+	}
+	return m, nil
 }
 
-func unixSeconds(n *json.Number) (int64, bool) {
-	if n == nil {
+// memberString reads member name as a JSON string. ok is false when it is
+// absent; any other type is an error.
+func memberString(m map[string]json.RawMessage, name string) (string, bool, error) {
+	raw, ok := m[name]
+	if !ok {
+		return "", false, nil
+	}
+	var s string
+	if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &s) != nil {
+		return "", true, fmt.Errorf("%s is not a string", name)
+	}
+	return s, true, nil
+}
+
+// unixSeconds reads a JSON number that is a positive whole number of seconds.
+func unixSeconds(raw json.RawMessage) (int64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var n json.Number
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	if err := dec.Decode(&n); err != nil {
 		return 0, false
 	}
 	v, err := n.Int64()
