@@ -416,6 +416,7 @@ func New(cfg Config, log *zap.Logger, l *launcher.Launcher, v *auth.Verifier) *S
 			resp.Header.Del(billingChargedHeader)
 			resp.Header.Del(billingPriceHeader)
 			stripInsightsDimensions(resp.Header)
+			stripInsightsDimensions(resp.Trailer)
 			answerWSProtocol(resp)
 			return nil
 		},

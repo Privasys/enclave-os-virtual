@@ -53,5 +53,10 @@ func (g reservedGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	g.next.ServeHTTP(w, r)
+	// The app's insights dimensions never leave the runtime, whatever carries
+	// them: the final headers, a 1xx interim answer (forwarded by the proxy
+	// without ModifyResponse) or a trailer (insightsdims.go).
+	dw := &dimsStripWriter{ResponseWriter: w}
+	g.next.ServeHTTP(dw, r)
+	dw.stripTrailers()
 }
