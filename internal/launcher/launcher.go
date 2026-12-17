@@ -218,7 +218,9 @@ type LoadRequest struct {
 	// Kept so a request naming one is refused rather than silently dropped.
 	Volumes []string `json:"volumes,omitempty"`
 
-	// Command overrides the container's default entrypoint.
+	// Command must be empty: what runs is the image's own entrypoint and
+	// command, bound by the image digest (Validate). Kept so a request
+	// naming one is refused rather than silently dropped.
 	Command []string `json:"command,omitempty"`
 
 	// MaintenanceMessage is the owner's plain-text notice for the
@@ -455,6 +457,14 @@ func (r *LoadRequest) Validate() error {
 		// and a bind of another app's volume, /data or / would hand it over.
 		// The container's own /data is added by the runtime after this check.
 		return fmt.Errorf("volume %q: a load request mounts no host path", r.Volumes[0])
+	}
+	if len(r.Command) > 0 {
+		// What runs is the image's own entrypoint and command, which the image
+		// digest binds (OID 4.2) and the vault key's release checks. A command
+		// set here would change the code path the same image runs, visible
+		// only in the config Merkle root, which no key release checks. The
+		// platform never sets one.
+		return fmt.Errorf("command: a load request runs the image's own entrypoint and sets no command")
 	}
 	if r.Port == reservedHostPort {
 		return fmt.Errorf("port %d is reserved for the platform; the app must "+

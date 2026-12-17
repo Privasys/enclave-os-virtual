@@ -149,6 +149,18 @@ func TestValidateLoadRequest(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			// The image's own entrypoint runs: a command would change what the
+			// same image does, unseen by the key release (4.2).
+			name:    "a command",
+			req:     LoadRequest{Name: "a", Image: "img@sha256:abc", Port: 443, Command: []string{"/bin/sh", "-c", "x"}},
+			wantErr: true,
+		},
+		{
+			name:    "an empty command list",
+			req:     LoadRequest{Name: "a", Image: "img@sha256:abc", Port: 443, Command: []string{}},
+			wantErr: false,
+		},
+		{
 			name: "valid with key handle",
 			req: LoadRequest{
 				Name: "a", Image: "img@sha256:abc", Port: 443,
