@@ -385,7 +385,19 @@ func (c *Clock) quorumUnlocked() (Sample, error) {
 	defer c.mu.Lock()
 	ctx, cancel := context.WithTimeout(context.Background(), ntsTimeout)
 	defer cancel()
-	return c.nts.Quorum(ctx, floor)
+	s, err := c.nts.Quorum(ctx, floor)
+	// Each round names the servers asked, answered and failed (names only),
+	// so an outage shows which servers are failing.
+	if c.log != nil {
+		var qe *QuorumError
+		switch {
+		case err == nil:
+			c.log.Info("nts round", zap.Strings("asked", s.Asked), zap.Strings("agreeing", s.Servers))
+		case errors.As(err, &qe):
+			c.log.Warn("nts round failed", zap.String("reason", qe.Reason), zap.Strings("asked", qe.Asked), zap.Strings("failed", qe.Failed))
+		}
+	}
+	return s, err
 }
 
 // retryFetchLocked retries a pending NTS fetch unless the previous attempt was

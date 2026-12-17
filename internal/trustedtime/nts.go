@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -36,7 +37,8 @@ const (
 // quorum returned, and the servers that agreed on it.
 type Sample struct {
 	Time    time.Time
-	Servers []string
+	Servers []string // the agreeing majority
+	Asked   []string // every server asked in the round
 }
 
 // NTSSource fetches the time from NTS servers. floor is the lower bound
@@ -57,17 +59,44 @@ type reading struct {
 // now projects the reading to the current monotonic instant.
 func (r reading) now() time.Time { return r.est.Add(time.Since(r.recv)) }
 
-// NTSQuorum queries the pinned NTS servers: two picked at random must agree
-// within 2 s; otherwise a third is asked and the majority wins; no majority,
-// or too few replies, is an error.
+// NTSQuorum queries the pinned NTS servers. Two picked at random are asked
+// first; while their replies give no majority (a failure or a disagreement),
+// one more is asked at a time, up to maxQuorumServers distinct servers in a
+// round, all from the in-enclave shuffle and all within the round's one
+// deadline. A round succeeds only when the agreeing cluster (replies within
+// the agreement window of each other) has at least two members and is a
+// strict majority of all the replies received.
+//
+// Threat note: the host can block any server, so escalation lets it skip
+// honest servers until the picks run out. That helps an attacker only if it
+// also runs two of the pinned operators, each with a valid certificate for
+// its pinned name; the list is one entry per operator and compiled into the
+// measured manager for that reason (Security, 2026-12-17).
 type NTSQuorum struct {
 	servers []string
 	query   func(ctx context.Context, server string, floor time.Time) (reading, error)
 }
 
+// maxQuorumServers bounds the servers asked in one round.
+const maxQuorumServers = 5
+
 // NewNTSQuorum returns a quorum over the compiled server list.
 func NewNTSQuorum() *NTSQuorum {
 	return &NTSQuorum{servers: NTSServers[:], query: queryNTS}
+}
+
+// QuorumError is a round that found no majority. It names the servers asked
+// and those that failed, so the next outage shows what is failing.
+type QuorumError struct {
+	Reason string
+	Asked  []string
+	Failed []string
+	Errs   []string
+}
+
+func (e *QuorumError) Error() string {
+	return fmt.Sprintf("nts: %s (asked %s; failed %s): %s", e.Reason,
+		strings.Join(e.Asked, ", "), strings.Join(e.Failed, ", "), strings.Join(e.Errs, "; "))
 }
 
 // Quorum implements NTSSource.
@@ -76,23 +105,29 @@ func (q *NTSQuorum) Quorum(ctx context.Context, floor time.Time) (Sample, error)
 		return Sample{}, errors.New("nts: fewer than three servers pinned")
 	}
 	order := rand.Perm(len(q.servers))
-	pick := func(i int) string { return q.servers[order[i]] }
+	limit := min(maxQuorumServers, len(q.servers))
 
 	type result struct {
-		r   reading
-		err error
+		server string
+		r      reading
+		err    error
 	}
-	// Buffered for all three, so a query still running when the deadline
-	// passes can finish without blocking; its result is dropped.
-	ch := make(chan result, 3)
-	start := func(s string) {
+	// Buffered for every server a round may ask, so a query still running
+	// when the deadline passes can finish without blocking; its result is
+	// dropped.
+	ch := make(chan result, limit)
+	var asked []string
+	start := func() {
+		s := q.servers[order[len(asked)]]
+		asked = append(asked, s)
 		go func() {
 			r, err := q.query(ctx, s, floor)
-			ch <- result{r, err}
+			ch <- result{s, r, err}
 		}()
 	}
 	var ok []reading
 	var errs []string
+	failed := map[string]bool{}
 	// collect waits for n results or the deadline, whichever comes first:
 	// the quorum as a whole never outlives ctx, whatever a server (or the
 	// host holding its packets) does.
@@ -101,6 +136,7 @@ func (q *NTSQuorum) Quorum(ctx context.Context, floor time.Time) (Sample, error)
 			select {
 			case res := <-ch:
 				if res.err != nil {
+					failed[res.server] = true
 					errs = append(errs, res.err.Error())
 					continue
 				}
@@ -111,32 +147,47 @@ func (q *NTSQuorum) Quorum(ctx context.Context, floor time.Time) (Sample, error)
 			}
 		}
 	}
-	start(pick(0))
-	start(pick(1))
+	start()
+	start()
 	collect(2)
-	if s, found := agreeing(ok); found {
-		return s, nil
-	}
-	// Disagreement or a missing reply: a third server decides, if time is
-	// left.
-	if ctx.Err() == nil {
-		start(pick(2))
+	for {
+		if s, found := majority(ok); found {
+			s.Asked = slices.Clone(asked)
+			return s, nil
+		}
+		if len(asked) >= limit || ctx.Err() != nil {
+			break
+		}
+		// No majority yet: one more server decides, if time is left.
+		start()
 		collect(1)
 	}
-	if s, found := agreeing(ok); found {
-		return s, nil
+	// Servers asked that neither answered nor failed in time count as failed.
+	answered := map[string]bool{}
+	for _, r := range ok {
+		answered[r.server] = true
 	}
+	var down []string
+	for _, s := range asked {
+		if failed[s] || !answered[s] {
+			down = append(down, s)
+		}
+	}
+	reason := fmt.Sprintf("no majority among %d replies within %s", len(ok), agreement)
 	if len(ok) < 2 {
-		return Sample{}, fmt.Errorf("nts: too few replies (%d of 3): %s", len(ok), strings.Join(errs, "; "))
+		reason = fmt.Sprintf("too few replies (%d of %d)", len(ok), len(asked))
 	}
-	return Sample{}, fmt.Errorf("nts: no two of %d servers agree within %s", len(ok), agreement)
+	return Sample{}, &QuorumError{Reason: reason, Asked: asked, Failed: down, Errs: errs}
 }
 
-// agreeing looks for two readings within the agreement window and returns
-// the earlier of the closest such pair, projected to now. The earlier one is
-// taken because the result may raise the floor, which must never overshoot
+// majority finds the largest cluster of readings that fit within the
+// agreement window and returns it only when it has at least two members and
+// is a strict majority of all the readings: two agreeing replies against
+// three that agree with each other are a minority, and two against two is a
+// tie, both refused. The cluster's earliest reading is returned, projected to
+// now, because the result may raise the floor, which must never overshoot
 // real time.
-func agreeing(rs []reading) (Sample, bool) {
+func majority(rs []reading) (Sample, bool) {
 	type proj struct {
 		t      time.Time
 		server string
@@ -146,18 +197,24 @@ func agreeing(rs []reading) (Sample, bool) {
 		ps[i] = proj{r.now(), r.server}
 	}
 	sort.Slice(ps, func(i, j int) bool { return ps[i].t.Before(ps[j].t) })
-	best := -1
-	var gap time.Duration
-	for i := 0; i+1 < len(ps); i++ {
-		d := ps[i+1].t.Sub(ps[i].t)
-		if d <= agreement && (best < 0 || d < gap) {
-			best, gap = i, d
+	best, size := -1, 0
+	for i := range ps {
+		n := 1
+		for j := i + 1; j < len(ps) && ps[j].t.Sub(ps[i].t) <= agreement; j++ {
+			n++
+		}
+		if n > size {
+			best, size = i, n
 		}
 	}
-	if best < 0 {
+	if best < 0 || size < 2 || 2*size <= len(ps) {
 		return Sample{}, false
 	}
-	return Sample{Time: ps[best].t.UTC().Round(0), Servers: []string{ps[best].server, ps[best+1].server}}, true
+	servers := make([]string, 0, size)
+	for _, p := range ps[best : best+size] {
+		servers = append(servers, p.server)
+	}
+	return Sample{Time: ps[best].t.UTC().Round(0), Servers: servers}, true
 }
 
 // queryNTS runs one NTS key exchange and one authenticated NTP query.

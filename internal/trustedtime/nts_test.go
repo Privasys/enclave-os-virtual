@@ -48,7 +48,7 @@ func TestQuorumAgreement(t *testing.T) {
 	if d := s.Time.Sub(t0); d < 0 || d > 2*time.Second {
 		t.Fatalf("unexpected quorum time offset %s", d)
 	}
-	if len(s.Servers) != 2 {
+	if len(s.Servers) < 2 {
 		t.Fatalf("servers %v", s.Servers)
 	}
 }
@@ -187,5 +187,79 @@ func TestQuorumHonoursDeadline(t *testing.T) {
 	}
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("quorum took %s past a 200ms deadline", d)
+	}
+}
+
+func at(server string, off time.Duration) reading {
+	return reading{server: server, est: t0.Add(off), recv: time.Now()}
+}
+
+// The agreeing cluster must be a strict majority of every reply: two
+// agreeing against three that agree with each other is a minority, two
+// against two a tie, and one reply is never enough.
+func TestMajorityIsReal(t *testing.T) {
+	s, ok := majority([]reading{at("a", 0), at("b", 100*time.Millisecond),
+		at("c", time.Hour), at("d", time.Hour+time.Second), at("e", time.Hour+500*time.Millisecond)})
+	if !ok || len(s.Servers) != 3 || s.Time.Sub(t0) < 59*time.Minute {
+		t.Fatalf("2 against 3: %v %v", s, ok)
+	}
+	for _, srv := range s.Servers {
+		if srv == "a" || srv == "b" {
+			t.Fatalf("the minority was returned: %v", s.Servers)
+		}
+	}
+	if _, ok := majority([]reading{at("a", 0), at("b", time.Second), at("c", time.Hour), at("d", time.Hour)}); ok {
+		t.Fatal("a 2 against 2 tie was accepted")
+	}
+	if _, ok := majority([]reading{at("a", 0), at("b", time.Second), at("c", time.Hour), at("d", 2*time.Hour)}); ok {
+		t.Fatal("2 of 4 replies was accepted as a majority")
+	}
+	if _, ok := majority([]reading{at("a", 0)}); ok {
+		t.Fatal("one reply was accepted")
+	}
+	if s, ok := majority([]reading{at("a", 0), at("b", time.Second)}); !ok || len(s.Servers) != 2 {
+		t.Fatal("two agreeing replies were refused")
+	}
+}
+
+// Two dead servers among the first picks no longer fail the round: more are
+// asked, one at a time, up to five.
+func TestQuorumEscalatesPastDeadServers(t *testing.T) {
+	down := errors.New("connection refused")
+	for i := 0; i < 30; i++ {
+		q := quorumWith(map[string]any{"dead1": down, "dead2": down, "a": time.Duration(0), "b": 300 * time.Millisecond, "c": 600 * time.Millisecond})
+		s, err := q.Quorum(context.Background(), t0)
+		if err != nil {
+			t.Fatalf("round %d: %v", i, err)
+		}
+		if len(s.Asked) > maxQuorumServers || len(s.Servers) < 2 {
+			t.Fatalf("round %d: asked %v, agreeing %v", i, s.Asked, s.Servers)
+		}
+	}
+}
+
+// A round never asks more than five servers, and names who failed.
+func TestQuorumStopsAtFive(t *testing.T) {
+	answers := map[string]any{}
+	for i := 0; i < 8; i++ {
+		answers[fmt.Sprintf("s%d", i)] = time.Duration(i) * time.Hour // nobody agrees
+	}
+	_, err := quorumWith(answers).Quorum(context.Background(), t0)
+	var qe *QuorumError
+	if !errors.As(err, &qe) || len(qe.Asked) != maxQuorumServers || !strings.Contains(qe.Reason, "no majority") {
+		t.Fatalf("got %v", err)
+	}
+	down := errors.New("refused")
+	_, err = quorumWith(map[string]any{"a": down, "b": down, "c": down, "d": down, "e": time.Duration(0), "f": down}).Quorum(context.Background(), t0)
+	if !errors.As(err, &qe) || len(qe.Failed) < 4 || !strings.Contains(qe.Reason, "too few") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestTeamBelgiumIsGone(t *testing.T) {
+	for _, s := range NTSServers {
+		if s == "nts.teambelgium.net" {
+			t.Fatal("nts.teambelgium.net is still pinned")
+		}
 	}
 }

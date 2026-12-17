@@ -13,8 +13,11 @@ package trustedtime
 // Changing it is a runtime roll.
 //
 // Backups that also passed the handshake, for when an entry has to be
-// replaced: 1.nts.nothingtohide.nl, ntp.miuku.net,
-// time.cincura.net, ntp01.maillink.ch.
+// replaced: ntp.miuku.net, time.cincura.net, ntp01.maillink.ch.
+//
+// 2026-12-17: nts.teambelgium.net (Team Belgium) stopped answering NTS-KE on
+// both its addresses and was replaced by 1.nts.nothingtohide.nl, the first
+// backup, which completed the handshake that day.
 var NTSServers = [...]string{
 	"nts.netnod.se",           // Netnod (internet exchange), anycast, Sweden
 	"ptbtime1.ptb.de",         // PTB (national metrology institute), Germany
@@ -25,5 +28,5 @@ var NTSServers = [...]string{
 	"nts2.ntp.hr",             // University of Zagreb, FER, Croatia
 	"paris.time.system76.com", // System76, France
 	"ntp1.rdem-systems.com",   // RDEM Systems (Equinix Paris), France
-	"nts.teambelgium.net",     // Team Belgium, Belgium
+	"1.nts.nothingtohide.nl",  // Nothing to Hide, Netherlands
 }
