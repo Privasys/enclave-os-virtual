@@ -3481,20 +3481,14 @@ func (l *Launcher) writeServingExtensions(containerName string) error {
 	return first
 }
 
-// remintServingExtensions writes every serving name's extensions and forces
-// Caddy to re-issue, since the RA-TLS module caches the issued leaf.
+// remintServingExtensions writes every serving name's extensions. The RA-TLS
+// module re-mints a cached leaf at the next handshake once its name's file is
+// a new one (caddy/ratls extStamp), so no Caddy reload is needed, and none is
+// made: a reload closes connections that have not sent a request yet.
 //
 // Must be called with l.mu held.
 func (l *Launcher) remintServingExtensions(containerName string) error {
-	// Reload even when one name failed: the others carry the change.
-	writeErr := l.writeServingExtensions(containerName)
-	if spec, ok := l.specs[containerName]; ok && l.caddyClient != nil && spec.Hostname != "" && !spec.Internal {
-		if err := l.caddyClient.ReloadForce(); err != nil {
-			l.log.Warn("caddy reload after an extensions change failed; the change lands on the next issuance",
-				zap.String("container", containerName), zap.Error(err))
-		}
-	}
-	return writeErr
+	return l.writeServingExtensions(containerName)
 }
 
 // SetDependencies replaces a running container's attested dependency set
@@ -3527,16 +3521,12 @@ func (l *Launcher) SetDependencies(containerName string, set *ratls.DependencySe
 	// Internal containers have no serving certificate; the set still lives
 	// on the spec so GetDependencies serves it to the app for enforcement.
 	if spec.Hostname != "" && !spec.Internal && l.caddyClient != nil {
+		// The next handshake carries the new set: the RA-TLS module re-mints
+		// a cached leaf once its name's extensions file is a new one, so a
+		// dependency change is visible to verifiers (and to the wallet's
+		// re-consent prompt) at once, with no Caddy reload.
 		if err := l.writeServingExtensions(containerName); err != nil {
 			return nil, fmt.Errorf("re-mint extensions: %w", err)
-		}
-		// Force Caddy to re-issue: the RA-TLS module caches the issued leaf,
-		// so writing the extensions file alone leaves the OLD dependency set
-		// on the wire until the cached cert expires. A dependency change must be visible to verifiers —
-		// and to the wallet's re-consent prompt — immediately.
-		if err := l.caddyClient.ReloadForce(); err != nil {
-			l.log.Warn("caddy reload after dependency update failed; the new set lands on the next cert issuance",
-				zap.String("container", containerName), zap.Error(err))
 		}
 	}
 
@@ -3923,18 +3913,12 @@ func (l *Launcher) SetAttestationExtension(name, oid string, value []byte) error
 	}
 	l.oidExts[name][oid] = value
 	if l.caddyClient != nil && spec.Hostname != "" && !spec.Internal {
+		// The NEXT leaf carries the new OID (e.g. the identity-verifier
+		// publishing its trust-anchor hash at /configure): the RA-TLS module
+		// re-mints a cached leaf once its name's extensions file is a new
+		// one, with no Caddy reload.
 		if err := l.writeServingExtensions(name); err != nil {
 			return fmt.Errorf("rewrite extensions: %w", err)
-		}
-		// Reload Caddy so the RA-TLS module re-reads the extension file and
-		// the NEXT leaf carries the new OID. Writing the file alone is not
-		// enough — the module reads it when the route is added (at Load), so a
-		// post-Load SetAttestationExtension (e.g. the identity-verifier
-		// publishing its trust-anchor hash at /configure) never reached the
-		// leaf. Same pattern as the CA-update path.
-		if err := l.caddyClient.ReloadForce(); err != nil {
-			l.log.Warn("failed to reload Caddy after attestation-extension update (leaf updates on next route change)",
-				zap.String("name", name), zap.String("oid", oid), zap.Error(err))
 		}
 	}
 	return nil

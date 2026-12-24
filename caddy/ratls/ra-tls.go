@@ -120,12 +120,46 @@ type RATLSCertGetter struct {
 	cache map[string]*cachedCert // by SNI, this module instance only
 }
 
-// cachedCert is one minted leaf: it is served while its key is current and
-// it has not expired.
+// cachedCert is one minted leaf: it is served while its key is current, it
+// has not expired, and its name's extensions file is the one it was minted
+// from.
 type cachedCert struct {
 	cert     *tls.Certificate
 	spkiHash [32]byte
 	notAfter time.Time
+	exts     extStamp
+}
+
+// extStamp identifies one version of a name's extensions file. The manager
+// replaces the file by rename (internal/extensions.Write), so every write is
+// a new file: a leaf minted from an older one is re-minted at the next
+// handshake, with no Caddy reload. A reload stops the old server, which
+// closes connections that have not sent a request yet (net/http Shutdown),
+// so a change to what a leaf attests must never need one.
+type extStamp struct {
+	fi os.FileInfo // nil: no file
+}
+
+// extensionsStamp stats name's extensions file. It is taken before the file
+// is read, so a write that lands in between leaves a stamp older than the
+// leaf, and the next handshake re-mints: a leaf is never kept past its file.
+func (g *RATLSCertGetter) extensionsStamp(name string) extStamp {
+	if g.ExtensionsDir == "" || name == "" {
+		return extStamp{}
+	}
+	fi, err := os.Stat(filepath.Join(g.ExtensionsDir, name+".json"))
+	if err != nil {
+		return extStamp{}
+	}
+	return extStamp{fi: fi}
+}
+
+// same reports whether two stamps name the same version of the file.
+func (s extStamp) same(o extStamp) bool {
+	if s.fi == nil || o.fi == nil {
+		return s.fi == nil && o.fi == nil
+	}
+	return os.SameFile(s.fi, o.fi) && s.fi.ModTime().Equal(o.fi.ModTime()) && s.fi.Size() == o.fi.Size()
 }
 
 // current is the provisioned getter the attest handler uses to reach the
@@ -216,8 +250,9 @@ func (g *RATLSCertGetter) Provision(ctx caddy.Context) error {
 
 // GetCertificate implements certmagic.Manager: the v2 leaf for the SNI, from
 // this instance's cache when its key is still current, minted otherwise. A
-// config reload (new instance) re-mints with the same key, so extension
-// changes never rotate the key before its 24 hours are up.
+// config reload (new instance) re-mints with the same key, and so does a new
+// version of the name's extensions file (extStamp), so extension changes never
+// rotate the key before its 24 hours are up.
 func (g *RATLSCertGetter) GetCertificate(_ context.Context, hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	sni := hello.ServerName
 	if !validSNI(sni) {
@@ -257,11 +292,12 @@ func (g *RATLSCertGetter) GetCertificate(_ context.Context, hello *tls.ClientHel
 		sni = g.DefaultName
 	}
 	lk := leafKeyFor(sni, now)
+	stamp := g.extensionsStamp(sni)
 
 	g.mu.RLock()
 	c, ok := g.cache[sni]
 	g.mu.RUnlock()
-	if ok && c.spkiHash == lk.spkiHash && now.Before(c.notAfter) {
+	if ok && c.spkiHash == lk.spkiHash && now.Before(c.notAfter) && c.exts.same(stamp) {
 		return c.cert, nil
 	}
 
@@ -270,7 +306,7 @@ func (g *RATLSCertGetter) GetCertificate(_ context.Context, hello *tls.ClientHel
 		return nil, err
 	}
 	g.mu.Lock()
-	g.cache[sni] = &cachedCert{cert: cert, spkiHash: lk.spkiHash, notAfter: notAfter}
+	g.cache[sni] = &cachedCert{cert: cert, spkiHash: lk.spkiHash, notAfter: notAfter, exts: stamp}
 	g.mu.Unlock()
 	return cert, nil
 }

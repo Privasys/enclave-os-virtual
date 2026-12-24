@@ -383,12 +383,12 @@ func (c *Client) Reload() error {
 // ReloadForce pushes the config and makes Caddy apply it even when it is
 // unchanged, by sending the documented "Cache-Control: must-revalidate".
 //
-// Needed whenever state OUTSIDE the Caddy JSON changed and the RA-TLS module
-// has to re-read it: the per-host extensions file (a dependency-set update) and
-// the CA cert/key both live on disk, so the generated config is identical and a
-// plain Reload is a silent no-op — the module keeps serving the cached leaf and
-// the new OID 6.1 never reaches the wire (the leaf keeps its NotBefore and
-// advertises the old dependency set).
+// Needed only when state OUTSIDE the Caddy JSON changed that the RA-TLS module
+// reads at provisioning: the CA cert/key (ReloadCA). The per-host extensions
+// files need no reload: the module re-mints a cached leaf once its name's file
+// is a new one. A reload stops the old server, which closes every connection
+// that has been open over 5 s without sending a request (net/http Shutdown),
+// so it is kept to the rare changes that need it.
 func (c *Client) ReloadForce() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
