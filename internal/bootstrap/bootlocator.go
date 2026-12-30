@@ -234,8 +234,11 @@ func fetchBootToken(ctx context.Context, cfg Config, loc *vaultLocator, credenti
 	return out.Token, nil
 }
 
-// errHTTPForbidden marks a 403 answer.
-var errHTTPForbidden = errors.New("HTTP 403")
+// errHTTPUnauthorized and errHTTPForbidden mark a 401 and a 403 answer.
+var (
+	errHTTPUnauthorized = errors.New("HTTP 401")
+	errHTTPForbidden    = errors.New("HTTP 403")
+)
 
 // postJSON POSTs body as JSON and decodes a 200 answer into out.
 func postJSON(ctx context.Context, client *http.Client, url string, body any, out any) error {
@@ -262,6 +265,9 @@ func postJSONAuth(ctx context.Context, client *http.Client, url, credential stri
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("%w: %s", errHTTPUnauthorized, truncateStr(strings.TrimSpace(string(data)), 200))
+	}
 	if resp.StatusCode == http.StatusForbidden {
 		return fmt.Errorf("%w: %s", errHTTPForbidden, truncateStr(strings.TrimSpace(string(data)), 200))
 	}
@@ -288,7 +294,7 @@ func ConfirmDataKeyLocator(ctx context.Context, cfg Config, loc *vaultLocator) e
 	}
 	credential := env["ENCLAVE_TOKEN"]
 	if credential == "" {
-		return errors.New("confirm the locator: no enclave credential in manager.env")
+		return fmt.Errorf("confirm the locator: no enclave credential in manager.env: %w", errNothingToReport)
 	}
 	if _, err := fetchBootToken(ctx, cfg, loc, credential, ""); err != nil {
 		return fmt.Errorf("confirm the locator: %w", err)
@@ -296,11 +302,12 @@ func ConfirmDataKeyLocator(ctx context.Context, cfg Config, loc *vaultLocator) e
 	return nil
 }
 
-// bootLocatorStash is where the boot keeps the locator it opened /data with:
+// bootLocatorStash is where the enclave keeps the locator of its /data key: the
+// one the boot opened /data with, then the one a renewal or a rotation wrote.
 // tmpfs inside the TD, which the host cannot write.
 var bootLocatorStash = "/run/enclave/boot-locator.json"
 
-// stashBootLocator keeps the locator the boot used, for ConfirmBootLocator.
+// stashBootLocator keeps the locator in use, for ConfirmBootLocator.
 func stashBootLocator(loc *vaultLocator) error {
 	raw, err := json.Marshal(loc)
 	if err != nil {
@@ -312,11 +319,30 @@ func stashBootLocator(loc *vaultLocator) error {
 	return writeFileAtomic(bootLocatorStash, raw, 0o600)
 }
 
-// ConfirmBootLocator confirms the locator this boot opened /data with (run
-// once /data is open, at every boot). No stash (a BYOK volume) is not an
-// error worth more than a log line.
+// keepMovedLocator keeps the locator a renewal or a rotation just wrote to the
+// header. The previous one must not be confirmed any more: when the new one
+// cannot be kept, none is.
+func keepMovedLocator(loc *vaultLocator) {
+	if err := stashBootLocator(loc); err != nil {
+		fmt.Fprintf(os.Stderr, "the new /data key locator is not kept for its confirmation: %v\n", err)
+		_ = os.Remove(bootLocatorStash)
+	}
+}
+
+// ConfirmBootLocator confirms the locator of the /data key in use, as this
+// enclave kept it (run once /data is open, at every boot). ErrDataKeyBusy while
+// a renewal or a rotation runs, which confirms its own. No stash (a BYOK
+// volume) is errNothingToReport.
 func ConfirmBootLocator(ctx context.Context, cfg Config) error {
+	unlock, err := lockDataKey()
+	if err != nil {
+		return fmt.Errorf("confirm the locator: %w", err)
+	}
+	defer unlock()
 	raw, err := os.ReadFile(bootLocatorStash)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("confirm the locator: no boot locator kept: %w", errNothingToReport)
+	}
 	if err != nil {
 		return fmt.Errorf("confirm the locator: no boot locator kept: %w", err)
 	}

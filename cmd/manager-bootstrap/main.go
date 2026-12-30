@@ -163,26 +163,19 @@ func main() {
 
 	// -measurements: post a fresh TDX quote to the management service
 	// for the measurement audit log (enclave-measurements.service, runs
-	// on boots where the enclave is already registered). Always exits 0:
-	// the audit trail must never break a boot, and legacy enclaves
-	// without a per-enclave credential simply skip it.
+	// on boots where the enclave is already registered), then confirm the
+	// locator of the /data key with the enclave's credential. Repeated until
+	// both are received, in the background: nothing waits for it. Always
+	// exits 0, and legacy enclaves without a credential have nothing to send.
 	if len(os.Args) > 1 && os.Args[1] == "-measurements" {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		if err := startTrustedClock(ctx, zap.NewNop(), time.Minute); err != nil {
-			fmt.Fprintf(os.Stderr, "manager-bootstrap: measurements not reported: %v\n", err)
-			return
-		}
-		if err := bootstrap.ReportMeasurements(ctx, cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "manager-bootstrap: measurements not reported: %v\n", err)
-		}
-		// With /data open, confirm the key locator this boot used with the
-		// enclave's credential: the control plane records it (a first one,
-		// or a renewal's pending one). Best-effort, like the report: the boot
-		// was already checked before /data opened.
-		if err := bootstrap.ConfirmBootLocator(ctx, cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "manager-bootstrap: data key locator not confirmed: %v\n", err)
-		}
+		stopClock := func() {}
+		bootstrap.ReportBoot(context.Background(), cfg, func(ctx context.Context) error {
+			// A clock that did not start in time is stopped before the next.
+			stopClock()
+			ctx, stopClock = context.WithCancel(ctx)
+			return startTrustedClock(ctx, zap.NewNop(), time.Minute)
+		})
+		stopClock()
 		return
 	}
 

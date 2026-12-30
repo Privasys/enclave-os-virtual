@@ -168,6 +168,7 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 	if err := replaceLocator(ctx, device, &newLoc); err != nil {
 		return "", "", fmt.Errorf("renew: point the header at %s (the old handle still opens the volume): %w", b.Handle, err)
 	}
+	keepMovedLocator(&newLoc)
 	unlistLive(log, cfg.GivenUp, b.Handle)
 	// The control plane holds the new location as pending: confirm it now, so
 	// the record follows the header before the next renewal is minted.

@@ -356,8 +356,7 @@ func persistRegistration(cfg Config, payload *sealedRegistrationPayload) error {
 // ReportMeasurements posts a fresh TDX quote to the management service
 // for the measurement audit log (pragmatic re-approval: image upgrades
 // are auto-accepted server-side, every change is recorded). Requires
-// ENCLAVE_ID + ENCLAVE_TOKEN in manager.env. Best-effort: callers
-// should never fail the boot on errors here.
+// ENCLAVE_ID + ENCLAVE_TOKEN in manager.env, else errNothingToReport.
 func ReportMeasurements(ctx context.Context, cfg Config) error {
 	cfg = applyDefaults(cfg)
 	env, err := readEnvFile(cfg.ManagerEnvPath)
@@ -370,39 +369,24 @@ func ReportMeasurements(ctx context.Context, cfg Config) error {
 		mgmtURL = env["MGMT_URL"]
 	}
 	if enclaveID == "" || token == "" || mgmtURL == "" {
-		return errors.New("measurements: ENCLAVE_ID/ENCLAVE_TOKEN/MGMT_URL not configured (legacy enclave?)")
+		return fmt.Errorf("measurements: ENCLAVE_ID/ENCLAVE_TOKEN/MGMT_URL not configured (legacy enclave?): %w", errNothingToReport)
 	}
 	// The request carries the enclave credential: only to the pinned control
 	// plane.
-	if mgmtURL, err = pinnedMgmtURL(mgmtURL); err != nil {
+	if mgmtURL, err = bootMgmtURL(mgmtURL); err != nil {
 		return fmt.Errorf("measurements: %w", err)
 	}
 
 	binding := sha512.Sum512([]byte("privasys-enclave-measurements-v1" + enclaveID))
-	quote, err := tdx.GetQuote(binding)
+	quote, err := getQuote(binding)
 	if err != nil {
 		return fmt.Errorf("measurements: tdx quote: %w", err)
 	}
-	body, _ := json.Marshal(map[string]string{
-		"enclave_id": enclaveID,
-		"tdx_quote":  base64.StdEncoding.EncodeToString(quote),
-	})
-	req, err := http.NewRequestWithContext(ctx, "POST",
-		strings.TrimRight(mgmtURL, "/")+"/api/v1/enclave/measurements",
-		strings.NewReader(string(body)))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := (&http.Client{Timeout: cfg.HTTPTimeout}).Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("measurements returned HTTP %d: %s", resp.StatusCode, truncateStr(string(raw), 200))
+	var answer struct{}
+	if err := postJSONAuth(ctx, &http.Client{Timeout: cfg.HTTPTimeout},
+		strings.TrimRight(mgmtURL, "/")+"/api/v1/enclave/measurements", token,
+		map[string]string{"enclave_id": enclaveID, "tdx_quote": base64.StdEncoding.EncodeToString(quote)}, &answer); err != nil {
+		return fmt.Errorf("measurements: %w", err)
 	}
 	return nil
 }

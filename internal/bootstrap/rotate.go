@@ -239,6 +239,7 @@ func RotateDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device stri
 		// resolves the old key, so the volume still boots.
 		return fmt.Errorf("rotate: rewrite the locator (volume still boots on the old key): %w", err)
 	}
+	keepMovedLocator(&newLoc)
 	// The control plane holds the new location as pending: confirm it now, so
 	// the record follows the header before the next move is minted. A failure
 	// is reported at the end, once the old keyslot is dealt with.

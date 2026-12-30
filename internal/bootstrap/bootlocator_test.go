@@ -220,6 +220,7 @@ func TestConfirmSendsTheBootLocatorWithTheEnclaveCredential(t *testing.T) {
 	old := bootLocatorStash
 	t.Cleanup(func() { bootLocatorStash = old })
 	bootLocatorStash = filepath.Join(t.TempDir(), "boot-locator.json")
+	withDataKeyLock(t)
 	if err := os.WriteFile(bootLocatorStash, blob, 0o600); err != nil {
 		t.Fatal(err)
 	}
