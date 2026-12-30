@@ -28,7 +28,7 @@ func TestMemoryFigure(t *testing.T) {
 		if err != nil || *f != (MemoryFigure{TotalMiB: 16000, AvailableMiB: c.mib, NeededMiB: 2048}) {
 			t.Errorf("%d KiB: %+v, %v", c.kib, f, err)
 		}
-		if err := EnoughMemoryToTestAKey(); (err == nil) != c.enough {
+		if err := EnoughMemoryToTestAKey(); (err == nil) != c.enough || err != nil && !errors.Is(err, ErrLowMemory) {
 			t.Errorf("%d KiB: the test of a key: %v", c.kib, err)
 		}
 	}
@@ -42,5 +42,8 @@ func TestMemoryFigure(t *testing.T) {
 	readMemInfo = func() ([]byte, error) { return nil, errors.New("unreadable") }
 	if f, err := ReadMemoryFigure(); err == nil || f != nil {
 		t.Errorf("unreadable: %+v, %v", f, err)
+	}
+	if err := EnoughMemoryToTestAKey(); !errors.Is(err, ErrLowMemory) {
+		t.Errorf("unreadable: %v", err)
 	}
 }

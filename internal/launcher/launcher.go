@@ -2889,6 +2889,15 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 	}
 	newCfg := mkCfg(newEndpoints, newMre, newAtt)
 
+	// These phases test a key on the header. Short of memory they stop here,
+	// with no vault asked and nothing changed, and can be sent again.
+	switch req.Phase {
+	case RotatePhaseAdd, RotatePhaseRenew, RotatePhaseRetire:
+		if err := enoughMemoryFn(); err != nil {
+			return fmt.Errorf("launcher: %s: %w; nothing changed", req.Phase, err)
+		}
+	}
+
 	switch req.Phase {
 	case RotatePhaseAdd:
 		oldDEK, _, _, err := renewResolveFn(ctx, l.log, oldCfg, req.OldHandle, "", digest, appID)

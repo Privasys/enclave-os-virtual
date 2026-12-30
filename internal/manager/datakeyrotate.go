@@ -114,11 +114,15 @@ func dataKeyBusy(err error) map[string]string {
 }
 
 // rotateFailure is the answer to a rotation that failed, of /data or of an
-// app's volume. The code same_key_value tells the control plane that sending
-// the same request again cannot help.
+// app's volume. Two codes say that nothing changed: with same_key_value, sending
+// the same request again cannot help; with low_memory, it can be sent again when
+// the machine has more memory.
 func rotateFailure(err error) (int, map[string]string) {
 	if errors.Is(err, vaultkey.ErrSameKeyValue) {
 		return http.StatusConflict, map[string]string{"error": err.Error(), "code": "same_key_value"}
+	}
+	if errors.Is(err, bootstrap.ErrLowMemory) {
+		return http.StatusConflict, map[string]string{"error": err.Error(), "code": "low_memory"}
 	}
 	return http.StatusBadGateway, map[string]string{"error": err.Error()}
 }

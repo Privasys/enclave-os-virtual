@@ -59,6 +59,9 @@ func TestRotateFailureCode(t *testing.T) {
 	if code, body := rotateFailure(fmt.Errorf("x: %w", vaultkey.ErrSameKeyValue)); code != http.StatusConflict || body["code"] != "same_key_value" || body["error"] == "" {
 		t.Fatalf("%d %v", code, body)
 	}
+	if code, body := rotateFailure(fmt.Errorf("x: %w", bootstrap.ErrLowMemory)); code != http.StatusConflict || body["code"] != "low_memory" || body["error"] == "" {
+		t.Fatalf("%d %v", code, body)
+	}
 	if code, body := rotateFailure(errors.New("x")); code != http.StatusBadGateway || body["code"] != "" || body["error"] != "x" {
 		t.Fatalf("%d %v", code, body)
 	}

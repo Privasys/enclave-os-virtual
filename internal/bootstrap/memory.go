@@ -43,15 +43,19 @@ func memory() (total, available int, err error) {
 	return total, available, nil
 }
 
+// ErrLowMemory refuses the test of a key: the memory for it is not there, or
+// not known to be.
+var ErrLowMemory = errors.New("too little memory to test a key on the header")
+
 // EnoughMemoryToTestAKey refuses the test of a key on a header when that could
-// make the kernel stop an app for its memory.
+// make the kernel stop an app for its memory. Its error is an ErrLowMemory.
 func EnoughMemoryToTestAKey() error {
 	_, free, err := memory()
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrLowMemory, err)
 	}
 	if free < testMemory {
-		return fmt.Errorf("%d KiB of memory available, %d needed to test a key on the header", free, testMemory)
+		return fmt.Errorf("%w: %d KiB available, %d needed", ErrLowMemory, free, testMemory)
 	}
 	return nil
 }

@@ -27,6 +27,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/Privasys/enclave-os-virtual/internal/bootstrap"
 	"github.com/Privasys/enclave-os-virtual/internal/oids"
 	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
 )
@@ -97,6 +98,10 @@ var (
 	removeVolumeKeyFn = func(l *Launcher, name, key string) error { return l.volMgr.RemoveKey(name, key) }
 	testVolumeKeyFn   = func(l *Launcher, name, key string) error { return l.volMgr.TestKey(name, key) }
 )
+
+// enoughMemoryFn refuses the test of a key while memory is short; tests
+// replace it. Never asked on a load: an app is not kept down for it.
+var enoughMemoryFn = bootstrap.EnoughMemoryToTestAKey
 
 // refDigest is the manifest digest an image reference pins, or nil.
 func refDigest(image string) []byte {

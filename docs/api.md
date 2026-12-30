@@ -152,8 +152,11 @@ cleaned up.
 - `given_up_generations`: generations of the `/data` key a renewal gave up,
   until they expire.
 - `memory`: the machine's memory at the time of the request. Below
-  `needed_for_key_test_mib` the `/data` key is not renewed or rotated, and a
-  key check answers `unknown`.
+  `needed_for_key_test_mib` no key is renewed or rotated, of `/data` or of an
+  app's volume, and a key check answers `unknown`. An app still starts.
+  `POST /api/v1/containers/{name}/rotate-key` (phases `add`, `renew` and
+  `retire`) and `POST /api/v1/data-key/rotate` then answer `409` with `code`
+  `low_memory`: nothing changed, send the same request again later.
   `available_mib` is rounded down to a multiple of 256. `null` means
   unknown: never read it as enough.
 
