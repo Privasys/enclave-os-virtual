@@ -45,6 +45,11 @@ const luksSpareTokenID = "8"
 // can never be used; after any other error the same one may be tried again.
 func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device string, b *RotateBundle) (string, string, error) {
 	cfg = applyDefaults(cfg)
+	unlock, err := lockDataKey()
+	if err != nil {
+		return "", "", fmt.Errorf("renew: %w", err)
+	}
+	defer unlock()
 	if !isLuks(ctx, device) {
 		return "", "", fmt.Errorf("renew: %s is not a LUKS volume", device)
 	}
@@ -69,6 +74,7 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 		if err := ConfirmDataKeyLocator(ctx, cfg, loc); err != nil {
 			return "", "", fmt.Errorf("renew: %w", err)
 		}
+		unlistLive(log, cfg.GivenUp, loc.Handle)
 		return loc.Handle, loc.Handle, nil
 	}
 	skipped, err := skippedGenerations(loc.Handle, b.Handle)
@@ -129,12 +135,15 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 		}
 		return nil
 	}
+	if err := readyToMove(ctx, device, oldHex); err != nil {
+		return "", "", fmt.Errorf("renew: %w", err)
+	}
 	if err := allowSkips(cfg.GivenUp, skipped, lost); err != nil {
 		return "", "", fmt.Errorf("renew: %w", err)
 	}
 	newHex, origin, _, err := vaultkey.Renew(ctx, log, src, dst, loc.Handle, b.Handle, b.Grant, oldDEK, nil, appID, false)
 	if err != nil {
-		err = settle(cfg.GivenUp, b.Handle, fmt.Errorf("renew: create the new generation: %w", err), lost)
+		err = settle(cfg.GivenUp, b.Handle, fmt.Errorf("renew: create the new generation: %w", err), evidenceOf(err, loc.Handle, dst.Endpoints, lost))
 		var gone *GivenUpError
 		if errors.As(err, &gone) {
 			log.Error("DATA KEY GENERATION GIVEN UP: the header stays on the current one, and the next renewal must name a later one",
@@ -159,6 +168,7 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 	if err := replaceLocator(ctx, device, &newLoc); err != nil {
 		return "", "", fmt.Errorf("renew: point the header at %s (the old handle still opens the volume): %w", b.Handle, err)
 	}
+	unlistLive(log, cfg.GivenUp, b.Handle)
 	// The control plane holds the new location as pending: confirm it now, so
 	// the record follows the header before the next renewal is minted.
 	if err := ConfirmDataKeyLocator(ctx, cfg, &newLoc); err != nil {
@@ -175,6 +185,29 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 		log.Warn("renew: previous generation left to expire", zap.String("handle", loc.Handle), zap.Error(err))
 	}
 	return loc.Handle, b.Handle, nil
+}
+
+// evidenceOf is the evidence a failed renewal leaves: what its error shows, or,
+// when that says nothing, what ask finds on the vaults.
+func evidenceOf(failure error, source string, endpoints []string, ask evidenceFunc) evidenceFunc {
+	return func(handle string) *GivenUpGeneration {
+		members, known := vaultkey.LostIn(failure)
+		if !known {
+			return ask(handle)
+		}
+		if members == nil {
+			return nil
+		}
+		return &GivenUpGeneration{Handle: handle, SourceHandle: source, Endpoints: endpoints, Members: members, At: time.Now().UTC()}
+	}
+}
+
+// unlistLive takes the handle the header names off the list. A failure is
+// only logged: Leftovers leaves it out all the same.
+func unlistLive(log *zap.Logger, s *GivenUpStore, handle string) {
+	if err := s.remove(handle); err != nil {
+		log.Error("the live /data key generation could not be taken off the given-up list", zap.String("handle", handle), zap.Error(err))
+	}
 }
 
 // sourceConfig addresses the constellation the header names, with a fresh

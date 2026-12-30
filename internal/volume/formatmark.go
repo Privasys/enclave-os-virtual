@@ -170,6 +170,16 @@ func (m *Manager) refuse(name, lvName string, why error) error {
 	return fmt.Errorf("volume: %q refused, nothing was written to it: %w. The disk may be damaged or briefly unreadable; to deliberately DISCARD the volume, delete it via the volumes API and redeploy", name, why)
 }
 
+// ErrKeyUnproven: a volume with no data yet was not prepared, because too few
+// vaults answered to show that its key is the right one. Trying again later is
+// safe.
+var ErrKeyUnproven = errors.New("too few vaults answered to prove the volume's key, so the empty volume was not prepared; nothing was written, try again when every vault answers")
+
+func (m *Manager) refuseUnproven(name string) error {
+	m.log.Error("REFUSING to prepare a new volume under a key that nothing proves", zap.String("container", name))
+	return fmt.Errorf("volume: %q: %w", name, ErrKeyUnproven)
+}
+
 // setNoFS moves an LV from markReserved to markNoFS in one LVM transaction.
 func setNoFS(lvName string) error {
 	return run("lvchange", "--addtag", markNoFS, "--deltag", markReserved, VGName+"/"+lvName)

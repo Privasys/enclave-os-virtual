@@ -142,6 +142,11 @@ func RotateDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device stri
 	if len(b.SourceGone) > 0 || len(b.SourceDestroyed) > 0 {
 		return errors.New("rotate: source_gone and source_destroyed are accepted on a renewal only")
 	}
+	unlock, err := lockDataKey()
+	if err != nil {
+		return fmt.Errorf("rotate: %w", err)
+	}
+	defer unlock()
 	if !isLuks(ctx, device) {
 		return fmt.Errorf("rotate: %s is not a LUKS volume", device)
 	}
@@ -168,6 +173,10 @@ func RotateDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device stri
 	oldDEK, err := reconstructDEK(ctx, log, cfg, device, loc)
 	if err != nil {
 		return fmt.Errorf("rotate: read the current DEK: %w", err)
+	}
+
+	if err := readyToMove(ctx, device, oldDEK); err != nil {
+		return fmt.Errorf("rotate: %w", err)
 	}
 
 	// 2. Fresh material at the same handle on the new constellation. The

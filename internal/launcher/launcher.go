@@ -2176,7 +2176,7 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		// A restore creates the volume afresh with the app's existing key: the
 		// data the key implies is about to come from the backup, not the disk.
 		// So does a first deploy on an owner-created key (NewVolume).
-		vi, err := l.volMgr.Create(req.Name, req.Storage, volumeKey, volReconstructed && req.Restore == nil && !req.NewVolume)
+		vi, err := l.volMgr.Create(req.Name, req.Storage, volumeKey, volReconstructed && req.Restore == nil && !req.NewVolume, volumeKey == "" || vk.proven)
 		if err != nil {
 			return nil, fmt.Errorf("launcher: failed to create encrypted volume: %w", err)
 		}

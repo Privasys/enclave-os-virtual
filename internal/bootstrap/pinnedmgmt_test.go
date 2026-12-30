@@ -18,6 +18,9 @@ func withProfile(t *testing.T, profile string) {
 	t.Helper()
 	old := pinnedProfileFile
 	t.Cleanup(func() { pinnedProfileFile = old })
+	oldLock := dataKeyLock
+	t.Cleanup(func() { dataKeyLock = oldLock })
+	dataKeyLock = filepath.Join(t.TempDir(), "data-key.lock")
 	pinnedProfileFile = filepath.Join(t.TempDir(), "image-profile")
 	if profile != "" {
 		if err := os.WriteFile(pinnedProfileFile, []byte(profile+"\n"), 0o644); err != nil {

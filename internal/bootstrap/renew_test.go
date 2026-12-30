@@ -1,12 +1,17 @@
 package bootstrap
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
 )
@@ -131,5 +136,121 @@ func TestGivenUpEntriesExpire(t *testing.T) {
 	}
 	if l := s.List(); len(l) != 1 || l[0].Handle != "k/v3" {
 		t.Fatalf("list = %+v", l)
+	}
+}
+
+// While one renewal or rotation runs, another is refused before it asks any
+// vault: it would take the half-made generation for a lost one.
+func TestOneDataKeyOperationAtATime(t *testing.T) {
+	prev, prevLuks := dataKeyLock, isLuks
+	t.Cleanup(func() { dataKeyLock, isLuks = prev, prevLuks })
+	dataKeyLock = filepath.Join(t.TempDir(), "run", "data-key.lock")
+	looked := 0
+	isLuks = func(context.Context, string) bool { looked++; return false }
+
+	unlock, err := lockDataKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	renew := func() error {
+		_, _, err := RenewDataDEK(context.Background(), zap.NewNop(), Config{}, "/nonexistent", &RotateBundle{})
+		return err
+	}
+	rotate := func() error {
+		return RotateDataDEK(context.Background(), zap.NewNop(), Config{}, "/nonexistent", &RotateBundle{})
+	}
+	for name, f := range map[string]func() error{"renew": renew, "rotate": rotate} {
+		if err := f(); !errors.Is(err, ErrDataKeyBusy) {
+			t.Errorf("%s beside another operation: %v", name, err)
+		}
+	}
+	if looked != 0 {
+		t.Error("the disk was looked at without the lock")
+	}
+	unlock()
+	for name, f := range map[string]func() error{"renew": renew, "rotate": rotate} {
+		if err := f(); err == nil || errors.Is(err, ErrDataKeyBusy) {
+			t.Errorf("%s once the lock is free: %v", name, err)
+		}
+	}
+	if looked != 2 {
+		t.Errorf("looked %d times", looked)
+	}
+}
+
+// The generation the header names is the live key: it leaves the list when a
+// renewal reaches it, and is never shown even if it stayed there.
+func TestTheLiveGenerationIsNeverALeftover(t *testing.T) {
+	withProfile(t, "production")
+	prev := exportToken
+	t.Cleanup(func() { exportToken = prev })
+	loc := locFixture()
+	header := loc.Handle
+	exportToken = func(context.Context, string, string) ([]byte, error) { return json.Marshal(loc) }
+	device := func() (string, error) { return "/dev/x", nil }
+
+	path := filepath.Join(t.TempDir(), "given-up.json")
+	s := openStore(t, path)
+	for _, h := range []string{header, "k/v3"} {
+		if err := s.add(GivenUpGeneration{Handle: h, At: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left, err := s.Leftovers(context.Background(), device)
+	if err != nil || len(left) != 1 || left[0].Handle != "k/v3" {
+		t.Fatalf("leftovers = %+v, %v", left, err)
+	}
+	exportToken = func(context.Context, string, string) ([]byte, error) { return nil, errors.New("read error") }
+	if _, err := s.Leftovers(context.Background(), device); err == nil {
+		t.Fatal("shown without knowing which one is live")
+	}
+	unlistLive(zap.NewNop(), s, header)
+	if s = openStore(t, path); s.has(header) || !s.has("k/v3") {
+		t.Fatal("the live generation is still listed, or another one left the list")
+	}
+}
+
+// What the error itself shows is never asked of the vaults again. A generation
+// that could not be discarded must not be read: a read ends any later discard.
+func TestEvidenceOfTheErrorComesFirst(t *testing.T) {
+	asked := false
+	ask := func(h string) *GivenUpGeneration { asked = true; return lostAt("k/v2")(h) }
+	for _, tc := range []struct {
+		name        string
+		err         error
+		lost, asked bool
+	}{
+		{"not discarded", fmt.Errorf("x: %w", &vaultkey.StaleGenerationError{StaleHandle: "k/v2", Members: []string{"a", "b"}, Cause: errors.New("y")}), true, false},
+		{"read back wrong", &vaultkey.ReadBackError{GivenUp: true, Members: []vaultkey.MemberRead{{Endpoint: "a", State: vaultkey.StateWrong}}}, true, false},
+		{"read back unanswered", &vaultkey.ReadBackError{}, false, false},
+		{"anything else", errors.New("timeout"), true, true},
+	} {
+		asked = false
+		if got := evidenceOf(tc.err, "k/v1", []string{"a", "b"}, ask)("k/v2"); (got != nil) != tc.lost || asked != tc.asked {
+			t.Errorf("%s: %+v, asked %v", tc.name, got, asked)
+		}
+	}
+}
+
+// Nothing is created when the test of the new key could not run.
+func TestReadyToMove(t *testing.T) {
+	prevMem, prevTest := readMemInfo, luksTestKey
+	t.Cleanup(func() { readMemInfo, luksTestKey = prevMem, prevTest })
+	var opens error
+	luksTestKey = func(context.Context, string, string) error { return opens }
+	mem := func(s string) { readMemInfo = func() ([]byte, error) { return []byte(s), nil } }
+	mem("MemTotal: 9000000 kB\nMemAvailable:    3000000 kB\n")
+	if err := readyToMove(context.Background(), "d", "aa"); err != nil {
+		t.Fatal(err)
+	}
+	opens = errors.New("wrong key")
+	if readyToMove(context.Background(), "d", "aa") == nil {
+		t.Fatal("the current key does not open the header")
+	}
+	opens = nil
+	for _, s := range []string{"MemAvailable: 2000000 kB\n", "MemTotal: 9000000 kB\n"} {
+		if mem(s); readyToMove(context.Background(), "d", "aa") == nil {
+			t.Fatalf("accepted %q", s)
+		}
 	}
 }

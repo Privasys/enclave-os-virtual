@@ -31,15 +31,17 @@ import (
 
 // What one vault answered for a key.
 const (
-	StateOK          = "ok"          // a share, and it belongs to the key
-	StateUnproven    = "unproven"    // a share, but too few to tell whether it is right
-	StateWrong       = "wrong"       // a share that does not belong to the key
-	StateRepeated    = "repeated"    // the same share as another vault
-	StateUndecodable = "undecodable" // something that is not a share
-	StateAbsent      = "absent"      // no such key
-	StateDeleted     = "deleted"     // deleted, reserved until it expires
-	StateDenied      = "denied"      // held, but this measurement may not read it
-	StateNoAnswer    = "no_answer"   // no answer about the key
+	StateOK          = "ok"           // a share, and it belongs to the key
+	StateUnproven    = "unproven"     // a share, but too few to tell whether it is right
+	StateWrong       = "wrong"        // a share that does not belong to the key
+	StateRepeated    = "repeated"     // the same share as another vault
+	StateUndecodable = "undecodable"  // something that is not a share
+	StateAbsent      = "absent"       // no such key
+	StateDeleted     = "deleted"      // deleted, reserved until it expires
+	StateDenied      = "denied"       // held, but this measurement may not read it
+	StateNoAnswer    = "no_answer"    // no answer about the key
+	StateOtherPolicy = "other_policy" // held under a policy the key in use no longer has
+	StateStale       = "stale"        // written with a policy that changed meanwhile, and not discarded
 )
 
 // MemberRead is what one vault answered for a key. It never holds a value
@@ -352,6 +354,69 @@ func readBackNew(ctx context.Context, log *zap.Logger, dst Config, handle, keyHe
 		return err
 	}
 	return readBack(ctx, log, dst, opts, handle, keyHex, true)
+}
+
+// checkSamePolicy requires newHandle, found already created by an earlier
+// attempt, to carry the policy oldHandle has now. A change of policy since then
+// (a retired image, or a new one approved) is not on it, and moving to it would
+// undo that change.
+func checkSamePolicy(ctx context.Context, src, dst Config, oldHandle, newHandle string, imageDigest, appID []byte) error {
+	digest := func(c Config, handle string) (string, error) {
+		opts, err := optsFor(ctx, c, imageDigest, appID)
+		if err != nil {
+			return "", err
+		}
+		_, states, err := readSource(ctx, c, opts, handle, "")
+		if err != nil {
+			return "", err
+		}
+		return states[0].Digest, nil
+	}
+	if len(src.Gone) > 0 {
+		left, _, err := splitGone(src)
+		if err != nil {
+			return err
+		}
+		src = left
+	}
+	was, err := digest(dst, newHandle)
+	if err != nil {
+		return err
+	}
+	now, err := digest(src, oldHandle)
+	if err != nil {
+		return err
+	}
+	if was == now {
+		return nil
+	}
+	e := &ReadBackError{Handle: newHandle, GivenUp: true}
+	for _, ep := range dst.Endpoints {
+		e.Members = append(e.Members, MemberRead{ep, StateOtherPolicy})
+	}
+	return e
+}
+
+// LostIn returns what err itself shows about the generation a renewal failed
+// on. known is false when it says nothing and the vaults must be asked. A
+// generation written with a policy that changed meanwhile is lost for good,
+// and must not be read: the vaults that still hold it may yet discard it.
+func LostIn(err error) (members []MemberRead, known bool) {
+	var stale *StaleGenerationError
+	if errors.As(err, &stale) {
+		for _, ep := range stale.Members {
+			members = append(members, MemberRead{ep, StateStale})
+		}
+		return members, true
+	}
+	var rb *ReadBackError
+	if errors.As(err, &rb) {
+		if rb.GivenUp {
+			return rb.Members, true
+		}
+		return nil, true
+	}
+	return nil, false
 }
 
 // GenerationLost asks every vault of cfg about handle, a generation meant to

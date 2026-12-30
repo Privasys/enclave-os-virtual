@@ -45,7 +45,7 @@ func TestEntryPointsRefuseBadNames(t *testing.T) {
 	if m.Exists(bad) || m.IsOpen(bad) {
 		t.Error("Exists or IsOpen answered true")
 	}
-	if _, err := m.Create(bad, "", "k", false); err == nil {
+	if _, err := m.Create(bad, "", "k", false, true); err == nil {
 		t.Error("Create")
 	}
 	if _, err := m.OpenSnapshot(bad, "k"); err == nil {

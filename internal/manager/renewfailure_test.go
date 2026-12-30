@@ -3,6 +3,7 @@ package manager
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/Privasys/enclave-os-virtual/internal/bootstrap"
@@ -20,9 +21,13 @@ func TestRenewFailureOutcome(t *testing.T) {
 		{"k/v3", "retry", gone},
 		{"k/v2", "retry", errors.New("a vault did not answer")},
 	} {
-		got := renewFailure(tc.handle, tc.err)
-		if got["generation_outcome"] != tc.want || got["generation"] != tc.handle || got["error"] == "" {
+		code, got := renewFailure(tc.handle, tc.err)
+		if code != http.StatusBadGateway || got["generation_outcome"] != tc.want || got["generation"] != tc.handle || got["error"] == "" {
 			t.Errorf("%s: %v", tc.handle, got)
 		}
+	}
+	code, got := renewFailure("k/v2", fmt.Errorf("renew: %w", bootstrap.ErrDataKeyBusy))
+	if _, has := got["generation_outcome"]; has || code != http.StatusConflict {
+		t.Errorf("busy: %d %v", code, got)
 	}
 }

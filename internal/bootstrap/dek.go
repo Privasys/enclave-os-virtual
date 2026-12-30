@@ -208,7 +208,18 @@ func firstBootDEK(ctx context.Context, log *zap.Logger, cfg Config, token string
 	if err := checkAttestationServer(dk.AttestationServer); err != nil {
 		return "", fmt.Errorf("dek: redeem payload: %w", err)
 	}
+	// An earlier first boot may have left the key. The disk is about to be
+	// formatted under it, and nothing would test it, so its shares must prove
+	// it.
+	proven := true
 	dek, origin, _, err := vaultkey.ResolveOrProvision(ctx, log, vaultkey.Config{
+		OnRead: func(m vaultkey.Margin, err error) {
+			reportDataKeyRead(m, err)
+			var byCount bool
+			if proven, byCount = m.Proven(); proven && !byCount {
+				fmt.Fprintf(os.Stderr, "manager-bootstrap: this group has no more vaults than its threshold: their shares cannot prove each other\n")
+			}
+		},
 		Endpoints:            dk.Endpoints,
 		Threshold:            dk.Threshold,
 		MrenclaveHex:         dk.Mrenclave,
@@ -219,6 +230,9 @@ func firstBootDEK(ctx context.Context, log *zap.Logger, cfg Config, token string
 	}, dk.Handle, dk.Grant, nil, appID)
 	if err != nil {
 		return "", fmt.Errorf("dek: provision: %w", err)
+	}
+	if !proven {
+		return "", errors.New("dek: too few vaults answered to prove the key of a disk that is not formatted yet; nothing was written, boot again when every vault answers")
 	}
 
 	// Park the registration payload for the post-mount persist run, and the

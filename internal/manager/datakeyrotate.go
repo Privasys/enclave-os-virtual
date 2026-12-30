@@ -68,6 +68,10 @@ func (s *Server) handleRotateDataKey(w http.ResponseWriter, r *http.Request) {
 	}
 	before, _ := bootstrap.DataKeyConstellation(r.Context(), device)
 	if err := bootstrap.RotateDataDEK(r.Context(), s.log, bootstrap.Config{}, device, &bundle); err != nil {
+		if errors.Is(err, bootstrap.ErrDataKeyBusy) {
+			s.jsonError(w, http.StatusConflict, err.Error())
+			return
+		}
 		s.recordStale(err)
 		s.log.Error("data-key rotation failed", zap.Error(err))
 		s.jsonError(w, http.StatusBadGateway, err.Error())
@@ -103,14 +107,18 @@ func (s *Server) renewConfig() bootstrap.Config {
 
 // renewFailure is the answer to a renewal that failed. generation_outcome
 // tells the control plane which generation to name next: "given_up", a later
-// one; "retry", the same one again.
-func renewFailure(handle string, err error) map[string]string {
+// one; "retry", the same one again. A call refused because another one is
+// running says nothing about a generation, so it carries no outcome.
+func renewFailure(handle string, err error) (int, map[string]string) {
+	if errors.Is(err, bootstrap.ErrDataKeyBusy) {
+		return http.StatusConflict, map[string]string{"error": err.Error()}
+	}
 	outcome := "retry"
 	var gone *bootstrap.GivenUpError
 	if errors.As(err, &gone) && gone.Handle == handle {
 		outcome = "given_up"
 	}
-	return map[string]string{"error": err.Error(), "generation": handle, "generation_outcome": outcome}
+	return http.StatusBadGateway, map[string]string{"error": err.Error(), "generation": handle, "generation_outcome": outcome}
 }
 
 func (s *Server) handleRenewDataKey(w http.ResponseWriter, r *http.Request) {
@@ -138,7 +146,8 @@ func (s *Server) handleRenewDataKey(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.recordStale(err)
 		s.log.Error("data-key renewal failed", zap.Error(err))
-		s.writeJSON(w, http.StatusBadGateway, renewFailure(bundle.Handle, err))
+		code, body := renewFailure(bundle.Handle, err)
+		s.writeJSON(w, code, body)
 		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"device": device, "from": from, "to": to, "renewed": from != to})

@@ -668,8 +668,8 @@ func resolveOrProvision(ctx context.Context, log *zap.Logger, cfg Config, handle
 	if renewal == nil {
 		// Nothing is stored under this key yet, so a threshold of the vaults
 		// is enough, as it was for the create; a wrong share is not. On a
-		// failure the key stays where it is: the next load rebuilds it, or
-		// fails the same way. A renewal or a rotation reads back itself, from
+		// failure the key stays where it is: the next load rebuilds it, and
+		// formats nothing under it unless its shares prove it (Margin.Proven). A renewal or a rotation reads back itself, from
 		// every vault, after its last step that may discard (readBackNew).
 		if err := readBack(ctx, log, cfg, opts, handle, keyHex, false); err != nil {
 			return "", "", false, err

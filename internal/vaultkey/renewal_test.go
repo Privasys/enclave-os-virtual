@@ -45,6 +45,21 @@ type fakeVault struct {
 	exports         int // ExportKey calls answered
 }
 
+func (v *fakeVault) setPolicy(handle string, p json.RawMessage) {
+	if v.policies == nil {
+		v.policies, v.versions = map[string]json.RawMessage{}, map[string]uint32{}
+	}
+	v.policies[handle] = p
+	v.versions[handle] = max(v.versions[handle], 1)
+}
+
+// drop makes the vault hold nothing for handle.
+func (v *fakeVault) drop(handle string) {
+	delete(v.created, handle)
+	delete(v.policies, handle)
+	delete(v.shares, handle)
+}
+
 type fakeConn struct{ v *fakeVault }
 
 func (c fakeConn) ExportKey(_ context.Context, handle string) ([]byte, error) {
@@ -71,6 +86,11 @@ func (c fakeConn) CreateKeyRenewal(_ context.Context, handle string, m []byte, _
 	}
 	c.v.created[handle] = &r
 	c.v.shares[handle] = m
+	p := r.Policy
+	if p == nil {
+		p = c.v.policies[r.Predecessor]
+	}
+	c.v.setPolicy(handle, p)
 	return 1, nil
 }
 func (c fakeConn) GetPolicyRaw(_ context.Context, handle string) (json.RawMessage, uint32, error) {
@@ -346,6 +366,9 @@ func seed(t *testing.T, handle string, key []byte, vs ...*fakeVault) {
 	for i, v := range vs {
 		v.created[handle] = &vault.Renewal{}
 		v.shares[handle] = encodeShare(gen, shares[i])
+		if _, ok := v.policies[handle]; !ok {
+			v.setPolicy(handle, json.RawMessage(policy))
+		}
 	}
 }
 
@@ -382,7 +405,7 @@ func TestRetireInPlaceDeletesOnEveryVault(t *testing.T) {
 
 func TestRetireSkipsWhenAVaultLacksTheSuccessor(t *testing.T) {
 	vs, c := inPlace(t)
-	delete(vs["b"].created, "k/v2") // b does not confirm it
+	vs["b"].drop("k/v2") // b does not confirm it
 	if err := RetirePredecessor(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", nil, nil); !errors.Is(err, ErrNotRetired) || !noneDeleted(vs) {
 		t.Fatalf("err = %v", err)
 	}

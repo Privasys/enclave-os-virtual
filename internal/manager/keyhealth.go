@@ -27,9 +27,15 @@ func (s *Server) handleKeyHealth(w http.ResponseWriter, r *http.Request) {
 		s.jsonError(w, http.StatusServiceUnavailable, "the list of given-up key generations on /data could not be read")
 		return
 	}
+	leftovers, err := s.cfg.GivenUp.Leftovers(r.Context(), findDataDevice)
+	if err != nil {
+		s.log.Error("given-up key generations not shown: the /data header could not be read", zap.Error(err))
+		s.jsonError(w, http.StatusServiceUnavailable, "the /data header could not be read to check the list of given-up key generations")
+		return
+	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"stale_key_generations": s.cfg.StaleKeys.Views(),
-		"given_up_generations":  s.cfg.GivenUp.List(),
+		"given_up_generations":  leftovers,
 	})
 }
 

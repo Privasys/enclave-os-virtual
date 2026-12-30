@@ -293,17 +293,17 @@ func TestGenerationLost(t *testing.T) {
 		{"complete", func(map[string]*fakeVault) {}, ""},
 		{"absent everywhere", func(vs map[string]*fakeVault) {
 			for _, v := range vs {
-				delete(v.created, "k/v2")
+				v.drop("k/v2")
 			}
 		}, ""},
-		{"on some only", func(vs map[string]*fakeVault) { delete(vs["b:1"].created, "k/v2") }, "a:1 unproven, b:1 absent, c:1 unproven"},
+		{"on some only", func(vs map[string]*fakeVault) { vs["b:1"].drop("k/v2") }, "a:1 unproven, b:1 absent, c:1 unproven"},
 		{"deleted somewhere", func(vs map[string]*fakeVault) {
 			vs["a:1"].tombstones, vs["a:1"].deleted = true, map[string]bool{"k/v2": true}
 		}, "a:1 deleted, b:1 unproven, c:1 unproven"},
 		{"a vault away", func(vs map[string]*fakeVault) { delete(vs, "c:1") }, ""},
 		{"a vault away, another without it", func(vs map[string]*fakeVault) {
 			delete(vs, "c:1")
-			delete(vs["b:1"].created, "k/v2")
+			vs["b:1"].drop("k/v2")
 		}, "a:1 unproven, b:1 absent, c:1 no_answer"},
 		{"a wrong share", func(vs map[string]*fakeVault) {
 			vs["b:1"].shares["k/v2"] = damaged(bytes.Clone(vs["b:1"].shares["k/v2"]))
@@ -335,6 +335,73 @@ func TestARetryReportsADamagedGeneration(t *testing.T) {
 		var rb *ReadBackError
 		if !errors.As(err, &rb) || !rb.GivenUp || !strings.Contains(describe(rb.Members), which+" wrong") {
 			t.Fatalf("%s: %v", which, err)
+		}
+	}
+}
+
+// A first creation left one damaged share, and later one good vault is away:
+// the two shares left give one key, a wrong one, and nothing shows it. Such a
+// key must not count as proven, or a new volume would be formatted under it.
+func TestTwoSharesOneWrongIsNotProven(t *testing.T) {
+	vs := three()
+	deaf(t, vs, "c:1", damaged)
+	c := cfgOf("a:1", "b:1", "c:1")
+	proven, read := true, false
+	c.OnRead = func(m Margin, _ error) { proven, _ = m.Proven(); read = true }
+	if _, _, _, err := ResolveOrProvision(context.Background(), zap.NewNop(), c, "k/v9", "g", nil, nil); err == nil {
+		t.Fatal("the first creation passed its read-back")
+	}
+	delete(vs, "a:1")
+	key, _, existed, err := ResolveOrProvision(context.Background(), zap.NewNop(), c, "k/v9", "g", nil, nil)
+	if err != nil || key == "" || !existed {
+		t.Fatalf("the scenario no longer happens: %v", err)
+	}
+	if !read || proven {
+		t.Fatal("a wrong key was called proven")
+	}
+}
+
+func TestProven(t *testing.T) {
+	for _, tc := range []struct {
+		states      string
+		ok, byCount bool
+	}{
+		{"ok ok ok", true, true},
+		{"ok ok absent", true, true},
+		{"unproven unproven no_answer", false, false},
+		{"unproven unproven wrong", false, false},
+		{"unproven unproven", true, false},
+		{"unproven repeated", false, false},
+		{"absent absent", false, false},
+	} {
+		m := Margin{Threshold: 2}
+		for _, s := range strings.Fields(tc.states) {
+			m.Reads = append(m.Reads, MemberRead{State: s})
+		}
+		m.Members = len(m.Reads)
+		if ok, n := m.Proven(); ok != tc.ok || n != tc.byCount {
+			t.Errorf("%s: %v %v", tc.states, ok, n)
+		}
+	}
+}
+
+// A retry that finds the generation complete, but with the policy of before a
+// change on the old one, gives it up: adopting it would undo the change.
+func TestARetryNeverAdoptsAnOlderPolicy(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		vs := three()
+		fleet(t, vs)
+		seed(t, "k/v2", material, vs["a:1"], vs["b:1"], vs["c:1"])
+		if changed {
+			for _, v := range vs {
+				v.policies["k/v1"] = []byte(strings.Replace(policy, `"kept":true`, `"kept":false`, 1))
+			}
+		}
+		c := cfgOf("a:1", "b:1", "c:1")
+		_, _, _, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", "g", material, nil, nil, false)
+		var rb *ReadBackError
+		if changed != (err != nil) || (changed && (!errors.As(err, &rb) || !rb.GivenUp || rb.Members[0].State != StateOtherPolicy)) {
+			t.Fatalf("changed %v: %v", changed, err)
 		}
 	}
 }

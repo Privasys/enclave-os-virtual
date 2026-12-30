@@ -43,6 +43,24 @@ func (m Margin) Every() bool {
 	return len(m.Reads) > 0 && len(m.Reads) == m.Members
 }
 
+// Proven reports whether these answers alone show that the key they gave is the
+// right one: no share is unproven. Nothing may be formatted under any other
+// key. A group with no more members than its threshold can never show it by
+// count, so every member giving its share is accepted there (byCount false).
+func (m Margin) Proven() (ok, byCount bool) {
+	n := map[string]int{}
+	for _, r := range m.Reads {
+		n[r.State]++
+	}
+	switch {
+	case n[StateUnproven] == 0 && n[StateOK] >= m.Threshold:
+		return true, true
+	case m.Members <= m.Threshold && n[StateUnproven] == m.Members:
+		return true, false
+	}
+	return false, false
+}
+
 // RebuildVolumeKey reconstructs a volume DEK from its group, export only: it
 // never creates a key, whatever the vaults answer. It returns the key and the
 // margin seen: how many members gave a share of the key, and each answer.

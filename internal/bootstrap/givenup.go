@@ -13,6 +13,7 @@ package bootstrap
 // the list on GET /api/v1/key-health, for a retire or a revoke to cover it.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
@@ -117,6 +119,105 @@ func (s *GivenUpStore) add(e GivenUpGeneration) error {
 		return err
 	}
 	s.entries = next
+	return nil
+}
+
+// remove takes handle off the list: the header names it now, so it is the
+// live key and nothing may retire or revoke it as a leftover.
+func (s *GivenUpStore) remove(handle string) error {
+	if !s.has(handle) {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := slices.DeleteFunc(slices.Clone(s.entries), func(o GivenUpGeneration) bool { return o.Handle == handle })
+	raw, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	if err := writeSynced(s.path, raw); err != nil {
+		return err
+	}
+	s.entries = next
+	return nil
+}
+
+// Leftovers is List without the generation the header of device names. The
+// list never holds it (one key operation at a time, and remove); this makes
+// sure the live key is never shown as one to revoke. An unreadable header is
+// an error while anything is listed.
+func (s *GivenUpStore) Leftovers(ctx context.Context, device func() (string, error)) ([]GivenUpGeneration, error) {
+	list := s.List()
+	if len(list) == 0 {
+		return list, nil
+	}
+	dev, err := device()
+	if err != nil {
+		return nil, err
+	}
+	loc, err := exportLocator(ctx, dev)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(list, func(e GivenUpGeneration) bool { return e.Handle == loc.Handle }), nil
+}
+
+// ErrDataKeyBusy refuses a renewal or a rotation of the /data key while
+// another one runs.
+var ErrDataKeyBusy = errors.New("another operation on the /data key is running; nothing was done, try again when it has finished")
+
+// dataKeyLock is held for a whole renewal or rotation. A second one beside it
+// would see a generation half made and take it for a lost one. Tests move it.
+var dataKeyLock = "/run/enclave/data-key.lock"
+
+// lockDataKey takes the lock, or answers ErrDataKeyBusy at once. A file lock,
+// so that the manager-bootstrap command is kept out too; the kernel drops it
+// with the process.
+func lockDataKey() (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(dataKeyLock), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(dataKeyLock, os.O_CREATE|os.O_RDWR|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrDataKeyBusy
+		}
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
+// testMemory is what must be free before a key is tested on the header: the
+// test itself takes 1 GB, and running out of memory would stop some other
+// process.
+const testMemory = 2 << 20 // KiB
+
+// readMemInfo is the kernel's memory report; tests replace it.
+var readMemInfo = func() ([]byte, error) { return os.ReadFile("/proc/meminfo") }
+
+// readyToMove checks, before a new key generation is created, that the current
+// key opens the header and that there is memory to test the new one too.
+func readyToMove(ctx context.Context, device, currentHex string) error {
+	raw, err := readMemInfo()
+	if err != nil {
+		return err
+	}
+	free := -1
+	for _, l := range strings.Split(string(raw), "\n") {
+		if f := strings.Fields(l); len(f) >= 2 && f[0] == "MemAvailable:" {
+			free, _ = strconv.Atoi(f[1])
+		}
+	}
+	if free < testMemory {
+		return fmt.Errorf("%d KiB of memory available, %d needed to test a key on the header; nothing was created", free, testMemory)
+	}
+	if err := luksTestKey(ctx, device, currentHex); err != nil {
+		return fmt.Errorf("the current key does not open %s; nothing was created: %w", device, err)
+	}
 	return nil
 }
 
@@ -217,7 +318,7 @@ func allowSkips(s *GivenUpStore, skipped []string, evidence evidenceFunc) error 
 }
 
 // settle decides what a failed renewal to handle leaves: a *GivenUpError only
-// when the vaults show the generation is lost AND that is on the disk;
+// when evidence shows the generation is lost AND that is on the disk;
 // otherwise err, and the same generation is tried again.
 func settle(s *GivenUpStore, handle string, err error, evidence evidenceFunc) error {
 	e := evidence(handle)

@@ -258,7 +258,12 @@ func hasExt4Magic(head []byte) bool {
 // is absent, Create refuses rather than mkfs'ing a fresh empty volume — that
 // would silently mask data loss. Pass false on a first deploy (key freshly
 // created), where a fresh volume is correct.
-func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeInfo, error) {
+//
+// keyProven=false means nothing yet shows that key is the right one (too few
+// vaults answered to compare their shares). It may open a volume that has a
+// header, which then proves it; it never formats one, since nothing would test
+// the key and the volume could be lost with it.
+func (m *Manager) Create(name, size, key string, expectExisting, keyProven bool) (*VolumeInfo, error) {
 	if err := ValidName(name); err != nil {
 		return nil, err
 	}
@@ -308,6 +313,9 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 				zap.String("container", name), zap.String("lv", lvName))
 			return nil, fmt.Errorf("volume: %q expects existing data (key reconstructed) but LV %s is absent — refusing to create an empty volume that would mask data loss", name, lvName)
 		}
+		if !keyProven && key != "" {
+			return nil, m.refuseUnproven(name)
+		}
 		if err := run("lvcreate", "-L", size, "-n", lvName, "--addtag", markReserved, VGName, "-y"); err != nil {
 			// The pool may simply not have grown into a disk the cloud-ops
 			// agent already resized: rescan the PV's device and pvresize,
@@ -348,6 +356,9 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 		m.log.Error("an encrypted volume already exists under this name and the key was generated just now — refusing to open or reuse it",
 			zap.String("container", name), zap.String("lv", lvName))
 		return nil, fmt.Errorf("volume: %q already has an encrypted volume, and a freshly generated key cannot be its key; the volume is left as it is (delete it via the volumes API to discard it)", name)
+	}
+	if !lvFormatted && !keyProven && keyOrigin != "generated" {
+		return nil, m.refuseUnproven(name)
 	}
 	if lvExisted && !lvFormatted {
 		m.log.Warn("LV exists and is marked as never formatted (reserved, or a previous create was interrupted before luksFormat) — formatting it now",

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"go.uber.org/zap"
+
 	"github.com/Privasys/enclave-os-virtual/internal/oids"
 	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
 )
@@ -14,6 +16,10 @@ type volumeKey struct {
 	key           string
 	origin        string
 	reconstructed bool
+	// proven: the key was made just now and read back, opened the volume
+	// before this load, or enough vaults gave agreeing shares. Only such a key
+	// may format a volume.
+	proven bool
 	// exportableCfg is set when the key came from the vaults: OID 6.2 is read
 	// for it once the load is recorded, off the lock (refreshKeyExportable).
 	exportableCfg                    *vaultkey.Config
@@ -68,6 +74,7 @@ func (l *Launcher) resolveVolumeKey(ctx context.Context, req LoadRequest, digest
 	// A replacing load rebuilt and tested this key against the open volume
 	// before the running app was stopped (PrepareReplace): use that very
 	// key, so nothing changes between the check and its use.
+	proven := true
 	keyHex, origin, reconstructed := req.preparedKey, "vault:"+req.KeyHandle, true
 	if keyHex == "" {
 		vctx, vcancel := context.WithTimeout(ctx, vaultCallTimeout)
@@ -87,7 +94,14 @@ func (l *Launcher) resolveVolumeKey(ctx context.Context, req LoadRequest, digest
 			// Shares that disagree: the volume tells which key is the right
 			// one. What each vault answered goes to the status either way.
 			TestKey: func(k string) error { return testVolumeKeyFn(l, req.Name, k) },
-			OnRead:  func(m vaultkey.Margin, err error) { l.noteMargin(req.Name, req.KeyHandle, m, err) },
+			OnRead: func(m vaultkey.Margin, err error) {
+				l.noteMargin(req.Name, req.KeyHandle, m, err)
+				var byCount bool
+				if proven, byCount = m.Proven(); proven && !byCount {
+					l.log.Warn("this group has no more vaults than its threshold: their shares cannot prove each other",
+						zap.String("container", req.Name), zap.String("handle", req.KeyHandle))
+				}
+			},
 			// Secure the LV BEFORE the DEK is created, so the two commit in an
 			// order we can recover from. A key created for a volume that then
 			// cannot be allocated (an exhausted pool is the common case) is
@@ -110,7 +124,7 @@ func (l *Launcher) resolveVolumeKey(ctx context.Context, req LoadRequest, digest
 			return vk, fmt.Errorf("launcher: vault volume key: %w", err)
 		}
 	}
-	vk.key, vk.origin, vk.reconstructed = keyHex, origin, reconstructed
+	vk.key, vk.origin, vk.reconstructed, vk.proven = keyHex, origin, reconstructed, proven
 	// OID 6.2: whether a person may export this key, read from its policy for
 	// this very handle. Read after the load, off the lock
 	// (refreshKeyExportable); left out until then, and if the read fails:

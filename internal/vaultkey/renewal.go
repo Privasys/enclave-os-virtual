@@ -239,6 +239,12 @@ func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, new
 	if err := readBackNew(ctx, log, dst, newHandle, hex.EncodeToString(material), imageDigest, appID); err != nil {
 		return "", "", NarrowResult{}, err
 	}
+	// The narrowed policy differs on purpose.
+	if existed && !narrowed {
+		if err := checkSamePolicy(ctx, src, dst, oldHandle, newHandle, imageDigest, appID); err != nil {
+			return "", "", NarrowResult{}, err
+		}
+	}
 	if narrowed && existed {
 		return hexKey, origin, NarrowResult{Reason: "the new generation already existed"}, nil
 	}

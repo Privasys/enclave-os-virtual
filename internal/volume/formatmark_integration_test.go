@@ -5,6 +5,7 @@ package volume
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -100,7 +101,7 @@ func (e *guardEnv) mark(name string) mark {
 // made creates a complete volume holding one file, and detaches it.
 func (e *guardEnv) made(name string) {
 	e.t.Helper()
-	vi, err := e.m.Create(name, "128M", guardKey, false)
+	vi, err := e.m.Create(name, "128M", guardKey, false, true)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -119,7 +120,7 @@ func (e *guardEnv) made(name string) {
 
 func (e *guardEnv) kept(name string) {
 	e.t.Helper()
-	vi, err := e.m.Create(name, "128M", guardKey, true)
+	vi, err := e.m.Create(name, "128M", guardKey, true, true)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -154,7 +155,7 @@ func (e *guardEnv) refused(name, why string) {
 	e.t.Helper()
 	before := devSum(e.t, e.lv(name))
 	for _, expectExisting := range []bool{true, false} {
-		_, err := e.m.Create(name, "128M", guardKey, expectExisting)
+		_, err := e.m.Create(name, "128M", guardKey, expectExisting, true)
 		e.detach(name)
 		if err == nil || !strings.Contains(err.Error(), why) {
 			e.t.Fatalf("expectExisting %v: %v", expectExisting, err)
@@ -174,7 +175,7 @@ func TestFormatGuardKeepsData(t *testing.T) {
 	e.kept("app")
 
 	t.Run("key rebuilt, volume gone", func(t *testing.T) {
-		if _, err := e.m.Create("gone", "64M", guardKey, true); err == nil || e.m.Exists("gone") {
+		if _, err := e.m.Create("gone", "64M", guardKey, true, true); err == nil || e.m.Exists("gone") {
 			t.Fatalf("a new volume was made over missing data: %v", err)
 		}
 	})
@@ -224,7 +225,7 @@ func TestFormatGuardReadErrors(t *testing.T) {
 	readStart = func(string) error { return read("/dev/mapper/eovbad") }
 	before := devSum(t, e.lv("app"))
 	for _, expectExisting := range []bool{true, false} {
-		if _, err := e.m.Create("app", "128M", guardKey, expectExisting); err == nil || !strings.Contains(err.Error(), "cannot be read") {
+		if _, err := e.m.Create("app", "128M", guardKey, expectExisting, true); err == nil || !strings.Contains(err.Error(), "cannot be read") {
 			t.Fatalf("an unreadable header: %v", err)
 		}
 	}
@@ -241,6 +242,32 @@ func TestFormatGuardReadErrors(t *testing.T) {
 }
 
 // Every step a crash can stop at is finished by the next attempt.
+// A volume with no data yet is not prepared under an unproven key, and stays as
+// it was for the next attempt. Once it has a header, such a key may open it.
+func TestFormatGuardNeedsAProvenKey(t *testing.T) {
+	e := newGuardEnv(t)
+	if _, err := e.m.Create("none", "64M", guardKey, false, false); !errors.Is(err, ErrKeyUnproven) || e.m.Exists("none") {
+		t.Fatalf("no volume: %v", err)
+	}
+	if err := e.m.Reserve("app", "128M"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.detach("app") })
+	if _, err := e.m.Create("app", "128M", guardKey, true, false); !errors.Is(err, ErrKeyUnproven) || e.mark("app") != markIsReserved {
+		t.Fatalf("reserved volume: %v", err)
+	}
+	if h, err := probeHeader(e.lv("app")); err != nil || h != headerAbsent {
+		t.Fatalf("a header was written: %v %v", h, err)
+	}
+	if _, err := e.m.Create("app", "128M", guardKey, true, true); err != nil {
+		t.Fatalf("proven key: %v", err)
+	}
+	e.detach("app")
+	if _, err := e.m.Create("app", "128M", guardKey, true, false); err != nil {
+		t.Fatalf("an unproven key that opens the header: %v", err)
+	}
+}
+
 func TestFormatGuardFinishesACreate(t *testing.T) {
 	e := newGuardEnv(t)
 	format := func(name string) {
@@ -272,7 +299,7 @@ func TestFormatGuardFinishesACreate(t *testing.T) {
 				t.Fatalf("mark %v", got)
 			}
 			// The key was created before the crash, so it is rebuilt now.
-			vi, err := e.m.Create(c.name, "64M", guardKey, true)
+			vi, err := e.m.Create(c.name, "64M", guardKey, true, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -296,8 +323,8 @@ func TestFormatGuardFinishesACreate(t *testing.T) {
 		}
 		old := luksFormatArgs
 		luksFormatArgs = []string{"--no-such-option"}
-		_, err := e.m.Create("keep", "64M", guardKey, true)
-		_, err2 := e.m.Create("fresh", "64M", guardKey, false)
+		_, err := e.m.Create("keep", "64M", guardKey, true, true)
+		_, err2 := e.m.Create("fresh", "64M", guardKey, false, true)
 		luksFormatArgs = old
 		if err == nil || !e.m.Exists("keep") || e.mark("keep") != markIsReserved {
 			t.Fatalf("err %v, exists %v", err, e.m.Exists("keep"))
