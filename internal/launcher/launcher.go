@@ -1375,7 +1375,7 @@ func (l *Launcher) ReloadCA(certPEM, keyPEM []byte) error {
 	// Reload Caddy so it picks up the new CA.
 	if l.caddyClient != nil {
 		if err := l.caddyClient.ReloadForce(); err != nil {
-			l.log.Warn("failed to reload Caddy after CA update (will use new CA on next route change)",
+			l.log.Warn("failed to reload Caddy after CA update (tried again in the background)",
 				zap.Error(err),
 			)
 		}

@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -125,6 +126,22 @@ type Client struct {
 	mu       sync.Mutex
 	routes   map[string]route // hostname → route
 	fallback string           // catch-all upstream ("" = no fallback); see SetFallback
+
+	// unapplied: the last push failed, so Caddy may serve an older
+	// configuration. unappliedForce: a failed push was a forced one.
+	// retrying: keepPushing runs.
+	unapplied, unappliedForce, retrying bool
+	waits                               pushWaits
+}
+
+// pushWaits are the times of a push. Tests shorten them.
+type pushWaits struct {
+	// ready is how long a caller's push waits for the admin API.
+	ready time.Duration
+	// again is the wait before a failed push is tried again in the
+	// background, and rejected the wait after Caddy answered and refused the
+	// configuration: each try makes it build everything again.
+	again, rejected time.Duration
 }
 
 // NewClient creates a new Caddy admin API client.
@@ -153,6 +170,7 @@ func NewClient(cfg Config, log *zap.Logger) *Client {
 		log:    log.Named("caddy"),
 		client: httpClient,
 		routes: make(map[string]route),
+		waits:  pushWaits{ready: 30 * time.Second, again: time.Second, rejected: 30 * time.Second},
 	}
 }
 
@@ -410,6 +428,11 @@ func (c *Client) ReloadForce() error {
 // the manager (it self-heals on the systemd restart, but with a multi-
 // second gap that flakes e2e runs and drops runtime-status pushes). A
 // non-200 response is a real config error and is returned immediately.
+//
+// A push that failed is reported to the caller and is not forgotten: a
+// restarted Caddy resumes its last saved configuration, which can hold the
+// route of an app that is gone. keepPushing sends the current configuration
+// until Caddy accepts it.
 func (c *Client) reload(force bool) error {
 	// A zero-value Client has no HTTP client; refuse rather than panic, so a
 	// mis-wired caller degrades to "config not pushed" instead of taking the
@@ -417,6 +440,64 @@ func (c *Client) reload(force bool) error {
 	if c == nil || c.client == nil {
 		return fmt.Errorf("caddy: client is not initialised (use NewClient)")
 	}
+	// A forced push that failed is still owed: an unforced one could be
+	// skipped as unchanged.
+	force = force || c.unappliedForce
+	err := c.push(context.Background(), force, c.waits.ready)
+	c.unapplied, c.unappliedForce = err != nil, err != nil && force
+	if c.unapplied && !c.retrying {
+		c.retrying = true
+		go c.keepPushing()
+	}
+	return err
+}
+
+// errRejected: Caddy answered and did not take the configuration.
+var errRejected = errors.New("caddy: configuration refused")
+
+// keepPushing sends the current configuration until Caddy accepts it, from
+// here or from a caller's own push. c.mu is held for one try at a time, never
+// between two: the order of pushes stays the order of changes.
+func (c *Client) keepPushing() {
+	wait := c.waits.again
+	for attempt := 1; ; attempt++ {
+		time.Sleep(wait)
+		done, err := c.pushAgain()
+		if done {
+			return
+		}
+		wait = c.waits.again
+		rejected := errors.Is(err, errRejected)
+		if rejected {
+			wait = c.waits.rejected
+		}
+		if attempt == 1 || attempt%60 == 0 || rejected {
+			c.log.Error("Caddy may serve an older configuration: it has not taken the current one, trying again",
+				zap.Int("attempt", attempt), zap.Error(err))
+		}
+	}
+}
+
+// pushAgain is one try of keepPushing.
+func (c *Client) pushAgain() (done bool, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.unapplied {
+		ctx, cancel := context.WithTimeout(context.Background(), c.waits.ready)
+		defer cancel()
+		if err := c.push(ctx, c.unappliedForce, 0); err != nil {
+			return false, err
+		}
+		c.unapplied, c.unappliedForce = false, false
+		c.log.Info("Caddy has the current configuration again")
+	}
+	c.retrying = false
+	return true, nil
+}
+
+// push posts the current configuration, and tries again for up to window
+// while the admin API cannot be reached. Must be called with c.mu held.
+func (c *Client) push(ctx context.Context, force bool, window time.Duration) error {
 	cfg := c.buildConfig()
 
 	body, err := json.Marshal(cfg)
@@ -426,14 +507,11 @@ func (c *Client) reload(force bool) error {
 
 	url := c.adminURL("/load")
 
-	const (
-		adminReadyTimeout = 30 * time.Second
-		retryInterval     = 500 * time.Millisecond
-	)
-	deadline := time.Now().Add(adminReadyTimeout)
+	const retryInterval = 500 * time.Millisecond
+	deadline := time.Now().Add(window)
 
 	for attempt := 1; ; attempt++ {
-		req, rerr := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if rerr != nil {
 			return fmt.Errorf("caddy: build /load request: %w", rerr)
 		}
@@ -455,13 +533,13 @@ func (c *Client) reload(force bool) error {
 				time.Sleep(retryInterval)
 				continue
 			}
-			return fmt.Errorf("caddy: failed to POST /load after %s: %w", adminReadyTimeout, err)
+			return fmt.Errorf("caddy: failed to POST /load after %s: %w", window, err)
 		}
 
 		if resp.StatusCode != http.StatusOK {
 			respBody, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			return fmt.Errorf("caddy: /load returned %d: %s", resp.StatusCode, string(respBody))
+			return fmt.Errorf("%w: /load returned %d: %s", errRejected, resp.StatusCode, string(respBody))
 		}
 		resp.Body.Close()
 
