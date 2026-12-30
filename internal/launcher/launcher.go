@@ -2968,7 +2968,11 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		})
 
 	case RotatePhaseRetire:
-		oldDEK, _, _, err := vaultkey.ResolveOrProvision(ctx, l.log, oldCfg, req.OldHandle, "", digest, appID)
+		// Whether the vaults' answers alone show that this is the old key: see
+		// the slot removal below.
+		oldProven := false
+		oldCfg.OnRead = func(m vaultkey.Margin, _ error) { oldProven, _ = m.Proven() }
+		oldDEK, _, _, err := renewResolveFn(ctx, l.log, oldCfg, req.OldHandle, "", digest, appID)
 		if err != nil {
 			return fmt.Errorf("launcher: rotate retire: reconstruct old key: %w", err)
 		}
@@ -2976,9 +2980,14 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 			return fmt.Errorf("launcher: rotate retire: the old key stays on the volume: %w", err)
 		}
 		return locked(func() error {
-			// The phase may be sent again: a slot already gone is done.
-			err := l.volMgr.RemoveKey(req.Name, oldDEK)
+			// The phase may be sent again: a slot already gone is done. But a
+			// key rebuilt from a wrong share opens no slot either, and the old
+			// one would still be there: only a proven key shows it is gone.
+			err := removeVolumeKeyFn(l, req.Name, oldDEK)
 			if errors.Is(err, volume.ErrKeyOpensNothing) {
+				if !oldProven {
+					return fmt.Errorf("launcher: rotate retire: too few vaults answered to prove the old key %s, so its slot may still be on the volume; try again when every vault answers: %w", req.OldHandle, err)
+				}
 				l.log.Info("volume key rotation: old slot already gone", zap.String("name", req.Name), zap.String("old_handle", req.OldHandle))
 			} else if err != nil {
 				return fmt.Errorf("launcher: rotate retire: %w", err)

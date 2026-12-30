@@ -86,11 +86,13 @@ var (
 	renewFn        = vaultkey.Renew
 )
 
-// volumeOpenFn and testVolumeKeyFn reach the volume manager; tests replace
+// volumeOpenFn, removeVolumeKeyFn and testVolumeKeyFn reach the volume
+// manager; tests replace
 // them (the real ones run cryptsetup).
 var (
-	volumeOpenFn    = func(l *Launcher, name string) bool { return l.volMgr != nil && l.volMgr.IsOpen(name) }
-	testVolumeKeyFn = func(l *Launcher, name, key string) error { return l.volMgr.TestKey(name, key) }
+	volumeOpenFn      = func(l *Launcher, name string) bool { return l.volMgr != nil && l.volMgr.IsOpen(name) }
+	removeVolumeKeyFn = func(l *Launcher, name, key string) error { return l.volMgr.RemoveKey(name, key) }
+	testVolumeKeyFn   = func(l *Launcher, name, key string) error { return l.volMgr.TestKey(name, key) }
 )
 
 // refDigest is the manifest digest an image reference pins, or nil.
