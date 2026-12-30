@@ -7,12 +7,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"go.uber.org/zap"
 )
 
 const testEnclaveID = "1efff2ac-fa67-45bd-9fd1-0c9ecbbcb9a4"
@@ -50,6 +53,10 @@ type fakeControlPlane struct {
 	nonce  string
 	answer func(presented issuedLocator) (int, any)
 	quotes int
+	// oldCP does not know a challenge's purpose. asked is the last challenge
+	// request, as sent.
+	oldCP bool
+	asked string
 	// onToken, when set, sees each boot-token request.
 	onToken func(*http.Request)
 }
@@ -57,7 +64,17 @@ type fakeControlPlane struct {
 func (f *fakeControlPlane) serve(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/v1/enclave/boot-challenge":
-		_ = json.NewEncoder(w).Encode(map[string]string{"nonce": f.nonce})
+		raw, _ := io.ReadAll(r.Body)
+		f.asked = string(raw)
+		var req struct {
+			Purpose string `json:"purpose"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		out := map[string]string{"nonce": f.nonce}
+		if req.Purpose != "" && !f.oldCP {
+			out["purpose"] = req.Purpose
+		}
+		_ = json.NewEncoder(w).Encode(out)
 	case "/api/v1/enclave/boot-attestation-token":
 		if f.onToken != nil {
 			f.onToken(r)
@@ -108,6 +125,34 @@ func TestBootTokenForTheIssuedLocator(t *testing.T) {
 	tok, err := FetchBootAttestationToken(context.Background(), Config{}, headerLocator())
 	if err != nil || tok != "bearer" || f.quotes != 1 {
 		t.Fatalf("token %q, err %v, %d quotes", tok, err, f.quotes)
+	}
+}
+
+// A key check names its purpose, and sends no quote to a control plane that
+// does not confirm it. A boot asks as it always did.
+func TestAKeyCheckIsNotABoot(t *testing.T) {
+	tokens := 0
+	f := &fakeControlPlane{t: t, nonce: "n-5", onToken: func(*http.Request) { tokens++ }, answer: func(issuedLocator) (int, any) {
+		return http.StatusOK, map[string]any{"token": "bearer", "locator": testIssued().normalized()}
+	}}
+	withFakeControlPlane(t, f)
+	ctx := context.Background()
+	if tok, err := fetchBootToken(ctx, Config{}, headerLocator(), "", purposeKeyCheck); err != nil || tok != "bearer" || !strings.Contains(f.asked, `"purpose":"key_check"`) {
+		t.Fatalf("token %q, err %v, asked %s", tok, err, f.asked)
+	}
+	if _, err := FetchBootAttestationToken(ctx, Config{}, headerLocator()); err != nil || f.asked != `{"enclave_id":"`+testEnclaveID+`"}` {
+		t.Fatalf("a boot: err %v, asked %s", err, f.asked)
+	}
+	// The real reader of a check, against a control plane without purposes.
+	f.oldCP, f.quotes, tokens = true, 0, 0
+	loc := headerLocator()
+	loc.Threshold = 2
+	_, _, err := readDataKeyFn(ctx, zap.NewNop(), Config{}, loc, nil)
+	if !errors.Is(err, errNoKeyCheckPurpose) || f.quotes != 0 || tokens != 0 {
+		t.Fatalf("err %v, %d quotes made, %d sent", err, f.quotes, tokens)
+	}
+	if _, err := FetchBootAttestationToken(ctx, Config{}, headerLocator()); err != nil {
+		t.Fatalf("a boot with an older control plane: %v", err)
 	}
 }
 

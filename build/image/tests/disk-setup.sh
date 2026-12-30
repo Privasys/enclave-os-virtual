@@ -8,7 +8,7 @@
 set -u
 SRC=$(cd "$(dirname "$0")/../mkosi.extra/usr" && pwd)
 W=$(mktemp -d)
-cp "$SRC/lib/enclave-os/blank-disk.sh" "$SRC/bin/luks-setup" "$SRC/bin/container-volumes-setup" "$W/"
+cp "$SRC/lib/enclave-os/blank-disk.sh" "$SRC/lib/enclave-os/data-key-check.sh" "$SRC/bin/luks-setup" "$SRC/bin/container-volumes-setup" "$W/"
 sed -i 's/\r$//' "$W"/*
 cd "$W" || exit 1
 vgs containers >/dev/null 2>&1 && { echo "a containers group exists, stop"; exit 1; }
@@ -37,6 +37,27 @@ dd if=/dev/zero of=$D bs=1M count=32 conv=notrunc status=none
 S=$(sha256sum <$D); ok "/data: wiped header" "$(ls_run $D)" "refusing to format it"; ok "/data: nothing written" "$(sha256sum <$D)" "$S"
 ok "/data: unreadable" "$(ls_run /dev/mapper/shbad)" "refusing to format it"
 dd if=/dev/zero of=$D bs=1M count=300 status=none; mkfs.ext4 -q $D; ok "/data: another filesystem" "$(ls_run $D)" "refusing to format it"
+# check-only boot: the whole luks-setup, on a read-only copy. The fake
+# poweroff ends the script the way a real one does.
+mkdir -p bin; echo "read_provisioning_secret_retry() { return 1; }" > provisioning-secret.sh; echo '#!/bin/bash
+echo "CALLED $*" >>'$W'/calls; case "$2" in "") ;; *) cryptsetup luksDump "${@: -1}" >/dev/null 2>&1 && echo "CHECKED" ;; esac; exit ${CHECK_RC:-0}' > bin/manager-bootstrap
+echo '#!/bin/bash
+echo "POWEROFF $*" >>'$W'/calls; kill -KILL $PPID' > bin/systemctl; chmod +x bin/*
+echo k | cryptsetup luksFormat --type luks2 --pbkdf pbkdf2 --iter-time 100 --batch-mode --key-file=- $D
+R=$(losetup -r -f --show $W/a.img)
+co_run() { : >calls; sed "s#/usr/lib/enclave-os/#$W/#; s#^LUKS_DIR=.*#LUKS_DIR=$W/run#; s#/dev/disk/by-id/google-data\b#$2#g; s#/usr/sbin/manager-bootstrap#$W/bin/manager-bootstrap#" luks-setup > co-t
+  sed "s#/usr/sbin/manager-bootstrap#$W/bin/manager-bootstrap#; s#^DATA_CHECK_DISKS=.*#DATA_CHECK_DISKS=\"/dev/nope $1\"#" $SRC/lib/enclave-os/data-key-check.sh | sed 's/\r$//' > data-key-check.sh
+  PATH=$W/bin:$PATH timeout 60 bash co-t >co.log 2>&1; tr '\n' ';' <calls; }
+S=$(sha256sum <$D)
+ok "check only: checks and powers off" "$(co_run $R /dev/nope)" "CALLED check-dek --device $R;POWEROFF --force poweroff;"
+ok "check only: read-only copy can be read" "$(grep -c CHECKED co.log)" 1
+ok "check only: wins over a data disk" "$(co_run $R $D)" "CALLED check-dek --device $R;POWEROFF --force poweroff;"
+export CHECK_RC=1; ok "check only: powers off when the check breaks" "$(co_run $R $D)" "CALLED check-dek --device $R;POWEROFF --force poweroff;"; unset CHECK_RC
+ok "check only: says unknown then" "$(grep -c 'result=unknown' co.log)" 1
+ok "check only: nothing written" "$(sha256sum <$D)" "$S"
+ok "no such disk: a normal boot" "$(co_run /dev/nope2 $D | cut -d' ' -f1-4)" "CALLED dek --device $D;"
+ok "check only: container volumes wait for luks-setup" "$(grep -c "^After=luks-data.service" $SRC/lib/systemd/system/container-volumes.service)" 1
+losetup -d $R; dd if=/dev/zero of=$D bs=1M count=32 status=none
 # container-volumes-setup
 cv() { sed -e "s#/usr/lib/enclave-os/#$W/#; s#/dev/disk/by-id/google-containers#$1#g; s#/run/containers#$W/rc#" container-volumes-setup > cv-t; bash cv-t >cv.log 2>&1; echo $?; }
 C=$(disk c)

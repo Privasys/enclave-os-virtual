@@ -150,13 +150,23 @@ var errLocatorRefused = errors.New("boot-token: the disk's key locator is not th
 // /data at this point). It fails unless the control plane confirms the
 // header's locator as the one it issued.
 func FetchBootAttestationToken(ctx context.Context, cfg Config, loc *vaultLocator) (string, error) {
-	return fetchBootToken(ctx, cfg, loc, "")
+	return fetchBootToken(ctx, cfg, loc, "", "")
 }
+
+// purposeKeyCheck asks for a challenge the control plane records nothing for:
+// a check is not a boot, and it can run on another machine than the enclave
+// the locator names (a check-only boot).
+const purposeKeyCheck = "key_check"
+
+// errNoKeyCheckPurpose: the control plane did not confirm the purpose of the
+// challenge.
+var errNoKeyCheckPurpose = errors.New("the control plane does not support a key check")
 
 // fetchBootToken is FetchBootAttestationToken; with the enclave's credential
 // (credential, from the opened /data) it also confirms the locator, which may
-// move the control plane's record from pending to current.
-func fetchBootToken(ctx context.Context, cfg Config, loc *vaultLocator, credential string) (string, error) {
+// move the control plane's record from pending to current. purpose is empty
+// for a boot; otherwise the control plane must echo it, or no quote is sent.
+func fetchBootToken(ctx context.Context, cfg Config, loc *vaultLocator, credential, purpose string) (string, error) {
 	cfg = applyDefaults(cfg)
 	mgmtURL, err := bootMgmtURL(loc.MgmtURL)
 	if err != nil {
@@ -175,13 +185,24 @@ func fetchBootToken(ctx context.Context, cfg Config, loc *vaultLocator, credenti
 	client := &http.Client{Timeout: cfg.HTTPTimeout}
 
 	var challenge struct {
-		Nonce string `json:"nonce"`
+		Nonce   string `json:"nonce"`
+		Purpose string `json:"purpose"`
 	}
-	if err := postJSON(ctx, client, base+"boot-challenge", map[string]any{"enclave_id": id}, &challenge); err != nil {
+	ask := map[string]any{"enclave_id": id}
+	if purpose != "" {
+		ask["purpose"] = purpose
+	}
+	if err := postJSON(ctx, client, base+"boot-challenge", ask, &challenge); err != nil {
 		return "", fmt.Errorf("boot-challenge: %w", err)
 	}
 	if challenge.Nonce == "" || len(challenge.Nonce) > 128 {
 		return "", errors.New("boot-challenge: bad response")
+	}
+	if challenge.Purpose != purpose {
+		if purpose == purposeKeyCheck {
+			return "", errNoKeyCheckPurpose
+		}
+		return "", errors.New("boot-challenge: the answer is for another purpose")
 	}
 	binding := bootBindingV2(id, challenge.Nonce, sha256.Sum256([]byte(canon)))
 	quote, err := getQuote(binding)
@@ -269,7 +290,7 @@ func ConfirmDataKeyLocator(ctx context.Context, cfg Config, loc *vaultLocator) e
 	if credential == "" {
 		return errors.New("confirm the locator: no enclave credential in manager.env")
 	}
-	if _, err := fetchBootToken(ctx, cfg, loc, credential); err != nil {
+	if _, err := fetchBootToken(ctx, cfg, loc, credential, ""); err != nil {
 		return fmt.Errorf("confirm the locator: %w", err)
 	}
 	return nil

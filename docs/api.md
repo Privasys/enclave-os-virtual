@@ -70,7 +70,14 @@ running. Every vault records the read. One check runs at a time on an enclave.
   `repeated`), or no key the vaults give opens the data (`opens_data: "no"`).
 - `unknown`: anything else, with `reason`: a vault that did not answer or
   refused, a share too few others confirm, a test that could not be made, less
-  than 2 GiB of memory available, or a key that moved during the check.
+  than 2 GiB of memory available, or a key that moved during the check. The
+  `/data` check also needs a control plane that knows the `key_check` purpose
+  of a boot challenge; without it the answer is `unknown` and no quote is sent.
+
+After `fail` or `unknown`, do not restart, redeploy, rotate or retire. The
+running app still holds its open volume, which may be the only working copy.
+Do not run a check while a load, a rotation or a renewal is planned on the same
+enclave: each can need 1 GiB of memory at the same moment.
 
 **Response** `409 Conflict`, with `code`: `key_check_running` (another check),
 `key_moving` or `data_key_busy` (a rotation or renewal of this key).

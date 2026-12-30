@@ -2,6 +2,9 @@
 Description=LVM setup for per-container encrypted volumes
 DefaultDependencies=no
 After=local-fs.target
+# In a check-only boot luks-setup never returns, so this must wait for it:
+# otherwise it would set up an attached containers disk during the check.
+After=luks-data.service
 Before=manager.service
 
 [Service]

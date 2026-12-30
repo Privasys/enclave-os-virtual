@@ -31,6 +31,7 @@ import (
 	"github.com/Privasys/enclave-os-virtual/internal/managerenv"
 	"github.com/Privasys/enclave-os-virtual/internal/roots"
 	"github.com/Privasys/enclave-os-virtual/internal/stalekeys"
+	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
 )
 
 func main() {
@@ -89,6 +90,25 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(dek)
+		return
+	}
+
+	// check-dek --device <dev>: the check-only boot (data-key-check.sh). Reads
+	// the key of a copy of /data from the vaults, tests it on the header and
+	// prints one line. It changes nothing, here or at the vaults.
+	if len(os.Args) == 4 && os.Args[1] == "check-dek" && os.Args[2] == "--device" {
+		log, err := zap.NewDevelopment()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "manager-bootstrap: logger: %v\n", err)
+			os.Exit(1)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 18*time.Minute)
+		defer cancel()
+		if err := startTrustedClock(ctx, log, 10*time.Minute); err != nil {
+			fmt.Println(bootstrap.KeyCheckLine(vaultkey.UnknownKeyCheck("", err)))
+			return
+		}
+		fmt.Println(bootstrap.KeyCheckLine(bootstrap.CheckDataKeyAtBoot(ctx, log, cfg, os.Args[3])))
 		return
 	}
 

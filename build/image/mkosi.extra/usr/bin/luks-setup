@@ -47,6 +47,11 @@ KEY_SOURCE_FILE="${LUKS_DIR}/key-source"
 
 mkdir -p "$LUKS_DIR"
 
+# A disk named "data-check": check its key, print the answer, power off.
+# shellcheck disable=SC1091
+source /usr/lib/enclave-os/data-key-check.sh
+check_only_boot
+
 # ── 0. Discover the /data block device ───────────────────────────────────
 #
 # Preferred (since v0.4.0): a dedicated cloud persistent disk attached as

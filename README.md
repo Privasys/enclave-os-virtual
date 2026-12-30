@@ -200,6 +200,8 @@ The data PD has two encrypted regions:
 
 The PD is formatted LUKS2+AEAD on first attach (`aes-xts-plain64` + `--integrity hmac-sha256`, per-4 K-sector dm-integrity tags) and surfaces in the VM as `/dev/disk/by-id/google-data` (GCE), unlocked to `/dev/mapper/data-crypt`. Choose PD size at instance creation time \u2014 online resize is not supported because dm-integrity cannot be grown in place.
 
+A disk attached as `device-name=data-check` instead makes a check-only boot: the machine reads the key of that disk (a copy of some enclave's /data, which can be attached read-only) from the vaults, tests it on the header, prints one `DATA KEY CHECK:` line on the serial console and powers off. Nothing is mounted, written or created. The vaults record the read; the control plane records nothing, and one that cannot promise that is sent no quote.
+
 ### OS data partition
 
 At boot, `luks-data.service` runs before `data.mount`:

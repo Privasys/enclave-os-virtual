@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -19,7 +23,7 @@ var readDataKeyFn = func(ctx context.Context, log *zap.Logger, cfg Config, loc *
 	if err != nil {
 		return "", none, err
 	}
-	bearer, err := FetchBootAttestationToken(ctx, cfg, loc)
+	bearer, err := fetchBootToken(ctx, cfg, loc, "", purposeKeyCheck)
 	if err != nil {
 		return "", none, err
 	}
@@ -68,3 +72,49 @@ func CheckDataKey(ctx context.Context, log *zap.Logger, cfg Config, device strin
 
 // dataKeyLocator is exportLocator; tests replace it.
 var dataKeyLocator = exportLocator
+
+// bootCheckWait is the wait between two tries of a check-only boot. Tests
+// shorten it.
+var bootCheckWait = 20 * time.Second
+
+// CheckDataKeyAtBoot is CheckDataKey for a check-only boot. Right after a boot
+// the network can still fail, so an unknown answer is tried again, three times
+// in all.
+func CheckDataKeyAtBoot(ctx context.Context, log *zap.Logger, cfg Config, device string) vaultkey.KeyCheck {
+	var c vaultkey.KeyCheck
+	for try := 1; ; try++ {
+		var err error
+		if c, err = CheckDataKey(ctx, log, cfg, device); err != nil {
+			c = vaultkey.UnknownKeyCheck("", err)
+		}
+		if c.Result != vaultkey.CheckUnknown || try == 3 || ctx.Err() != nil {
+			return c
+		}
+		fmt.Fprintf(os.Stderr, "manager-bootstrap: key check: %s (trying again)\n", c.Reason)
+		select {
+		case <-ctx.Done():
+		case <-time.After(bootCheckWait):
+		}
+	}
+}
+
+// KeyCheckLine is a check as one console line: the result, the key's
+// generation and how many vaults gave which answer. The console belongs to the
+// host; nothing here is derived from the key.
+func KeyCheckLine(c vaultkey.KeyCheck) string {
+	generation := "unknown"
+	if _, n, err := splitGeneration(c.Handle); err == nil {
+		generation = fmt.Sprintf("v%d", n)
+	}
+	count := map[string]int{}
+	for _, m := range c.Members {
+		count[m.State]++
+	}
+	states := make([]string, 0, len(count))
+	for s, n := range count {
+		states = append(states, fmt.Sprintf("%s:%d", s, n))
+	}
+	slices.Sort(states)
+	return fmt.Sprintf("DATA KEY CHECK: result=%s generation=%s opens_data=%s vaults=%d threshold=%d states=%s reason=%q",
+		c.Result, generation, c.OpensData, len(c.Members), c.Threshold, strings.Join(states, ","), c.Reason)
+}
