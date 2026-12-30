@@ -85,6 +85,13 @@ jobs:
           go vet ./...
           go test ./... -count=1 -race
 
+      # Our copy of the AES-SIV library behind NTS time is one too.
+      - name: Vet and test the siv-go copy
+        working-directory: third_party/siv-go
+        run: |
+          go vet ./...
+          go test ./... -count=1 -race
+
       # Mount and filesystem-encryption behaviour only shows as root: the
       # read-only bind reaching a container's (slave) mount view, holder
       # folders on a real ext4 loop device. Run as a normal user these tests
