@@ -42,6 +42,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
+	"github.com/Privasys/enclave-os-virtual/internal/volume"
 )
 
 // RotateBundle is what the operator fetches from the control plane
@@ -211,7 +212,7 @@ func RotateDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device stri
 	if newDEK == oldDEK {
 		// Would defeat the purpose: the point of rotating is that the old
 		// material is no longer trustworthy.
-		return errors.New("rotate: the new constellation returned the OLD material; refusing")
+		return fmt.Errorf("rotate: %s on the new constellation: %w; nothing changed", loc.Handle, vaultkey.ErrSameKeyValue)
 	}
 	if reconstructed {
 		fmt.Fprintf(os.Stderr, "rotate: adopted an existing key at %s on the new constellation\n", loc.Handle)
@@ -300,8 +301,11 @@ var luksTestKey = func(ctx context.Context, device, hexKey string) error {
 	return nil
 }
 
-// luksRemoveKey drops the keyslot holding oldHex.
+// luksRemoveKey drops the keyslot holding oldHex, never the last one.
 func luksRemoveKey(ctx context.Context, device, oldHex string) error {
+	if err := volume.RefuseLastKeySlot(device); err != nil {
+		return err
+	}
 	f, err := pipeFor(oldHex)
 	if err != nil {
 		return err

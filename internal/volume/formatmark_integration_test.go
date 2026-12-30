@@ -359,3 +359,42 @@ func TestFormatGuardOldKeySlotRemovedTwice(t *testing.T) {
 		t.Fatalf("a missing volume says something about the key: %v", err)
 	}
 }
+
+// Two slots of one value, then the last step of a rotation sent twice: the
+// volume keeps its last slot and still opens.
+func TestFormatGuardLastKeySlotStays(t *testing.T) {
+	e := newGuardEnv(t)
+	e.made("app")
+	if err := e.m.AddKey("app", guardKey, guardKey); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := e.m.RemoveKey("app", guardKey); !errors.Is(err, ErrLastKeySlot) {
+			t.Fatalf("%v", err)
+		}
+		if err := e.m.TestKey("app", guardKey); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// An add sent twice leaves the key in two slots: both go when it is retired.
+func TestFormatGuardEverySlotOfTheOldKeyGoes(t *testing.T) {
+	e := newGuardEnv(t)
+	e.made("app")
+	const newKey = "the-new-key"
+	for _, k := range []string{guardKey, newKey} {
+		if err := e.m.AddKey("app", guardKey, k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.m.RemoveKey("app", guardKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.TestKey("app", guardKey); !errors.Is(err, ErrKeyOpensNothing) {
+		t.Fatalf("the old key still opens the volume: %v", err)
+	}
+	if err := e.m.TestKey("app", newKey); err != nil {
+		t.Fatal(err)
+	}
+}

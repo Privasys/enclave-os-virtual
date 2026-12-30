@@ -2891,16 +2891,21 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 
 	switch req.Phase {
 	case RotatePhaseAdd:
-		oldDEK, _, _, err := vaultkey.ResolveOrProvision(ctx, l.log, oldCfg, req.OldHandle, "", digest, appID)
+		oldDEK, _, _, err := renewResolveFn(ctx, l.log, oldCfg, req.OldHandle, "", digest, appID)
 		if err != nil {
 			return fmt.Errorf("launcher: rotate add: reconstruct old key: %w", err)
 		}
 		// A new value under the key's current policy, read now from the
 		// vaults that hold the old key and carried to the new one.
-		newDEK, newOrigin, _, err := vaultkey.Rotate(ctx, l.log, oldCfg, newCfg, req.OldHandle, req.NewHandle, req.NewKeyCreationGrant, digest, appID)
+		newDEK, newOrigin, _, err := rotateFn(ctx, l.log, oldCfg, newCfg, req.OldHandle, req.NewHandle, req.NewKeyCreationGrant, digest, appID)
 		if err != nil {
 			l.recordStale(err)
 			return fmt.Errorf("launcher: rotate add: provision new key: %w", err)
+		}
+		// The new generation may exist already with the old value: made from
+		// the same material by its owner, or left by an unfinished renewal.
+		if subtle.ConstantTimeCompare([]byte(newDEK), []byte(oldDEK)) == 1 {
+			return fmt.Errorf("launcher: rotate add: %s and %s: %w; nothing changed", req.OldHandle, req.NewHandle, vaultkey.ErrSameKeyValue)
 		}
 		// A renewal onto another group leaves the old generation (same bytes,
 		// older rules) there until that group is retired or the key expires:
@@ -2911,7 +2916,13 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 			l.recordMovedPredecessor(ctx, req, oldCfg, digest, appID)
 		}
 		return locked(func() error {
-			if err := l.volMgr.AddKey(req.Name, oldDEK, newDEK); err != nil {
+			// The phase may be sent again: a key that opens the volume already
+			// has its slot, and a second one would outlive its removal.
+			if err := testVolumeKeyFn(l, req.Name, newDEK); errors.Is(err, volume.ErrKeyOpensNothing) {
+				if err := addVolumeKeyFn(l, req.Name, oldDEK, newDEK); err != nil {
+					return fmt.Errorf("launcher: rotate add: %w", err)
+				}
+			} else if err != nil {
 				return fmt.Errorf("launcher: rotate add: %w", err)
 			}
 			// Every vault gave this key back (vaultkey.Rotate): it must also
@@ -2976,8 +2987,12 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		if err != nil {
 			return fmt.Errorf("launcher: rotate retire: reconstruct old key: %w", err)
 		}
-		if err := l.currentKeyReadBack(ctx, req.Name, req.OldHandle, digest); err != nil {
+		current, err := l.currentKeyReadBack(ctx, req.Name, req.OldHandle, digest)
+		if err != nil {
 			return fmt.Errorf("launcher: rotate retire: the old key stays on the volume: %w", err)
+		}
+		if subtle.ConstantTimeCompare([]byte(current), []byte(oldDEK)) == 1 {
+			return fmt.Errorf("launcher: rotate retire: %s: %w; no slot removed", req.OldHandle, vaultkey.ErrSameKeyValue)
 		}
 		return locked(func() error {
 			// The phase may be sent again: a slot already gone is done. But a

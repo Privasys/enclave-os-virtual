@@ -1741,7 +1741,8 @@ func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
 	if err := s.launcher.RotateVolumeKey(r.Context(), req); err != nil {
 		s.log.Error("volume key rotation failed",
 			zap.String("name", name), zap.String("phase", string(req.Phase)), zap.Error(err))
-		s.jsonError(w, http.StatusBadGateway, err.Error())
+		code, body := rotateFailure(err)
+		s.writeJSON(w, code, body)
 		return
 	}
 	// The holders' keys follow the volume key. Before the replay moves: a

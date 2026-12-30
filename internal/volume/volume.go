@@ -34,6 +34,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1071,7 +1072,10 @@ func (m *Manager) AddKey(name, existingKey, newKey string) error {
 
 // RemoveKey kills the LUKS keyslot that `key` unlocks on the container's
 // volume. Used to retire the old key after AddKey + the pointer advance.
-// ErrKeyOpensNothing: no slot holds it, so nothing was removed.
+// ErrKeyOpensNothing: no slot holds it, so nothing was removed. An add that
+// was sent twice may have left the key in several slots: all of them go. The
+// last slot of a header is never removed (ErrLastKeySlot): without it nothing
+// opens the volume again.
 func (m *Manager) RemoveKey(name, key string) error {
 	if err := ValidName(name); err != nil {
 		return err
@@ -1081,7 +1085,73 @@ func (m *Manager) RemoveKey(name, key string) error {
 		return fmt.Errorf("volume: RemoveKey: LV %s not present: %w", lvPath, err)
 	}
 	m.log.Info("removing LUKS keyslot (key rotation)", zap.String("container", name))
-	return keyAnswer(runStdin(key, "cryptsetup", "luksRemoveKey", lvPath, "--key-file=-", "--batch-mode"))
+	for removed := false; ; removed = true {
+		if err := RefuseLastKeySlot(lvPath); err != nil {
+			// A key that opens nothing is not what the last slot holds.
+			if terr := testKey(lvPath, key); errors.Is(terr, ErrKeyOpensNothing) {
+				if removed {
+					return nil
+				}
+				return terr
+			}
+			return fmt.Errorf("volume: RemoveKey %q: %w", name, err)
+		}
+		err := keyAnswer(runStdin(key, "cryptsetup", "luksRemoveKey", lvPath, "--key-file=-", "--batch-mode"))
+		if removed && errors.Is(err, ErrKeyOpensNothing) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// ErrLastKeySlot: the header has one usable slot left, and it stays.
+var ErrLastKeySlot = errors.New("volume: only one key slot is left on the header")
+
+// RefuseLastKeySlot refuses the removal of a key slot of device's LUKS2 header
+// unless at least two slots open the volume. cryptsetup itself asks a person
+// before it removes the last one, and asks nobody in batch mode.
+func RefuseLastKeySlot(device string) error {
+	out, err := output("cryptsetup", "luksDump", "--dump-json-metadata", device)
+	if err != nil {
+		return fmt.Errorf("count the key slots: %w", err)
+	}
+	n, err := volumeKeySlots([]byte(out))
+	if err != nil {
+		return fmt.Errorf("count the key slots: %w", err)
+	}
+	if n < 2 {
+		return ErrLastKeySlot
+	}
+	return nil
+}
+
+// volumeKeySlots counts the slots that open the volume in a LUKS2 header's
+// JSON: those a digest of a segment names. An unbound slot opens nothing.
+func volumeKeySlots(header []byte) (int, error) {
+	var h struct {
+		Keyslots map[string]json.RawMessage `json:"keyslots"`
+		Digests  map[string]struct {
+			Keyslots []string `json:"keyslots"`
+			Segments []string `json:"segments"`
+		} `json:"digests"`
+	}
+	if err := json.Unmarshal(header, &h); err != nil {
+		return 0, err
+	}
+	slots := map[string]bool{}
+	for _, d := range h.Digests {
+		if len(d.Segments) == 0 {
+			continue
+		}
+		for _, s := range d.Keyslots {
+			if _, ok := h.Keyslots[s]; ok {
+				slots[s] = true
+			}
+		}
+	}
+	return len(slots), nil
 }
 
 // Rekey re-wraps the volume's master key from oldKey to newKey in one call

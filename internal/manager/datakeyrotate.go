@@ -20,6 +20,7 @@ import (
 
 	"github.com/Privasys/enclave-os-virtual/internal/auth"
 	"github.com/Privasys/enclave-os-virtual/internal/bootstrap"
+	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
 )
 
 // dataDeviceCandidates mirrors luks-setup's discovery order: the GCE
@@ -74,7 +75,8 @@ func (s *Server) handleRotateDataKey(w http.ResponseWriter, r *http.Request) {
 		}
 		s.recordStale(err)
 		s.log.Error("data-key rotation failed", zap.Error(err))
-		s.jsonError(w, http.StatusBadGateway, err.Error())
+		code, body := rotateFailure(err)
+		s.writeJSON(w, code, body)
 		return
 	}
 	after, _ := bootstrap.DataKeyConstellation(r.Context(), device)
@@ -109,6 +111,16 @@ func (s *Server) renewConfig() bootstrap.Config {
 // one runs. The control plane reads only this code as "ask again later".
 func dataKeyBusy(err error) map[string]string {
 	return map[string]string{"error": err.Error(), "code": "data_key_busy"}
+}
+
+// rotateFailure is the answer to a rotation that failed, of /data or of an
+// app's volume. The code same_key_value tells the control plane that sending
+// the same request again cannot help.
+func rotateFailure(err error) (int, map[string]string) {
+	if errors.Is(err, vaultkey.ErrSameKeyValue) {
+		return http.StatusConflict, map[string]string{"error": err.Error(), "code": "same_key_value"}
+	}
+	return http.StatusBadGateway, map[string]string{"error": err.Error()}
 }
 
 // renewFailure is the answer to a renewal that failed. generation_outcome

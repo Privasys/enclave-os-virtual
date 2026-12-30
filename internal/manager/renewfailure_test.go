@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/Privasys/enclave-os-virtual/internal/bootstrap"
+	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
 )
 
 // Only a generation this enclave gave up, and only the one asked for, is
@@ -49,5 +50,16 @@ func TestNoDataDiskIsNotBusy(t *testing.T) {
 		if w.Code != http.StatusInternalServerError {
 			t.Errorf("%s: %d %s", name, w.Code, w.Body)
 		}
+	}
+}
+
+// A rotation between two keys of one value is a conflict the control plane
+// reads by its code; any other failure is one it may try again.
+func TestRotateFailureCode(t *testing.T) {
+	if code, body := rotateFailure(fmt.Errorf("x: %w", vaultkey.ErrSameKeyValue)); code != http.StatusConflict || body["code"] != "same_key_value" || body["error"] == "" {
+		t.Fatalf("%d %v", code, body)
+	}
+	if code, body := rotateFailure(errors.New("x")); code != http.StatusBadGateway || body["code"] != "" || body["error"] != "x" {
+		t.Fatalf("%d %v", code, body)
 	}
 }

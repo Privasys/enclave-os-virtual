@@ -86,11 +86,14 @@ var (
 	renewFn        = vaultkey.Renew
 )
 
-// volumeOpenFn, removeVolumeKeyFn and testVolumeKeyFn reach the volume
-// manager; tests replace
-// them (the real ones run cryptsetup).
+// rotateFn is the vault call of a key rotation; tests replace it.
+var rotateFn = vaultkey.Rotate
+
+// volumeOpenFn, addVolumeKeyFn, removeVolumeKeyFn and testVolumeKeyFn reach
+// the volume manager; tests replace them (the real ones run cryptsetup).
 var (
 	volumeOpenFn      = func(l *Launcher, name string) bool { return l.volMgr != nil && l.volMgr.IsOpen(name) }
+	addVolumeKeyFn    = func(l *Launcher, name, key, next string) error { return l.volMgr.AddKey(name, key, next) }
 	removeVolumeKeyFn = func(l *Launcher, name, key string) error { return l.volMgr.RemoveKey(name, key) }
 	testVolumeKeyFn   = func(l *Launcher, name, key string) error { return l.volMgr.TestKey(name, key) }
 )
@@ -217,21 +220,23 @@ func (l *Launcher) noteKeyMoved(name, handle string, endpoints []string, mrencla
 // currentKeyReadBack rebuilds the key name's volume runs on now, tests it on
 // the volume, and requires a right share from every vault. A rotation deletes
 // the previous key's slot only after this: until then the old key still opens
-// the volume, and after it nothing else does.
-func (l *Launcher) currentKeyReadBack(ctx context.Context, name, oldHandle string, digest []byte) error {
+// the volume, and after it nothing else does. It returns that key: the caller
+// must not remove a slot of the same value.
+func (l *Launcher) currentKeyReadBack(ctx context.Context, name, oldHandle string, digest []byte) (string, error) {
 	l.backupMu.Lock()
 	base, ok := l.backupBases[name]
 	l.backupMu.Unlock()
 	if !ok || base.KeyHandle == "" || base.KeyHandle == oldHandle {
-		return fmt.Errorf("%q does not run on a newer key than %s", name, oldHandle)
+		return "", fmt.Errorf("%q does not run on a newer key than %s", name, oldHandle)
 	}
-	if _, err := l.rebuildAndTest(ctx, base, digest); err != nil {
-		return err
+	key, err := l.rebuildAndTest(ctx, base, digest)
+	if err != nil {
+		return "", err
 	}
 	if m := l.keyMarginOf(name); m == nil || m.Handle != base.KeyHandle || !m.Every() {
-		return fmt.Errorf("not every vault returns a right share of %s", base.KeyHandle)
+		return "", fmt.Errorf("not every vault returns a right share of %s", base.KeyHandle)
 	}
-	return nil
+	return key, nil
 }
 
 // noteMargin records the margin seen for name's key.

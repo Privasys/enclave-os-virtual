@@ -624,6 +624,11 @@ func optsFor(ctx context.Context, cfg Config, imageDigest, appID []byte) (vault.
 	return dialOptions(cfg, imageDigest, appID, attToken)
 }
 
+// ErrSameKeyValue refuses a rotation whose next generation holds the value of
+// the key it is to replace. Both would open the volume with one passphrase, so
+// "removing the old key" would remove the key in use.
+var ErrSameKeyValue = errors.New("the old and the new key hold the same value")
+
 // ErrNotRetired means the previous generation was left in place, to expire on
 // its own: the successor is not confirmed on every target vault, or not every
 // source vault deleted the predecessor. Never a reason to retry the renewal.

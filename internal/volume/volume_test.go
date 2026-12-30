@@ -57,3 +57,19 @@ func TestHasExt4Magic(t *testing.T) {
 		}
 	})
 }
+
+func TestVolumeKeySlotsCountsOnlySlotsThatOpenTheVolume(t *testing.T) {
+	for header, want := range map[string]int{
+		`{"keyslots":{"0":{}},"digests":{"0":{"keyslots":["0"],"segments":["0"]}}}`:                                             1,
+		`{"keyslots":{"0":{},"1":{}},"digests":{"0":{"keyslots":["0","1"],"segments":["0"]}}}`:                                  2,
+		`{"keyslots":{"0":{},"1":{}},"digests":{"0":{"keyslots":["0"],"segments":["0"]},"1":{"keyslots":["1"],"segments":[]}}}`: 1,
+		`{}`: 0,
+	} {
+		if n, err := volumeKeySlots([]byte(header)); err != nil || n != want {
+			t.Errorf("%s: %d, %v", header, n, err)
+		}
+	}
+	if _, err := volumeKeySlots(nil); err == nil {
+		t.Error("an unreadable header has a slot count")
+	}
+}

@@ -43,7 +43,7 @@ func TestOldSlotGoesOnlyWhenTheNewKeyIsReadBack(t *testing.T) {
 			}
 			l := &Launcher{log: zap.NewNop(), keyMargins: map[string]KeyMargin{},
 				backupBases: map[string]LoadRequest{"app": {Name: "app", KeyHandle: tc.handle}}}
-			if err := l.currentKeyReadBack(context.Background(), "app", "app/v1", []byte{1}); (err == nil) != tc.ok {
+			if key, err := l.currentKeyReadBack(context.Background(), "app", "app/v1", []byte{1}); (err == nil) != tc.ok || (key == "aa") != tc.ok {
 				t.Fatalf("err = %v, want ok %v", err, tc.ok)
 			}
 		})
@@ -110,5 +110,49 @@ func TestRetireNeedsAProvenOldKeyToSayTheSlotIsGone(t *testing.T) {
 				t.Fatalf("err %v, slot there %v", err, slot)
 			}
 		})
+	}
+}
+
+// Two generations of one value share a passphrase: a rotation between them is
+// refused before it adds a slot, and its last step before it removes one,
+// however often it is sent.
+func TestRotationBetweenEqualValuesTouchesNoSlot(t *testing.T) {
+	prevResolve, prevRotate, prevRebuild := renewResolveFn, rotateFn, rebuildVolumeKeyFn
+	prevTest, prevAdd, prevRemove := testVolumeKeyFn, addVolumeKeyFn, removeVolumeKeyFn
+	t.Cleanup(func() {
+		renewResolveFn, rotateFn, rebuildVolumeKeyFn = prevResolve, prevRotate, prevRebuild
+		testVolumeKeyFn, addVolumeKeyFn, removeVolumeKeyFn = prevTest, prevAdd, prevRemove
+	})
+	every := vaultkey.Margin{Members: 1, Threshold: 1, Reads: []vaultkey.MemberRead{{Endpoint: "v", State: "ok"}}}
+	renewResolveFn = func(_ context.Context, _ *zap.Logger, c vaultkey.Config, _, _ string, _, _ []byte) (string, string, bool, error) {
+		if c.OnRead != nil {
+			c.OnRead(every, nil)
+		}
+		return "aa", "vault", true, nil
+	}
+	rotateFn = func(context.Context, *zap.Logger, vaultkey.Config, vaultkey.Config, string, string, string, []byte, []byte) (string, string, bool, error) {
+		return "aa", "vault", true, nil
+	}
+	rebuildVolumeKeyFn = func(context.Context, *zap.Logger, vaultkey.Config, string, []byte, []byte) (string, vaultkey.Margin, error) {
+		return "aa", every, nil
+	}
+	testVolumeKeyFn = func(*Launcher, string, string) error { return nil }
+	addVolumeKeyFn = func(*Launcher, string, string, string) error { t.Error("a slot was added"); return nil }
+	removeVolumeKeyFn = func(*Launcher, string, string) error { t.Error("a slot was removed"); return nil }
+	for phase, handle := range map[RotatePhase]string{RotatePhaseAdd: "app/v1", RotatePhaseRetire: "app/v2"} {
+		l := &Launcher{
+			log:              zap.NewNop(),
+			volMgr:           &volume.Manager{},
+			persistentVolume: map[string]bool{"app": true},
+			imageDigests:     map[string][]byte{"app": {1}},
+			keyMargins:       map[string]KeyMargin{},
+			backupBases:      map[string]LoadRequest{"app": {Name: "app", KeyHandle: handle}},
+		}
+		for range 2 {
+			err := l.RotateVolumeKey(context.Background(), RotateRequest{Name: "app", Phase: phase, OldHandle: "app/v1", NewHandle: "app/v2"})
+			if !errors.Is(err, vaultkey.ErrSameKeyValue) {
+				t.Fatalf("%s: %v", phase, err)
+			}
+		}
 	}
 }

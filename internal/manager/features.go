@@ -14,10 +14,17 @@ const (
 	// for an app's attested callers (LoadRequest.IngressAttestationServer,
 	// "attestation_server" in a signed policy's allowed callers).
 	FeatureIngressAttestationServer = "ingress_attestation_server"
+
+	// FeatureKeyRetireChecked: the "retire" phase of a volume key rotation
+	// reads the new key back from every vault, proves the old key before it
+	// says its slot is gone, and refuses two keys of one value. Only then may
+	// the control plane send the phase again by itself: an older runtime can
+	// remove the only slot of a volume.
+	FeatureKeyRetireChecked = "key_retire_checked"
 )
 
 // features is the list GET /api/v1/features answers.
-var features = []string{FeatureIngressAttestationServer}
+var features = []string{FeatureIngressAttestationServer, FeatureKeyRetireChecked}
 
 // handleFeatures answers {"features": [...]}.
 func (s *Server) handleFeatures(w http.ResponseWriter, _ *http.Request) {
