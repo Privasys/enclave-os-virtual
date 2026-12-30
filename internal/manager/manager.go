@@ -219,6 +219,8 @@ type Server struct {
 	log      *zap.Logger
 	launcher *launcher.Launcher
 	verifier *auth.Verifier
+	// keyChecking is held during a key check (keycheck.go).
+	keyChecking sync.Mutex
 	// appIDOf overrides the host → platform app id lookup (tests only).
 	appIDOf func(host string) string
 	// holderResourcesOf overrides the host → (container, declared resource
@@ -656,6 +658,10 @@ func (s *Server) handler() http.Handler {
 	// it was created on can be decommissioned (datakeyrotate.go).
 	mux.HandleFunc("POST /api/v1/data-key/rotate", s.requireAuth(s.notWhileShuttingDown(s.handleRotateDataKey)))
 	mux.HandleFunc("POST /api/v1/data-key/renew", s.requireAuth(s.notWhileShuttingDown(s.handleRenewDataKey)))
+	// Read a key in use from every vault and test it on the data; nothing
+	// changes (keycheck.go).
+	mux.HandleFunc("POST /api/v1/containers/{name}/key-check", s.requireAuth(s.notWhileShuttingDown(s.handleContainerKeyCheck)))
+	mux.HandleFunc("POST /api/v1/data-key/check", s.requireAuth(s.notWhileShuttingDown(s.handleDataKeyCheck)))
 
 	// Attested dependency set (OID 65230.6.1): the platform installs or
 	// replaces a running container's declared dependencies; the manager

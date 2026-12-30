@@ -19,7 +19,7 @@ func TestFeaturesNamesWhatTheControlPlaneReads(t *testing.T) {
 	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"ingress_attestation_server", "key_retire_checked"} {
+	for _, want := range []string{"ingress_attestation_server", "key_retire_checked", "key_check"} {
 		if w.Code != http.StatusOK || !slices.Contains(body.Features, want) {
 			t.Fatalf("status %d, features %v, want %s", w.Code, body.Features, want)
 		}

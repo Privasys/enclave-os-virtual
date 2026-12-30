@@ -2,11 +2,14 @@ package bootstrap
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Privasys/enclave-os-virtual/internal/volume"
 )
 
 // luksTestKey accepts the key in the header and refuses another, on a real
@@ -32,7 +35,10 @@ func TestLuksTestKeyOnARealHeader(t *testing.T) {
 	if err := luksTestKey(context.Background(), img, key); err != nil {
 		t.Fatalf("the right key: %v", err)
 	}
-	if err := luksTestKey(context.Background(), img, other); err == nil {
-		t.Fatal("another key was accepted")
+	if err := luksTestKey(context.Background(), img, other); !errors.Is(err, volume.ErrKeyOpensNothing) {
+		t.Fatalf("another key: %v", err)
+	}
+	if err := luksTestKey(context.Background(), img+"-gone", key); err == nil || errors.Is(err, volume.ErrKeyOpensNothing) {
+		t.Fatalf("a missing disk says something about the key: %v", err)
 	}
 }

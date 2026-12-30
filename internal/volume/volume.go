@@ -1096,7 +1096,7 @@ func (m *Manager) RemoveKey(name, key string) error {
 			}
 			return fmt.Errorf("volume: RemoveKey %q: %w", name, err)
 		}
-		err := keyAnswer(runStdin(key, "cryptsetup", "luksRemoveKey", lvPath, "--key-file=-", "--batch-mode"))
+		err := KeyAnswer(runStdin(key, "cryptsetup", "luksRemoveKey", lvPath, "--key-file=-", "--batch-mode"))
 		if removed && errors.Is(err, ErrKeyOpensNothing) {
 			return nil
 		}
@@ -1353,8 +1353,8 @@ var ErrKeyOpensNothing = errors.New("volume: no slot of the header holds this ke
 // noKeyExit is cryptsetup's exit status for a wrong passphrase.
 const noKeyExit = 2
 
-// keyAnswer names cryptsetup's definite "no slot holds this key".
-func keyAnswer(err error) error {
+// KeyAnswer names cryptsetup's definite "no slot holds this key".
+func KeyAnswer(err error) error {
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ee.ExitCode() == noKeyExit {
 		return fmt.Errorf("%w: %w", ErrKeyOpensNothing, err)
@@ -1365,7 +1365,7 @@ func keyAnswer(err error) error {
 // testKey reports whether key opens lvPath's LUKS header, without opening
 // the volume.
 func testKey(lvPath, key string) error {
-	return keyAnswer(runStdin(key, "cryptsetup", "open", "--test-passphrase", "--key-file=-", lvPath))
+	return KeyAnswer(runStdin(key, "cryptsetup", "open", "--test-passphrase", "--key-file=-", lvPath))
 }
 
 // IsOpen reports whether a container's volume is open (its mapping exists).

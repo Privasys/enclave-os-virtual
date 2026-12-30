@@ -21,10 +21,13 @@ const (
 	// the control plane send the phase again by itself: an older runtime can
 	// remove the only slot of a volume.
 	FeatureKeyRetireChecked = "key_retire_checked"
+
+	// FeatureKeyCheck: the key checks of keycheck.go.
+	FeatureKeyCheck = "key_check"
 )
 
 // features is the list GET /api/v1/features answers.
-var features = []string{FeatureIngressAttestationServer, FeatureKeyRetireChecked}
+var features = []string{FeatureIngressAttestationServer, FeatureKeyRetireChecked, FeatureKeyCheck}
 
 // handleFeatures answers {"features": [...]}.
 func (s *Server) handleFeatures(w http.ResponseWriter, _ *http.Request) {

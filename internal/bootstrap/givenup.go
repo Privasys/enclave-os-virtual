@@ -202,6 +202,18 @@ var readMemInfo = func() ([]byte, error) { return os.ReadFile("/proc/meminfo") }
 // readyToMove checks, before a new key generation is created, that the current
 // key opens the header and that there is memory to test the new one too.
 func readyToMove(ctx context.Context, device, currentHex string) error {
+	if err := EnoughMemoryToTestAKey(); err != nil {
+		return fmt.Errorf("%w; nothing was created", err)
+	}
+	if err := luksTestKey(ctx, device, currentHex); err != nil {
+		return fmt.Errorf("the current key does not open %s; nothing was created: %w", device, err)
+	}
+	return nil
+}
+
+// EnoughMemoryToTestAKey refuses the test of a key on a header when that could
+// make the kernel stop an app for its memory.
+func EnoughMemoryToTestAKey() error {
 	raw, err := readMemInfo()
 	if err != nil {
 		return err
@@ -213,10 +225,7 @@ func readyToMove(ctx context.Context, device, currentHex string) error {
 		}
 	}
 	if free < testMemory {
-		return fmt.Errorf("%d KiB of memory available, %d needed to test a key on the header; nothing was created", free, testMemory)
-	}
-	if err := luksTestKey(ctx, device, currentHex); err != nil {
-		return fmt.Errorf("the current key does not open %s; nothing was created: %w", device, err)
+		return fmt.Errorf("%d KiB of memory available, %d needed to test a key on the header", free, testMemory)
 	}
 	return nil
 }

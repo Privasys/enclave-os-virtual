@@ -31,6 +31,8 @@ func TestOperatorRoutesCheckTheirRole(t *testing.T) {
 		{"rotate-key", http.MethodPost, s.handleRotateKey},
 		{"data-key rotate", http.MethodPost, s.handleRotateDataKey},
 		{"data-key renew", http.MethodPost, s.handleRenewDataKey},
+		{"data-key check", http.MethodPost, s.handleDataKeyCheck},
+		{"key-check", http.MethodPost, s.handleContainerKeyCheck},
 		{"dependencies", http.MethodPut, s.handleSetDependencies},
 		{"proxy-protocol", http.MethodPut, s.handleSetProxyProtocol},
 		{"volume resize", http.MethodPost, s.handleResizeVolume},

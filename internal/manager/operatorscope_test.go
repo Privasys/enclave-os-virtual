@@ -97,6 +97,7 @@ func TestPerContainerRoutesEnforceTheClaim(t *testing.T) {
 		{"acme-account delete", http.MethodDelete, "/api/v1/containers/app/acme-account", s.handleForgetACMEAccount, ""},
 		{"freeze", http.MethodPost, "/api/v1/containers/app/freeze", s.handleFreezeContainer, `{"frozen":true}`},
 		{"rotate-key", http.MethodPost, "/api/v1/containers/app/rotate-key", s.handleRotateKey, `{"phase":"add"}`},
+		{"key-check", http.MethodPost, "/api/v1/containers/app/key-check", s.handleContainerKeyCheck, ""},
 		{"dependencies", http.MethodPut, "/api/v1/containers/app/dependencies", s.handleSetDependencies, `{"dependencies":{"entries":[]}}`},
 		{"direct status", http.MethodGet, "/api/v1/containers/app/direct", s.handleDirectStatus, ""},
 		{"volume resize", http.MethodPost, "/api/v1/volumes/vol-app/resize", s.handleResizeVolume, `{"size":"50G"}`},

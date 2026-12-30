@@ -285,7 +285,7 @@ func luksAddKey(ctx context.Context, device, oldHex, newHex string) error {
 }
 
 // luksTestKey reports whether hexKey opens device's LUKS header, without
-// opening the volume. It needs the memory of the keyslot's KDF (1 GB for the
+// opening the volume; volume.ErrKeyOpensNothing when no slot holds it. It needs the memory of the keyslot's KDF (1 GB for the
 // images' argon2id slots). Tests replace it.
 var luksTestKey = func(ctx context.Context, device, hexKey string) error {
 	f, err := pipeFor(hexKey)
@@ -296,7 +296,7 @@ var luksTestKey = func(ctx context.Context, device, hexKey string) error {
 	cmd := exec.CommandContext(ctx, "cryptsetup", "open", "--test-passphrase", "--key-file", "/proc/self/fd/3", device)
 	cmd.ExtraFiles = []*os.File{f}
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%w: %s", volume.KeyAnswer(err), strings.TrimSpace(string(out)))
 	}
 	return nil
 }

@@ -17,6 +17,8 @@ See [setup.md](setup.md) for configuration and OIDC provider setup.
 | GET | `/metrics` | Bearer | Monitoring+ | Prometheus metrics |
 | POST | `/api/v1/containers` | Bearer | Manager | Load a container |
 | DELETE | `/api/v1/containers/{name}` | Bearer | Manager | Unload a container |
+| POST | `/api/v1/containers/{name}/key-check` | Bearer | Manager | Check the key of a container's volume |
+| POST | `/api/v1/data-key/check` | Bearer | Manager | Check the key of this enclave's `/data` |
 | PUT | `/api/v1/tls` | Bearer | Manager | Rotate intermediary CA cert+key |
 | PUT | `/api/v1/attestation-servers` | Bearer | Manager | Update attestation servers (URLs + tokens) |
 | PUT | `/api/v1/clock/config` | Bearer | Manager | Pin the clock monitor (key, incident URL) |
@@ -37,6 +39,42 @@ Always returns 200 with no authentication.
 ```json
 { "status": "ok" }
 ```
+
+---
+
+### POST /api/v1/containers/{name}/key-check
+
+### POST /api/v1/data-key/check
+
+Read a key in use from every vault of its group and test it on the header of
+the data it opens. Nothing is created, moved or changed, and apps keep
+running. Every vault records the read. One check runs at a time on an enclave.
+
+**Response** `200 OK`
+
+```json
+{
+  "handle": "apps.privasys.org/<app>/storage-kek/v3",
+  "result": "pass",
+  "threshold": 2,
+  "agreeing": 4,
+  "members": [{ "endpoint": "vault-1.example:8443", "state": "ok" }],
+  "opens_data": "yes",
+  "checked_at": "2026-12-30T21:00:00Z"
+}
+```
+
+- `pass`: every vault returned a right share, and the key opens the data.
+- `fail`: definite evidence only. A vault answered that it does not hold the
+  key (`absent`, `deleted`), returned a wrong or repeated share (`wrong`,
+  `repeated`), or no key the vaults give opens the data (`opens_data: "no"`).
+- `unknown`: anything else, with `reason`: a vault that did not answer or
+  refused, a share too few others confirm, a test that could not be made, less
+  than 2 GiB of memory available, or a key that moved during the check.
+
+**Response** `409 Conflict`, with `code`: `key_check_running` (another check),
+`key_moving` or `data_key_busy` (a rotation or renewal of this key).
+**Response** `404 Not Found`: no such container, or no key held by the vaults.
 
 ---
 
