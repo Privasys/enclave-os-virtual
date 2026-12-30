@@ -282,3 +282,59 @@ func TestOnReadReportsEveryVault(t *testing.T) {
 		t.Fatalf("confirmed margin %+v", got)
 	}
 }
+
+// A generation is lost only on what the vaults answer now.
+func TestGenerationLost(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(vs map[string]*fakeVault)
+		want  string
+	}{
+		{"complete", func(map[string]*fakeVault) {}, ""},
+		{"absent everywhere", func(vs map[string]*fakeVault) {
+			for _, v := range vs {
+				delete(v.created, "k/v2")
+			}
+		}, ""},
+		{"on some only", func(vs map[string]*fakeVault) { delete(vs["b:1"].created, "k/v2") }, "a:1 unproven, b:1 absent, c:1 unproven"},
+		{"deleted somewhere", func(vs map[string]*fakeVault) {
+			vs["a:1"].tombstones, vs["a:1"].deleted = true, map[string]bool{"k/v2": true}
+		}, "a:1 deleted, b:1 unproven, c:1 unproven"},
+		{"a vault away", func(vs map[string]*fakeVault) { delete(vs, "c:1") }, ""},
+		{"a vault away, another without it", func(vs map[string]*fakeVault) {
+			delete(vs, "c:1")
+			delete(vs["b:1"].created, "k/v2")
+		}, "a:1 unproven, b:1 absent, c:1 no_answer"},
+		{"a wrong share", func(vs map[string]*fakeVault) {
+			vs["b:1"].shares["k/v2"] = damaged(bytes.Clone(vs["b:1"].shares["k/v2"]))
+		}, "a:1 ok, b:1 wrong, c:1 ok"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := three()
+			fleet(t, vs)
+			seed(t, "k/v2", material, vs["a:1"], vs["b:1"], vs["c:1"])
+			tc.setup(vs)
+			got := GenerationLost(context.Background(), zap.NewNop(), cfgOf("a:1", "b:1", "c:1"), "k/v2", hex.EncodeToString(material), nil, nil)
+			if describe(got) != tc.want {
+				t.Fatalf("got %q, want %q", describe(got), tc.want)
+			}
+		})
+	}
+}
+
+// A retry that finds a damaged generation reports it as lost, whichever share
+// is wrong, and never takes the key the wrong share gives.
+func TestARetryReportsADamagedGeneration(t *testing.T) {
+	for _, which := range []string{"a:1", "b:1", "c:1"} {
+		vs := three()
+		fleet(t, vs)
+		seed(t, "k/v2", material, vs["a:1"], vs["b:1"], vs["c:1"])
+		damaged(vs[which].shares["k/v2"])
+		c := cfgOf("a:1", "b:1", "c:1")
+		_, _, _, err := Renew(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", "g", material, nil, nil, false)
+		var rb *ReadBackError
+		if !errors.As(err, &rb) || !rb.GivenUp || !strings.Contains(describe(rb.Members), which+" wrong") {
+			t.Fatalf("%s: %v", which, err)
+		}
+	}
+}

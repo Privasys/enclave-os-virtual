@@ -72,6 +72,7 @@ import (
 	"github.com/Privasys/enclave-os-virtual/internal/launcher"
 	"github.com/Privasys/enclave-os-virtual/internal/network"
 	"github.com/Privasys/enclave-os-virtual/internal/sessionrelay"
+	"github.com/Privasys/enclave-os-virtual/internal/bootstrap"
 	"github.com/Privasys/enclave-os-virtual/internal/stalekeys"
 	"github.com/Privasys/enclave-os-virtual/internal/trustedtime"
 	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
@@ -140,6 +141,9 @@ type Config struct {
 	// move could not discard, served on GET /api/v1/key-health; nil means
 	// the list could not be read, and the route says so.
 	StaleKeys *stalekeys.Store
+	// GivenUp lists the /data key generations a renewal gave up. nil: the
+	// list on /data could not be read.
+	GivenUp *bootstrap.GivenUpStore
 
 	// Addr is the listen address (default "localhost:9443").
 	// The server listens on plain HTTP — TLS is handled by Caddy.

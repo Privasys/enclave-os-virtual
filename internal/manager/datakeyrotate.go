@@ -10,6 +10,7 @@ package manager
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -93,11 +94,23 @@ func (s *Server) handleRotateDataKey(w http.ResponseWriter, r *http.Request) {
 // manager's own OIDC verifier (the pinned issuer key set) checks the step-up
 // tokens of any destroyed marks the bundle carries.
 func (s *Server) renewConfig() bootstrap.Config {
-	var c bootstrap.Config
+	c := bootstrap.Config{GivenUp: s.cfg.GivenUp}
 	if s.verifier != nil {
 		c.VerifyLastingApproval = s.verifier.VerifyLastingApproval
 	}
 	return c
+}
+
+// renewFailure is the answer to a renewal that failed. generation_outcome
+// tells the control plane which generation to name next: "given_up", a later
+// one; "retry", the same one again.
+func renewFailure(handle string, err error) map[string]string {
+	outcome := "retry"
+	var gone *bootstrap.GivenUpError
+	if errors.As(err, &gone) && gone.Handle == handle {
+		outcome = "given_up"
+	}
+	return map[string]string{"error": err.Error(), "generation": handle, "generation_outcome": outcome}
 }
 
 func (s *Server) handleRenewDataKey(w http.ResponseWriter, r *http.Request) {
@@ -125,7 +138,7 @@ func (s *Server) handleRenewDataKey(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.recordStale(err)
 		s.log.Error("data-key renewal failed", zap.Error(err))
-		s.jsonError(w, http.StatusBadGateway, err.Error())
+		s.writeJSON(w, http.StatusBadGateway, renewFailure(bundle.Handle, err))
 		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"device": device, "from": from, "to": to, "renewed": from != to})

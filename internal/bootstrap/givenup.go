@@ -1,0 +1,231 @@
+package bootstrap
+
+// Generations of the /data key a renewal gave up.
+//
+// A renewal that fails can leave its new generation on some of the vaults. A
+// vault never creates a handle twice, so that generation can never be
+// complete, and the next renewal must name a later one. This list, on the
+// encrypted /data volume, is what lets a renewal step over it: only over a
+// generation this runtime found to be lost, never on the control plane's word.
+//
+// What a given-up generation left on the vaults may still be the /data key.
+// So each one stays listed until it has expired there, and the manager shows
+// the list on GET /api/v1/key-health, for a retire or a revoke to cover it.
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Privasys/enclave-os-virtual/internal/vaultkey"
+)
+
+// GivenUpPath is where the list lives.
+const GivenUpPath = "/data/manager-given-up-generations.json"
+
+// maxGenerationStep is how far past the header's generation a renewal may go:
+// at most 8 given-up ones in between.
+const maxGenerationStep = 9
+
+// givenUpKept is how long an entry stays listed. A vault key expires 90 days
+// after its creation.
+const givenUpKept = 100 * 24 * time.Hour
+
+// GivenUpGeneration is one generation a renewal gave up. Nothing in it is
+// secret.
+type GivenUpGeneration struct {
+	Handle       string `json:"handle"`
+	SourceHandle string `json:"source_handle"`
+	// Endpoints is the group it was created on, and Members what each vault
+	// answered when it was given up.
+	Endpoints []string              `json:"endpoints"`
+	Members   []vaultkey.MemberRead `json:"members"`
+	At        time.Time             `json:"at"`
+}
+
+// GivenUpStore is the persisted list.
+type GivenUpStore struct {
+	mu      sync.Mutex
+	path    string
+	entries []GivenUpGeneration
+}
+
+// OpenGivenUp loads path; a missing file is an empty list. An unreadable or
+// corrupt one is an error: it must never read as empty.
+func OpenGivenUp(path string) (*GivenUpStore, error) {
+	s := &GivenUpStore{path: path}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &s.entries); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// List returns the entries not yet expired, never nil.
+func (s *GivenUpStore) List() []GivenUpGeneration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.live()
+}
+
+func (s *GivenUpStore) live() []GivenUpGeneration {
+	out := make([]GivenUpGeneration, 0, len(s.entries))
+	for _, e := range s.entries {
+		if time.Since(e.At) < givenUpKept {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// has reports whether handle is listed, expired or not. A nil list has none.
+func (s *GivenUpStore) has(handle string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.ContainsFunc(s.entries, func(e GivenUpGeneration) bool { return e.Handle == handle })
+}
+
+// add records e and returns only once it is on the disk.
+func (s *GivenUpStore) add(e GivenUpGeneration) error {
+	if s == nil {
+		return errors.New("the list of given-up generations on /data could not be read")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := append(slices.DeleteFunc(s.live(), func(o GivenUpGeneration) bool { return o.Handle == e.Handle }), e)
+	raw, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	if err := writeSynced(s.path, raw); err != nil {
+		return err
+	}
+	s.entries = next
+	return nil
+}
+
+// writeSynced replaces path with raw, owner-only, flushed before it returns.
+func writeSynced(path string, raw []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".given-up-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(raw)
+	err = errors.Join(err, tmp.Chmod(0o600), tmp.Sync(), tmp.Close())
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// GivenUpError is a renewal that failed and whose generation can never be
+// used: it is on the list, and the next renewal must name a later one. Any
+// other error of RenewDataDEK leaves the same generation to be tried again.
+type GivenUpError struct {
+	Handle string
+	Err    error
+}
+
+func (e *GivenUpError) Error() string {
+	return fmt.Sprintf("generation %s is given up, name a later one: %v", e.Handle, e.Err)
+}
+
+func (e *GivenUpError) Unwrap() error { return e.Err }
+
+// splitGeneration splits a handle into what comes before its /v<N>, and N.
+func splitGeneration(handle string) (string, int, error) {
+	i := strings.LastIndex(handle, "/v")
+	if i < 0 {
+		return "", 0, fmt.Errorf("handle %q has no /v<N> generation", handle)
+	}
+	n, err := strconv.Atoi(handle[i+2:])
+	if err != nil || n < 1 || handle[i+2:] != strconv.Itoa(n) {
+		return "", 0, fmt.Errorf("handle %q has no /v<N> generation", handle)
+	}
+	return handle[:i], n, nil
+}
+
+// skippedGenerations returns the generations between from (the header's) and
+// to (the bundle's), or an error when to is not a later generation of the same
+// key within maxGenerationStep.
+func skippedGenerations(from, to string) ([]string, error) {
+	stem, n, err := splitGeneration(from)
+	if err != nil {
+		return nil, err
+	}
+	toStem, m, err := splitGeneration(to)
+	if err != nil {
+		return nil, err
+	}
+	if toStem != stem || m <= n || m > n+maxGenerationStep {
+		return nil, fmt.Errorf("bundle handle %q is not one of the next %d generations of %q", to, maxGenerationStep, from)
+	}
+	var out []string
+	for i := n + 1; i < m; i++ {
+		out = append(out, stem+"/v"+strconv.Itoa(i))
+	}
+	return out, nil
+}
+
+// evidenceFunc asks the vaults whether a generation can never be complete;
+// nil when nothing shows it.
+type evidenceFunc func(handle string) *GivenUpGeneration
+
+// allowSkips lets a renewal step over skipped only when each one is on the
+// list. One that is not (the list was lost, or the control plane is wrong) is
+// asked of the vaults now, and listed when they show it is lost.
+func allowSkips(s *GivenUpStore, skipped []string, evidence evidenceFunc) error {
+	for _, h := range skipped {
+		if s.has(h) {
+			continue
+		}
+		e := evidence(h)
+		if e == nil {
+			return fmt.Errorf("generation %s would be skipped, but this enclave did not give it up and its vaults do not show it is lost", h)
+		}
+		if err := s.add(*e); err != nil {
+			return fmt.Errorf("record the given-up generation %s: %w", h, err)
+		}
+	}
+	return nil
+}
+
+// settle decides what a failed renewal to handle leaves: a *GivenUpError only
+// when the vaults show the generation is lost AND that is on the disk;
+// otherwise err, and the same generation is tried again.
+func settle(s *GivenUpStore, handle string, err error, evidence evidenceFunc) error {
+	e := evidence(handle)
+	if e == nil {
+		return err
+	}
+	if aerr := s.add(*e); aerr != nil {
+		return fmt.Errorf("%w (the generation is lost, but that could not be recorded on /data, so it is not given up: %v)", err, aerr)
+	}
+	return &GivenUpError{Handle: handle, Err: err}
+}

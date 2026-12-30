@@ -186,6 +186,14 @@ func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, new
 	}
 	narrowed := res.Narrowed
 	dst.Material = material
+	// On a retry the new handle may hold shares that disagree: the key in use
+	// tells which are right, and the read-back then reports the others.
+	dst.TestKey = func(k string) error {
+		if subtle.ConstantTimeCompare([]byte(k), []byte(hex.EncodeToString(material))) != 1 {
+			return errors.New("not the key in use")
+		}
+		return nil
+	}
 	hexKey, origin, existed, err := resolveOrProvision(ctx, log, dst, newHandle, grant, imageDigest, appID, plan)
 	if err != nil && narrowed {
 		// The vaults refused the narrowed create (the grant's policy is not a

@@ -45,6 +45,9 @@ type Config struct {
 	// (signature, issuer and audience, not expiry). The manager sets it for a
 	// renewal; without it a renewal that carries marks is refused.
 	VerifyLastingApproval vaultkey.LastingApprovalVerifier
+	// GivenUp lists the /data key generations earlier renewals gave up. nil
+	// when the list could not be read: a renewal then skips and gives up none.
+	GivenUp *GivenUpStore
 }
 
 // Run executes a single bootstrap attempt. Safe to invoke as a

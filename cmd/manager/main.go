@@ -28,6 +28,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/Privasys/enclave-os-virtual/internal/auth"
+	"github.com/Privasys/enclave-os-virtual/internal/bootstrap"
 	"github.com/Privasys/enclave-os-virtual/internal/enclaveauth"
 	"github.com/Privasys/enclave-os-virtual/internal/fileperm"
 	"github.com/Privasys/enclave-os-virtual/internal/launcher"
@@ -296,6 +297,12 @@ func runServe(args []string) error {
 		staleKeys = nil
 	}
 
+	givenUp, err := bootstrap.OpenGivenUp(bootstrap.GivenUpPath)
+	if err != nil {
+		log.Error("list of given-up key generations unreadable: key-health will report it", zap.String("path", bootstrap.GivenUpPath), zap.Error(err))
+		givenUp = nil
+	}
+
 	// Configure launcher.
 	launcherCfg := launcher.Config{
 		StaleKeys:         staleKeys,
@@ -352,6 +359,7 @@ func runServe(args []string) error {
 
 	mgrCfg := manager.Config{
 		StaleKeys:        staleKeys,
+		GivenUp:          givenUp,
 		Addr:             ":9443",
 		PlatformHostname: platformHostname,
 		ImageProfile:     profile,

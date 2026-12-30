@@ -230,7 +230,7 @@ func choose(answers []memberAnswer, threshold int, test func(keyHex string) erro
 			return &all[i], nil
 		}
 	}
-	return nil, fmt.Errorf("vaultkey: the vaults return shares that disagree (%s) and none of the %d possible keys opens the volume: %w", describe(reads(answers)), len(all), lastErr)
+	return nil, fmt.Errorf("vaultkey: the vaults return shares that disagree (%s) and none of the %d possible keys is the right one: %w", describe(reads(answers)), len(all), lastErr)
 }
 
 func reads(answers []memberAnswer) []MemberRead {
@@ -352,4 +352,51 @@ func readBackNew(ctx context.Context, log *zap.Logger, dst Config, handle, keyHe
 		return err
 	}
 	return readBack(ctx, log, dst, opts, handle, keyHex, true)
+}
+
+// GenerationLost asks every vault of cfg about handle, a generation meant to
+// hold keyHex, and returns what they answered when it can never be complete:
+// some vault holds it and another answers that it does not, a vault has
+// deleted it, or a returned share is not the key's. A vault never creates a
+// handle twice, so none of these can be repaired. nil means nothing shows it:
+// absent everywhere, complete, or not enough answers.
+//
+// Call it only once the create has finished. It asks who holds the key before
+// it reads any share, so a generation some vault may still discard is not read
+// when that already settles it.
+func GenerationLost(ctx context.Context, log *zap.Logger, cfg Config, handle, keyHex string, imageDigest, appID []byte) []MemberRead {
+	opts, err := optsFor(ctx, cfg, imageDigest, appID)
+	if err != nil {
+		return nil
+	}
+	rs := make([]MemberRead, len(cfg.Endpoints))
+	n := map[string]int{}
+	for i, ep := range cfg.Endpoints {
+		err := keyInfoAt(ctx, ep, opts, handle)
+		state := StateNoAnswer
+		switch {
+		case err == nil:
+			state = StateUnproven
+		case vault.IsKeyDeleted(err):
+			state = StateDeleted
+		case vault.IsKeyNotFound(err):
+			state = StateAbsent
+		case strings.Contains(err.Error(), "policy.principals"):
+			state = StateDenied
+		}
+		rs[i] = MemberRead{ep, state}
+		n[state]++
+	}
+	held := n[StateUnproven] + n[StateDenied]
+	switch {
+	case n[StateDeleted] > 0, held > 0 && n[StateAbsent] > 0:
+		return rs
+	case held != len(rs):
+		return nil
+	}
+	var rb *ReadBackError
+	if errors.As(readBack(ctx, log, cfg, opts, handle, keyHex, true), &rb) && rb.GivenUp {
+		return rb.Members
+	}
+	return nil
 }

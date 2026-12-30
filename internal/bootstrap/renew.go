@@ -25,8 +25,8 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"strconv"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -36,24 +36,13 @@ import (
 // luksSpareTokenID holds a locator only while the header's is being replaced.
 const luksSpareTokenID = "8"
 
-// nextGeneration returns handle with its trailing /v<N> bumped to /v<N+1>.
-func nextGeneration(handle string) (string, error) {
-	i := strings.LastIndex(handle, "/v")
-	if i < 0 {
-		return "", fmt.Errorf("handle %q has no /v<N> generation", handle)
-	}
-	n, err := strconv.Atoi(handle[i+2:])
-	if err != nil || n < 1 {
-		return "", fmt.Errorf("handle %q has no /v<N> generation", handle)
-	}
-	return handle[:i] + "/v" + strconv.Itoa(n+1), nil
-}
-
 // RenewDataDEK re-creates the /data DEK on device under the bundle's handle
-// (the next generation of the one in the header), with the same material, on
-// the constellation the bundle addresses, then points the header at it.
+// (the next generation of the one in the header, or a later one past those
+// this enclave gave up: givenup.go), with the same material, on the
+// constellation the bundle addresses, then points the header at it.
 // Idempotent: a header already on the bundle's handle is left alone. Returns
-// the handles before and after.
+// the handles before and after. A *GivenUpError says the bundle's generation
+// can never be used; after any other error the same one may be tried again.
 func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device string, b *RotateBundle) (string, string, error) {
 	cfg = applyDefaults(cfg)
 	if !isLuks(ctx, device) {
@@ -82,12 +71,12 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 		}
 		return loc.Handle, loc.Handle, nil
 	}
-	next, err := nextGeneration(loc.Handle)
+	skipped, err := skippedGenerations(loc.Handle, b.Handle)
 	if err != nil {
 		return "", "", fmt.Errorf("renew: %w", err)
 	}
-	if b.Handle != next {
-		return "", "", fmt.Errorf("renew: bundle handle %q is not the next generation of %q", b.Handle, loc.Handle)
+	if cfg.GivenUp.has(b.Handle) {
+		return "", "", &GivenUpError{Handle: b.Handle, Err: errors.New("renew: an earlier renewal gave it up")}
 	}
 
 	oldHex, err := reconstructDEK(ctx, log, cfg, device, loc)
@@ -123,9 +112,35 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 		PinnedAttestationServers: []string{b.attestationServer(loc)},
 		AttestationToken:         b.AttestationToken,
 	}
+	// lost asks the target's vaults, then the header's when the renewal is a
+	// move, whether a generation can never be complete. Its own time limit:
+	// the renewal may have failed because ctx ended.
+	lost := func(handle string) *GivenUpGeneration {
+		ectx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		groups := []vaultkey.Config{dst}
+		if !sameConstellation(loc, b) {
+			groups = append(groups, src)
+		}
+		for _, g := range groups {
+			if members := vaultkey.GenerationLost(ectx, log, g, handle, oldHex, nil, appID); members != nil {
+				return &GivenUpGeneration{Handle: handle, SourceHandle: loc.Handle, Endpoints: g.Endpoints, Members: members, At: time.Now().UTC()}
+			}
+		}
+		return nil
+	}
+	if err := allowSkips(cfg.GivenUp, skipped, lost); err != nil {
+		return "", "", fmt.Errorf("renew: %w", err)
+	}
 	newHex, origin, _, err := vaultkey.Renew(ctx, log, src, dst, loc.Handle, b.Handle, b.Grant, oldDEK, nil, appID, false)
 	if err != nil {
-		return "", "", fmt.Errorf("renew: create the new generation: %w", err)
+		err = settle(cfg.GivenUp, b.Handle, fmt.Errorf("renew: create the new generation: %w", err), lost)
+		var gone *GivenUpError
+		if errors.As(err, &gone) {
+			log.Error("DATA KEY GENERATION GIVEN UP: the header stays on the current one, and the next renewal must name a later one",
+				zap.String("generation", b.Handle), zap.String("header", loc.Handle), zap.Error(gone.Err))
+		}
+		return "", "", err
 	}
 	if subtle.ConstantTimeCompare([]byte(newHex), []byte(oldHex)) != 1 {
 		return "", "", fmt.Errorf("renew: %s holds a different key than %s; header left on the old handle", b.Handle, loc.Handle)
