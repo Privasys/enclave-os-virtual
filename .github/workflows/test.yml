@@ -77,6 +77,14 @@ jobs:
       - name: Test
         run: go test ./... -count=1 -race -tags testhooks
 
+      # The Caddy RA-TLS plugin is a module of its own, so ./... above does
+      # not reach it.
+      - name: Vet and test the Caddy RA-TLS plugin
+        working-directory: caddy/ratls
+        run: |
+          go vet ./...
+          go test ./... -count=1 -race
+
       # Mount and filesystem-encryption behaviour only shows as root: the
       # read-only bind reaching a container's (slave) mount view, holder
       # folders on a real ext4 loop device. Run as a normal user these tests
