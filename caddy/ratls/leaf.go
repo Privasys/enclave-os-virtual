@@ -18,11 +18,12 @@ import (
 // Leaf keys are package state, not module state: Caddy re-provisions modules
 // on every config load, and a deploy that only changes extension values must
 // re-mint the certificate with the SAME key so a deterministic quote minted
-// for that key stays valid. A key lives leafLifetime; the previous key of a
+// for that key stays valid. A key is served until
+// leafMargin before the end of its leafLifetime; the previous key of a
 // name is kept for previousRetention so a client that received the old leaf
 // just before a rotation can still be answered.
 
-// previousRetention is how long a rotated key stays answerable.
+// previousRetention is how long a key stays answerable past its lifetime.
 const previousRetention = 15 * time.Minute
 
 // leafPurgeInterval is how often keys past their retention are dropped.
@@ -63,8 +64,8 @@ var leaves = struct {
 	purged time.Time
 }{bySNI: map[string]*leafKey{}, bySPKI: map[[32]byte]*leafKey{}}
 
-// leafKeyFor returns the current key of an SNI, rotating it when it is older
-// than leafLifetime and purging keys past their retention. now is the
+// leafKeyFor returns the current key of an SNI, rotating it when its
+// certificate has leafMargin or less left, and purging keys past their retention. now is the
 // issuing time (see clock.go): a key's age sets its certificate's validity.
 func leafKeyFor(sni string, now time.Time) *leafKey {
 	leaves.mu.Lock()
@@ -82,7 +83,7 @@ func leafKeyFor(sni string, now time.Time) *leafKey {
 			}
 		}
 	}
-	if lk, ok := leaves.bySNI[sni]; ok && now.Sub(lk.created) < leafLifetime {
+	if lk, ok := leaves.bySNI[sni]; ok && now.Sub(lk.created) < leafLifetime-leafMargin {
 		return lk
 	}
 	lk, err := newLeafKey(sni, now)

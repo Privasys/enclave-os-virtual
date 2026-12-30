@@ -85,6 +85,15 @@ func init() {
 // its key.
 const leafLifetime = 24 * time.Hour
 
+// leafMargin is how long before its certificate expires a key stops being
+// served: a client that connects later, or whose clock is ahead, must never be
+// handed a leaf that is about to expire.
+const leafMargin = time.Hour
+
+// remintPause is the wait after a leaf could not be replaced, while the one
+// before it still serves.
+const remintPause = time.Minute
+
 // RATLSCertGetter serves the RA-TLS v2 leaf of every SNI. It is registered
 // under "tls.get_certificate" so Caddy calls GetCertificate on every handshake.
 type RATLSCertGetter struct {
@@ -128,6 +137,9 @@ type cachedCert struct {
 	spkiHash [32]byte
 	notAfter time.Time
 	exts     extStamp
+	// retryAt: the leaf of the next key could not be minted, and is not tried
+	// again before this time.
+	retryAt time.Time
 }
 
 // extStamp identifies one version of a name's extensions file. The manager
@@ -252,7 +264,7 @@ func (g *RATLSCertGetter) Provision(ctx caddy.Context) error {
 // this instance's cache when its key is still current, minted otherwise. A
 // config reload (new instance) re-mints with the same key, and so does a new
 // version of the name's extensions file (extStamp), so extension changes never
-// rotate the key before its 24 hours are up.
+// rotate the key before its time (leafLifetime less leafMargin).
 func (g *RATLSCertGetter) GetCertificate(_ context.Context, hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	sni := hello.ServerName
 	if !validSNI(sni) {
@@ -297,13 +309,29 @@ func (g *RATLSCertGetter) GetCertificate(_ context.Context, hello *tls.ClientHel
 	g.mu.RLock()
 	c, ok := g.cache[sni]
 	g.mu.RUnlock()
-	if ok && c.spkiHash == lk.spkiHash && now.Before(c.notAfter) && c.exts.same(stamp) {
+	// The key moves on leafMargin before the leaf expires. Until then a leaf
+	// whose attested values are current can stand in for one that cannot be
+	// minted; one with older values never does.
+	usable := ok && now.Before(c.notAfter) && c.exts.same(stamp)
+	if usable && (c.spkiHash == lk.spkiHash || now.Before(c.retryAt)) {
 		return c.cert, nil
 	}
 
 	cert, notAfter, err := g.mint(lk, sni, hello, now)
 	if err != nil {
-		return nil, err
+		if !usable {
+			return nil, err
+		}
+		g.logger.Error("RA-TLS v2 certificate not replaced; the current one serves until it expires",
+			zap.String("server_name", sni), zap.Time("not_after", c.notAfter), zap.Error(err))
+		kept := *c
+		kept.retryAt = now.Add(remintPause)
+		g.mu.Lock()
+		if g.cache[sni] == c {
+			g.cache[sni] = &kept
+		}
+		g.mu.Unlock()
+		return c.cert, nil
 	}
 	g.mu.Lock()
 	g.cache[sni] = &cachedCert{cert: cert, spkiHash: lk.spkiHash, notAfter: notAfter, exts: stamp}

@@ -2,13 +2,17 @@ package ratls
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -202,5 +206,124 @@ func TestDirectMarkerCacheIsBounded(t *testing.T) {
 	direct.mu.Unlock()
 	if n > maxDirectMarkers {
 		t.Fatalf("%d cached markers, want at most %d", n, maxDirectMarkers)
+	}
+}
+
+// A key is replaced while its leaf still has leafMargin left, so no leaf is
+// ever served near its end; before that, the key and its leaf stay.
+func TestNoLeafIsServedInItsLastHour(t *testing.T) {
+	g := leafGetter(t, "app.example")
+	prev := clock
+	t.Cleanup(func() { clock = prev })
+	created := time.Now().UTC().Truncate(time.Minute)
+	served := func(age time.Duration) *x509.Certificate {
+		t.Helper()
+		at := created.Add(age)
+		clock = &issueClock{fetch: func(context.Context) (time.Time, error) { return at, nil }, host: time.Now, log: func(string, error) {}}
+		cert, err := g.GetCertificate(context.Background(), &tls.ClientHelloInfo{ServerName: "app.example"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if left := leaf.NotAfter.Sub(at); left < leafMargin {
+			t.Fatalf("at %s the leaf served has %s left", age, left)
+		}
+		return leaf
+	}
+	first := served(0)
+	last := served(leafLifetime - leafMargin - time.Second)
+	if string(last.RawSubjectPublicKeyInfo) != string(first.RawSubjectPublicKeyInfo) || !last.NotAfter.Equal(created.Add(leafLifetime)) {
+		t.Fatal("the key was replaced too early, or its leaf does not end with it")
+	}
+	next := served(leafLifetime - leafMargin)
+	if string(next.RawSubjectPublicKeyInfo) == string(first.RawSubjectPublicKeyInfo) {
+		t.Fatal("the key is still served with an hour left")
+	}
+	// A client that got the old leaf just before can still be answered.
+	if leafBySPKI(sha256.Sum256(first.RawSubjectPublicKeyInfo)) == nil {
+		t.Fatal("the replaced key is not answerable")
+	}
+	for _, age := range []time.Duration{leafLifetime - time.Second, leafLifetime, leafLifetime + time.Second} {
+		served(age)
+	}
+}
+
+type countingSigner struct {
+	crypto.Signer
+	fail  bool
+	calls int
+}
+
+func (s *countingSigner) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	s.calls++
+	if s.fail {
+		return nil, errors.New("no signature")
+	}
+	return s.Signer.Sign(r, digest, opts)
+}
+
+// A leaf that cannot be replaced serves until it expires, and the next one is
+// tried once a minute, not at every connection. It never serves with values
+// the manager has replaced since.
+func TestALeafThatCannotBeReplacedServesUntilItExpires(t *testing.T) {
+	g := leafGetter(t, "app.example")
+	signer := &countingSigner{Signer: g.caKey}
+	g.caKey = signer
+	prev := clock
+	t.Cleanup(func() { clock = prev })
+	created := time.Now().UTC().Truncate(time.Minute)
+	get := func(age time.Duration) (*tls.Certificate, error) {
+		at := created.Add(age)
+		clock = &issueClock{fetch: func(context.Context) (time.Time, error) { return at, nil }, host: time.Now, log: func(string, error) {}}
+		return g.GetCertificate(context.Background(), &tls.ClientHelloInfo{ServerName: "app.example"})
+	}
+	first, err := get(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer.fail, signer.calls = true, 0
+	due := leafLifetime - leafMargin
+	for i := range 50 {
+		if c, err := get(due + time.Duration(i)*time.Second); err != nil || c != first {
+			t.Fatalf("the current leaf is not served: %v", err)
+		}
+	}
+	if signer.calls != 1 {
+		t.Fatalf("%d tries within a minute, want 1", signer.calls)
+	}
+	if c, err := get(due + remintPause); err != nil || c != first || signer.calls != 2 {
+		t.Fatalf("not tried again after the pause: %d tries, %v", signer.calls, err)
+	}
+	if _, err := get(leafLifetime); err == nil {
+		t.Fatal("an expired leaf is served")
+	}
+	signer.fail = false
+	next, err := get(due + 5*time.Minute)
+	if err != nil || next == first {
+		t.Fatalf("not replaced once it can be: %v", err)
+	}
+
+	// The same failure, with new values published: no stand-in.
+	g = leafGetter(t, "app.example")
+	signer = &countingSigner{Signer: g.caKey}
+	g.caKey = signer
+	if _, err := get(0); err != nil {
+		t.Fatal(err)
+	}
+	signer.fail = true
+	file := filepath.Join(g.ExtensionsDir, "app.example.json")
+	if err := os.WriteFile(file+".new", []byte(`{"extensions":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(file+".new", file); err != nil {
+		t.Fatal(err)
+	}
+	for _, age := range []time.Duration{time.Hour, due} {
+		if _, err := get(age); err == nil {
+			t.Fatal("a leaf with replaced values is served")
+		}
 	}
 }
