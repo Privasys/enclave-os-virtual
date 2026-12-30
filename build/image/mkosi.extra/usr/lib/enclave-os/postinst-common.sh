@@ -70,5 +70,9 @@ JobRunningTimeoutSec=15min
 DROPIN
 echo "data-crypt device timeout drop-in installed"
 
+# An image is replaced as a whole and never updates or reboots itself. Ubuntu
+# enables these timers; with no transfer definition they do nothing today.
+systemctl mask systemd-sysupdate.timer systemd-sysupdate-reboot.timer
+
 # The guest clock is kept from NTS (etc/chrony/chrony.conf).
 systemctl enable chrony.service

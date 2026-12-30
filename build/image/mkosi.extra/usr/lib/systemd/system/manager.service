@@ -2,8 +2,11 @@
 Description=Enclave OS (Virtual) — Workload Manager
 Documentation=https://github.com/Privasys/enclave-os-virtual
 After=containerd.service caddy.service network-online.target data.mount luks-data.service container-volumes.service
-Requires=containerd.service caddy.service
-Wants=network-online.target container-volumes.service
+Requires=containerd.service
+# Caddy is wanted, not required: with Requires, its restart after a crash
+# restarts the manager too, which stops every app. Caddy comes back by itself
+# with the routes it had (--resume).
+Wants=caddy.service network-online.target container-volumes.service
 
 [Service]
 Type=simple
