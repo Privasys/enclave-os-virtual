@@ -15,6 +15,7 @@ package vaultkey
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -167,7 +168,9 @@ func readSource(ctx context.Context, cfg Config, opts vault.DialOptions, handle,
 // newHandle on dst, keeping the key's policy. Same constellation: in place,
 // with oldHandle as predecessor. Another one: the policy is carried. Returns
 // the hex key dst holds under newHandle (the caller compares it with material:
-// a retried renewal finds newHandle created already) and its origin.
+// a retried renewal finds newHandle created already) and its origin. It returns
+// only once every vault of dst has given its share back (readBackNew); if not,
+// the error is a *ReadBackError and the key stays under oldHandle.
 //
 // With narrow, the new generation takes the GRANT's policy instead of the
 // carried one, which the vaults accept only if it narrows the carried policy
@@ -203,6 +206,9 @@ func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, new
 		if err := check.run(ctx); err != nil {
 			return "", "", NarrowResult{}, discardCarried(ctx, log, dst, oldHandle, newHandle, imageDigest, appID, err)
 		}
+		if err := readBackNew(ctx, log, dst, newHandle, hex.EncodeToString(material), imageDigest, appID); err != nil {
+			return "", "", NarrowResult{}, err
+		}
 		return hexKey, origin, NarrowResult{Reason: "the vaults refused the narrowed create"}, nil
 	}
 	// A retry that finds newHandle already created did not create it now, and
@@ -217,6 +223,13 @@ func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, new
 	// generation, so the renewal is then not reported done.
 	if err := check.run(ctx); err != nil {
 		return "", "", NarrowResult{}, discardCarried(ctx, log, dst, oldHandle, newHandle, imageDigest, appID, err)
+	}
+	// hexKey is only the copy this enclave split, or what a threshold gave on
+	// a retry. Every vault of the new group must return a right share of the
+	// key in use before the caller moves to newHandle. After the check above:
+	// a key that was read can no longer be discarded.
+	if err := readBackNew(ctx, log, dst, newHandle, hex.EncodeToString(material), imageDigest, appID); err != nil {
+		return "", "", NarrowResult{}, err
 	}
 	if narrowed && existed {
 		return hexKey, origin, NarrowResult{Reason: "the new generation already existed"}, nil
@@ -311,6 +324,9 @@ func Rotate(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, ne
 	}
 	if err := check.run(ctx); err != nil {
 		return "", "", false, discardCarried(ctx, log, dst, oldHandle, newHandle, imageDigest, appID, err)
+	}
+	if err := readBackNew(ctx, log, dst, newHandle, hexKey, imageDigest, appID); err != nil {
+		return "", "", false, err
 	}
 	return hexKey, origin, existed, nil
 }
@@ -636,6 +652,11 @@ func RetirePredecessor(ctx context.Context, log *zap.Logger, src, dst Config, ol
 		return nil
 	case subtle.ConstantTimeCompare([]byte(newHex), []byte(oldHex)) != 1:
 		return fmt.Errorf("%w: %q does not hold the value of %q", ErrNotRetired, newHandle, oldHandle)
+	}
+	// A rebuild needs a threshold only. Every vault must return a right share
+	// of the value, so nothing is deleted while the successor lacks one.
+	if err := readBack(ctx, log, dst, dstOpts, newHandle, oldHex, true); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotRetired, err)
 	}
 	// Each vault checks it holds the successor, recorded with this predecessor,
 	// and that it is one of the successor's members.

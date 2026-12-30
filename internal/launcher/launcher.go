@@ -2876,6 +2876,11 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		}
 	}
 	oldCfg := mkCfg(req.VaultEndpoints, req.VaultMrenclave, req.VaultAttestationServer)
+	// The old key opens this volume: if its shares disagree, the volume tells
+	// which key is the right one.
+	oldCfg.TestKey = func(k string) error {
+		return locked(func() error { return testVolumeKeyFn(l, req.Name, k) })
+	}
 	// The new handle's constellation: distinct fields when migrating across
 	// constellations, else the same set as the old (intra-constellation rotate).
 	newEndpoints, newMre, newAtt := req.NewVaultEndpoints, req.NewVaultMrenclave, req.NewVaultAttestationServer
@@ -2908,6 +2913,11 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		return locked(func() error {
 			if err := l.volMgr.AddKey(req.Name, oldDEK, newDEK); err != nil {
 				return fmt.Errorf("launcher: rotate add: %w", err)
+			}
+			// Every vault gave this key back (vaultkey.Rotate): it must also
+			// open the volume before anything moves to it.
+			if err := testVolumeKeyFn(l, req.Name, newDEK); err != nil {
+				return fmt.Errorf("launcher: rotate add: the new key does not open the volume; staying on %s: %w", req.OldHandle, err)
 			}
 			// The backup repository's password derives from the app key: move it
 			// now, while both keys are in hand. On failure the platform does not
@@ -2961,6 +2971,9 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 		oldDEK, _, _, err := vaultkey.ResolveOrProvision(ctx, l.log, oldCfg, req.OldHandle, "", digest, appID)
 		if err != nil {
 			return fmt.Errorf("launcher: rotate retire: reconstruct old key: %w", err)
+		}
+		if err := l.currentKeyReadBack(ctx, req.Name, req.OldHandle, digest); err != nil {
+			return fmt.Errorf("launcher: rotate retire: the old key stays on the volume: %w", err)
 		}
 		return locked(func() error {
 			if err := l.volMgr.RemoveKey(req.Name, oldDEK); err != nil {

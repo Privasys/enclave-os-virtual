@@ -95,7 +95,7 @@ func ResolveDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device str
 			}
 			return "", ErrNotVaultManaged
 		}
-		dek, err := reconstructDEK(ctx, log, cfg, locator)
+		dek, err := reconstructDEK(ctx, log, cfg, device, locator)
 		if err == nil {
 			// The locator this boot opened /data with: what the running
 			// manager confirms, never a fresh read of the disk.
@@ -116,7 +116,10 @@ func ResolveDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device str
 // reconstructDEK rebuilds the DEK from the constellation on a reboot.
 // Retries: this is boot-critical and both mgmt (bearer) and the vaults are
 // remote; transient unavailability must not fail an otherwise healthy boot.
-func reconstructDEK(ctx context.Context, log *zap.Logger, cfg Config, loc *vaultLocator) (string, error) {
+//
+// device tells which key is the right one when the vaults return shares that
+// disagree.
+func reconstructDEK(ctx context.Context, log *zap.Logger, cfg Config, device string, loc *vaultLocator) (string, error) {
 	appID, err := enclaveIDBytes(loc.EnclaveID)
 	if err != nil {
 		return "", err
@@ -149,6 +152,8 @@ func reconstructDEK(ctx context.Context, log *zap.Logger, cfg Config, loc *vault
 			// Checked against the image's pin (pinLocator).
 			PinnedAttestationServers: []string{loc.AttestationServer},
 			AttestationToken:         bearer,
+			TestKey:                  func(k string) error { return luksTestKey(ctx, device, k) },
+			OnRead:                   reportDataKeyRead,
 		}, loc.Handle, "" /* reconstruct only: no grant */, nil, appID)
 		if err != nil {
 			lastErr = err
@@ -166,6 +171,21 @@ func reconstructDEK(ctx context.Context, log *zap.Logger, cfg Config, loc *vault
 		return dek, nil
 	}
 	return "", fmt.Errorf("dek: giving up after retries: %w", lastErr)
+}
+
+// reportDataKeyRead says on the console when a vault did not give a right share
+// of the /data key: the boot goes on with the others, and the key is closer to
+// being lost.
+func reportDataKeyRead(m vaultkey.Margin, err error) {
+	for _, r := range m.Reads {
+		if r.State != vaultkey.StateOK && r.State != vaultkey.StateUnproven {
+			fmt.Fprintf(os.Stderr, "manager-bootstrap: WARNING: DATA KEY: vault %s answered %q (%d of %d gave a share, %d needed)\n",
+				r.Endpoint, r.State, m.Gave, m.Members, m.Threshold)
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "manager-bootstrap: WARNING: DATA KEY: %v\n", err)
+	}
 }
 
 // firstBootDEK redeems the pre-approval and creates the DEK on the

@@ -165,7 +165,7 @@ func RotateDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device stri
 	// 1. The current DEK, from the constellation the header names. This is the
 	//    same read the boot path performs, so a failure here means the old
 	//    constellation is already unreachable and the rotation must not start.
-	oldDEK, err := reconstructDEK(ctx, log, cfg, loc)
+	oldDEK, err := reconstructDEK(ctx, log, cfg, device, loc)
 	if err != nil {
 		return fmt.Errorf("rotate: read the current DEK: %w", err)
 	}
@@ -211,6 +211,11 @@ func RotateDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device stri
 	// 3. Both keys open the volume from here until step 5.
 	if err := luksAddKey(ctx, device, oldDEK, newDEK); err != nil {
 		return fmt.Errorf("rotate: add the new keyslot: %w", err)
+	}
+	// Every vault gave the new key back (vaultkey.Rotate); it must also open
+	// the volume before the header names it and the old keyslot goes.
+	if err := luksTestKey(ctx, device, newDEK); err != nil {
+		return fmt.Errorf("rotate: the new key does not open %s; the header stays on the old constellation: %w", device, err)
 	}
 
 	// 4. Commit: the header now names the new constellation.
@@ -263,6 +268,23 @@ func luksAddKey(ctx context.Context, device, oldHex, newHex string) error {
 	cmd := exec.CommandContext(ctx, "cryptsetup", "luksAddKey",
 		"--key-file", "/proc/self/fd/3", device, "/proc/self/fd/4")
 	cmd.ExtraFiles = []*os.File{existing, added}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// luksTestKey reports whether hexKey opens device's LUKS header, without
+// opening the volume. It needs the memory of the keyslot's KDF (1 GB for the
+// images' argon2id slots). Tests replace it.
+var luksTestKey = func(ctx context.Context, device, hexKey string) error {
+	f, err := pipeFor(hexKey)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	cmd := exec.CommandContext(ctx, "cryptsetup", "open", "--test-passphrase", "--key-file", "/proc/self/fd/3", device)
+	cmd.ExtraFiles = []*os.File{f}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}

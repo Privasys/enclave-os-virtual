@@ -33,7 +33,7 @@ func TestDecodeShareTooShort(t *testing.T) {
 
 // Mixed-generation reconstruction: shares from an aborted first fill
 // must never combine with shares of the live generation.
-func TestBestGroupPicksLargestQuorum(t *testing.T) {
+func TestChoosePicksLargestQuorum(t *testing.T) {
 	secretOld := bytes.Repeat([]byte{1}, dekSize)
 	secretNew := bytes.Repeat([]byte{2}, dekSize)
 	oldShares, err := vault.ShamirSplit(secretOld, 2, 4)
@@ -47,25 +47,20 @@ func TestBestGroupPicksLargestQuorum(t *testing.T) {
 
 	// Vault A kept a share of the aborted generation; B, C, D hold the
 	// live one.
-	byGen := map[string][]*vault.Share{
-		"old": {oldShares[0]},
-		"new": {newShares[1], newShares[2], newShares[3]},
+	at := func(gen string, s *vault.Share) memberAnswer {
+		return memberAnswer{state: StateUnproven, generation: gen, share: s}
 	}
-	best := bestGroup(byGen, 2)
-	if len(best) != 3 {
-		t.Fatalf("bestGroup picked %d shares, want 3", len(best))
+	best, err := choose([]memberAnswer{at("old", oldShares[0]), at("new", newShares[1]), at("new", newShares[2]), at("new", newShares[3])}, 2, nil)
+	if err != nil || len(best.members) != 3 {
+		t.Fatalf("choose: %v, %v", best, err)
 	}
-	dek, err := vault.ShamirReconstruct(best)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(dek, secretNew) {
+	if !bytes.Equal(best.key, secretNew) {
 		t.Error("reconstructed the wrong generation")
 	}
 
 	// No group meets the threshold -> nil.
-	if got := bestGroup(map[string][]*vault.Share{"old": {oldShares[0]}}, 2); got != nil {
-		t.Errorf("expected nil for sub-threshold groups, got %d shares", len(got))
+	if got, err := choose([]memberAnswer{at("old", oldShares[0])}, 2, nil); got != nil || err != nil {
+		t.Errorf("expected nil for sub-threshold groups, got %v, %v", got, err)
 	}
 }
 

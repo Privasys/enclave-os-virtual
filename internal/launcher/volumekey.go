@@ -84,6 +84,10 @@ func (l *Launcher) resolveVolumeKey(ctx context.Context, req LoadRequest, digest
 			EnclaveID:    l.cfg.EnclaveID,
 			EnclaveToken: l.cfg.EnclaveToken,
 			EgressFact:   egressPlan,
+			// Shares that disagree: the volume tells which key is the right
+			// one. What each vault answered goes to the status either way.
+			TestKey: func(k string) error { return testVolumeKeyFn(l, req.Name, k) },
+			OnRead:  func(m vaultkey.Margin, err error) { l.noteMargin(req.Name, req.KeyHandle, m, err) },
 			// Secure the LV BEFORE the DEK is created, so the two commit in an
 			// order we can recover from. A key created for a volume that then
 			// cannot be allocated (an exhausted pool is the common case) is

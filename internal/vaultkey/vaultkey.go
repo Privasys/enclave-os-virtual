@@ -20,7 +20,7 @@
 //	payload = generation(16) || X(1) || data(len(secret))
 //
 // Reconstruction groups shares by generation and uses the largest
-// group that meets the threshold.
+// set that agrees and meets the threshold (readback.go).
 package vaultkey
 
 import (
@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	ratls "enclave-os-mini/clients/go/ratls"
 	vault "github.com/Privasys/enclave-vaults-client/go/vault"
@@ -110,6 +111,14 @@ type Config struct {
 	// it). Must be dekSize bytes. Ignored when the handle already exists: the
 	// caller compares what comes back.
 	Material []byte
+	// TestKey, when set, reports whether a key (hex) opens the storage it is
+	// for. It is asked only when the vaults return shares that disagree, to
+	// tell which key is the right one (choose). Without it such a key is
+	// refused.
+	TestKey func(keyHex string) error
+	// OnRead, when set, is told what every vault answered each time an
+	// existing key is read, also when the read fails.
+	OnRead func(Margin, error)
 	// Gone names members of this (source) group that are gone for good
 	// (source_gone, gone.go). Set only for the source of an administrator's
 	// renewal; empty everywhere else.
@@ -336,18 +345,6 @@ func decodeRawShare(payload []byte) (string, *vault.Share, error) {
 	return "", s, err
 }
 
-// bestGroup picks the largest same-generation share group meeting the
-// threshold. Pure; unit-tested.
-func bestGroup(byGen map[string][]*vault.Share, threshold int) []*vault.Share {
-	var best []*vault.Share
-	for _, shares := range byGen {
-		if len(shares) >= threshold && len(shares) > len(best) {
-			best = shares
-		}
-	}
-	return best
-}
-
 // ResolveOrProvision returns the LUKS passphrase (hex of the 32-byte
 // DEK) and the attested key-origin string for the given handle.
 //
@@ -370,6 +367,8 @@ type collected struct {
 	notFound int // vaults that report the handle absent
 	deleted  int // vaults that report it deleted (a tombstone until expiry)
 	denied   int // vaults that hold it but refuse this measurement
+	// answers is every vault's answer, in endpoint order.
+	answers []memberAnswer
 	// undecodable is vaults that returned something for the handle that is
 	// not a share this runtime reads: the handle is there, in some form.
 	undecodable int
@@ -397,51 +396,88 @@ func (c collected) present() int {
 func collect(ctx context.Context, log *zap.Logger, cfg Config, opts vault.DialOptions, handle string, decode func([]byte) (string, *vault.Share, error)) collected {
 	c := collected{byGen: make(map[string][]*vault.Share)}
 	for _, ep := range cfg.Endpoints {
-		material, err := exportFrom(ctx, ep, opts, handle)
-		switch {
-		case err == nil:
-			gen, share, derr := decode(material)
-			if derr != nil {
-				log.Warn("undecodable share", zap.String("vault", ep), zap.Error(derr))
-				c.undecodable++
-				continue
-			}
-			c.byGen[gen] = append(c.byGen[gen], share)
-		case strings.Contains(err.Error(), "key not found"):
+		a, err := ask(ctx, ep, opts, handle, decode)
+		switch a.state {
+		case StateAbsent:
 			c.notFound++
-		case strings.Contains(err.Error(), "key deleted"):
+		case StateDeleted:
 			// A deleted handle stays a tombstone until its expiry: it is gone
 			// for a retire, but it can never be created again (never absent).
 			c.deleted++
-		case strings.Contains(err.Error(), "policy.principals"):
+		case StateDenied:
 			// The key EXISTS on this vault but our TEE is not in its policy
 			// (the upgrade gate). The vault holds material we are simply not
 			// authorised to export.
 			c.denied++
-		default:
+		case StateUndecodable:
+			log.Warn("undecodable share", zap.String("vault", ep), zap.Error(err))
+			c.undecodable++
+		case StateNoAnswer:
 			c.lastErr = err
 			c.unavailable++
 			log.Warn("vault unavailable", zap.String("vault", ep), zap.Error(err))
+		default:
+			c.byGen[a.generation] = append(c.byGen[a.generation], a.share)
 		}
+		c.answers = append(c.answers, a)
 	}
 	return c
 }
 
-// reconstruct rebuilds the DEK from the largest same-generation group meeting
-// threshold. ok is false when no group does.
-func (c collected) reconstruct(threshold int) (string, bool, error) {
-	best := bestGroup(c.byGen, threshold)
-	if best == nil {
-		return "", false, nil
+// ask exports one vault's share of handle. The state says what it answered;
+// a share is StateUnproven until it is compared with the others (choose).
+func ask(ctx context.Context, endpoint string, opts vault.DialOptions, handle string, decode func([]byte) (string, *vault.Share, error)) (memberAnswer, error) {
+	a := memberAnswer{endpoint: endpoint}
+	material, err := exportFrom(ctx, endpoint, opts, handle)
+	switch {
+	case err == nil:
+		if a.generation, a.share, err = decode(material); err != nil {
+			a.share, a.state = nil, StateUndecodable
+			return a, err
+		}
+		a.state = StateUnproven
+	case strings.Contains(err.Error(), "key not found"):
+		a.state = StateAbsent
+	case strings.Contains(err.Error(), "key deleted"):
+		a.state = StateDeleted
+	case strings.Contains(err.Error(), "policy.principals"):
+		a.state = StateDenied
+	default:
+		a.state = StateNoAnswer
 	}
-	dek, err := vault.ShamirReconstruct(best)
-	if err != nil {
-		return "", false, fmt.Errorf("vaultkey: reconstruct: %w", err)
+	return a, err
+}
+
+// reconstruct rebuilds the DEK from the shares that agree (choose). ok is
+// false when fewer than threshold do.
+func (c collected) reconstruct(threshold int, test func(string) error) (string, bool, error) {
+	got, err := choose(c.answers, threshold, test)
+	if err != nil || got == nil {
+		return "", false, err
 	}
-	if len(dek) != dekSize {
-		return "", false, fmt.Errorf("vaultkey: reconstructed DEK has %d bytes, want %d", len(dek), dekSize)
+	return hex.EncodeToString(got.key), true, nil
+}
+
+// margin is what this read saw, once reconstruct has judged the shares.
+func (c collected) margin(cfg Config) Margin {
+	m := Margin{Members: len(cfg.Endpoints), Threshold: cfg.threshold(), At: time.Now().UTC(), Reads: reads(c.answers)}
+	for _, r := range m.Reads {
+		if r.State == StateOK || r.State == StateUnproven {
+			m.Gave++
+		}
 	}
-	return hex.EncodeToString(dek), true, nil
+	return m
+}
+
+// report says loudly when a key was rebuilt but some vault did not give a
+// right share of it: the app runs, and its key is closer to being lost.
+func (c collected) report(log *zap.Logger) {
+	for _, r := range reads(c.answers) {
+		if r.State != StateOK && r.State != StateUnproven {
+			log.Error("KEY REBUILT WITHOUT EVERY VAULT: a vault did not give a right share",
+				zap.String("vault", r.Endpoint), zap.String("state", r.State))
+		}
+	}
 }
 
 // rebuild reconstructs handle's DEK, export only: it can never create a key.
@@ -449,7 +485,7 @@ func (c collected) reconstruct(threshold int) (string, bool, error) {
 // (a retire that already ran). Never use absent to decide a create.
 func rebuild(ctx context.Context, log *zap.Logger, cfg Config, opts vault.DialOptions, handle string) (dekHex string, absent bool, err error) {
 	got := collect(ctx, log, cfg, opts, handle, decodeShare)
-	dekHex, ok, err := got.reconstruct(cfg.threshold())
+	dekHex, ok, err := got.reconstruct(cfg.threshold(), cfg.TestKey)
 	switch {
 	case err != nil:
 		return "", false, err
@@ -486,9 +522,15 @@ func resolveOrProvision(ctx context.Context, log *zap.Logger, cfg Config, handle
 	// ---- Phase 1: try to collect existing shares -----------------------
 	got := collect(ctx, log, cfg, opts, handle, decodeShare)
 	byGen, notFound, denied, lastErr := got.byGen, got.notFound, got.denied, got.lastErr
-	if dekHex, ok, err := got.reconstruct(cfg.threshold()); err != nil {
+	dekHex, ok, err := got.reconstruct(cfg.threshold(), cfg.TestKey)
+	if cfg.OnRead != nil && got.notFound != len(cfg.Endpoints) {
+		cfg.OnRead(got.margin(cfg), err)
+	}
+	if err != nil {
 		return "", "", false, err
-	} else if ok {
+	}
+	if ok {
+		got.report(log)
 		log.Info("volume DEK reconstructed from constellation")
 		return dekHex, "vault:" + handle, true, nil
 	}
@@ -622,7 +664,18 @@ func resolveOrProvision(ctx context.Context, log *zap.Logger, cfg Config, handle
 	}
 	log.Info("volume DEK generated in-enclave and created on constellation",
 		zap.Int("acks", acks), zap.Int("threshold", cfg.threshold()))
-	return hex.EncodeToString(dek), "vault:" + handle, false, nil
+	keyHex := hex.EncodeToString(dek)
+	if renewal == nil {
+		// Nothing is stored under this key yet, so a threshold of the vaults
+		// is enough, as it was for the create; a wrong share is not. On a
+		// failure the key stays where it is: the next load rebuilds it, or
+		// fails the same way. A renewal or a rotation reads back itself, from
+		// every vault, after its last step that may discard (readBackNew).
+		if err := readBack(ctx, log, cfg, opts, handle, keyHex, false); err != nil {
+			return "", "", false, err
+		}
+	}
+	return keyHex, "vault:" + handle, false, nil
 }
 
 // Export reconstructs an opaque secret (e.g. a private-registry pull

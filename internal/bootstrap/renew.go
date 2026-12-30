@@ -90,7 +90,7 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 		return "", "", fmt.Errorf("renew: bundle handle %q is not the next generation of %q", b.Handle, loc.Handle)
 	}
 
-	oldHex, err := reconstructDEK(ctx, log, cfg, loc)
+	oldHex, err := reconstructDEK(ctx, log, cfg, device, loc)
 	if err != nil {
 		return "", "", fmt.Errorf("renew: read the current DEK: %w", err)
 	}
@@ -129,6 +129,13 @@ func RenewDataDEK(ctx context.Context, log *zap.Logger, cfg Config, device strin
 	}
 	if subtle.ConstantTimeCompare([]byte(newHex), []byte(oldHex)) != 1 {
 		return "", "", fmt.Errorf("renew: %s holds a different key than %s; header left on the old handle", b.Handle, loc.Handle)
+	}
+
+	// Every vault gave the new generation back (vaultkey.Renew). It must also
+	// open this very header before the header names it, and before the old
+	// generation is retired.
+	if err := luksTestKey(ctx, device, newHex); err != nil {
+		return "", "", fmt.Errorf("renew: the key at %s does not open %s; header left on %s: %w", b.Handle, device, loc.Handle, err)
 	}
 
 	newLoc := *loc
