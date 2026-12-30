@@ -129,6 +129,39 @@ Container status values: `pending`, `pulling`, `running`, `healthy`, `unhealthy`
 
 ---
 
+### GET /api/v1/key-health
+
+For the monitoring role: what keeps a key of this enclave from being renewed or
+cleaned up.
+
+**Response** `200 OK`
+
+```json
+{
+  "stale_key_generations": [],
+  "given_up_generations": [],
+  "memory": {
+    "total_mib": 16000,
+    "available_mib": 9984,
+    "needed_for_key_test_mib": 2048
+  }
+}
+```
+
+- `stale_key_generations`: key generations a failed move could not discard.
+- `given_up_generations`: generations of the `/data` key a renewal gave up,
+  until they expire.
+- `memory`: the machine's memory at the time of the request. Below
+  `needed_for_key_test_mib` the `/data` key is not renewed or rotated, and a
+  key check answers `unknown`.
+  `available_mib` is rounded down to a multiple of 256. `null` means
+  unknown: never read it as enough.
+
+**Response** `503 Service Unavailable`: a list could not be read. No answer, or
+an answer without `memory` (an older runtime), is unknown too.
+
+---
+
 ### GET /metrics
 
 Prometheus metrics endpoint. Exports:
