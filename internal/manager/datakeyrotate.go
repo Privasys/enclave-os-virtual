@@ -108,9 +108,15 @@ func (s *Server) renewConfig() bootstrap.Config {
 }
 
 // dataKeyBusy is the body of the 409 a renewal or a rotation gets while another
-// one runs. The control plane reads only this code as "ask again later".
+// one runs. The control plane asks again later.
 func dataKeyBusy(err error) map[string]string {
 	return map[string]string{"error": err.Error(), "code": "data_key_busy"}
+}
+
+// lowMemory is the body of the 409 a renewal or a rotation gets while the
+// machine is short of memory: nothing changed, it can be sent again later.
+func lowMemory(err error) map[string]string {
+	return map[string]string{"error": err.Error(), "code": "low_memory"}
 }
 
 // rotateFailure is the answer to a rotation that failed, of /data or of an
@@ -122,7 +128,7 @@ func rotateFailure(err error) (int, map[string]string) {
 		return http.StatusConflict, map[string]string{"error": err.Error(), "code": "same_key_value"}
 	}
 	if errors.Is(err, bootstrap.ErrLowMemory) {
-		return http.StatusConflict, map[string]string{"error": err.Error(), "code": "low_memory"}
+		return http.StatusConflict, lowMemory(err)
 	}
 	return http.StatusBadGateway, map[string]string{"error": err.Error()}
 }
@@ -130,10 +136,14 @@ func rotateFailure(err error) (int, map[string]string) {
 // renewFailure is the answer to a renewal that failed. generation_outcome
 // tells the control plane which generation to name next: "given_up", a later
 // one; "retry", the same one again. A call refused because another one is
-// running says nothing about a generation, so it carries no outcome.
+// running, or for lack of memory, says nothing about a generation, so it
+// carries no outcome.
 func renewFailure(handle string, err error) (int, map[string]string) {
 	if errors.Is(err, bootstrap.ErrDataKeyBusy) {
 		return http.StatusConflict, dataKeyBusy(err)
+	}
+	if errors.Is(err, bootstrap.ErrLowMemory) {
+		return http.StatusConflict, lowMemory(err)
 	}
 	outcome := "retry"
 	var gone *bootstrap.GivenUpError

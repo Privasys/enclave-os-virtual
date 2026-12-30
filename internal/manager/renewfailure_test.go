@@ -35,10 +35,14 @@ func TestRenewFailureOutcome(t *testing.T) {
 	if _, has := got["generation_outcome"]; has || code != http.StatusConflict || got["code"] != "data_key_busy" {
 		t.Errorf("busy: %d %v", code, got)
 	}
+	code, got = renewFailure("k/v2", fmt.Errorf("renew: %w", bootstrap.ErrLowMemory))
+	if _, has := got["generation_outcome"]; has || code != http.StatusConflict || got["code"] != "low_memory" || got["error"] == "" {
+		t.Errorf("low memory: %d %v", code, got)
+	}
 }
 
-// 409 on the two /data key routes means only that another operation runs: a
-// machine with no data disk answers something else.
+// 409 on the two /data key routes means that another operation runs or that
+// memory is short: a machine with no data disk answers something else.
 func TestNoDataDiskIsNotBusy(t *testing.T) {
 	prev := dataDeviceCandidates
 	t.Cleanup(func() { dataDeviceCandidates = prev })
