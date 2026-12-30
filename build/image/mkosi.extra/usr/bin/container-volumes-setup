@@ -72,11 +72,41 @@ if vgs --noheadings -o vg_name "$VG" &>/dev/null; then
     exit 0
 fi
 
-# ── 3. Create PV (idempotent — skipped if already a PV) ─────────────────
+# ── 3. Create PV, on a disk that is new ─────────────────────────────────
+#
+# No volume group is also what a damaged or briefly unreadable disk looks
+# like, and that one holds every app's volume. So the disk must read back
+# blank. One case besides: a first boot that died between pvcreate and
+# vgcreate left a PV in no group, whose LVM metadata sits in the first MiB.
 
-if ! pvs --noheadings -o pv_name "$RESOLVED" &>/dev/null; then
+# shellcheck disable=SC1091
+source /usr/lib/enclave-os/blank-disk.sh
+
+HAS_PV=""
+SKIP=0
+if PV_VG=$(pvs --noheadings -o vg_name "$RESOLVED" 2>/dev/null); then
+    if [ -n "$(tr -d '[:space:]' <<<"$PV_VG")" ]; then
+        echo "container-volumes-setup: ERROR — $RESOLVED belongs to another or unreadable volume group; nothing was written" >&2
+        exit 1
+    fi
+    HAS_PV=1
+    SKIP=1
+fi
+blank=0
+disk_is_blank "$RESOLVED" "$SKIP" || blank=$?
+if [ "$blank" -ne 0 ]; then
+    if [ "$blank" -eq 1 ]; then
+        echo "container-volumes-setup: ERROR — no volume group '$VG', but $RESOLVED is NOT blank; refusing to prepare it" >&2
+    else
+        echo "container-volumes-setup: ERROR — $RESOLVED cannot be read; refusing to prepare it" >&2
+    fi
+    echo "container-volumes-setup: nothing was written. Apps with a volume will not start until this is resolved" >&2
+    exit 1
+fi
+
+if [ -z "$HAS_PV" ]; then
     echo "container-volumes-setup: creating PV on $RESOLVED"
-    pvcreate -f "$RESOLVED"
+    pvcreate "$RESOLVED"
 fi
 
 # ── 4. Create VG ────────────────────────────────────────────────────────

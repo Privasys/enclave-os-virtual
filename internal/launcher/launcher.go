@@ -824,7 +824,10 @@ type Launcher struct {
 	// boot's loads. Guarded by failMu.
 	failMarks   map[string]loadMark
 	loadedMarks map[string]loadMark
-	loadCounter uint64
+	// volumeFormatted: see ContainerStatus.VolumeFormattedAt. Under failMu,
+	// kept for the life of this manager.
+	volumeFormatted map[string]time.Time
+	loadCounter     uint64
 	// shuttingDownSince is when the manager received SIGTERM or SIGINT (unix
 	// nanoseconds), 0 while it runs. Set once, only by waitForShutdown.
 	shuttingDownSince atomic.Int64
@@ -2177,6 +2180,9 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("launcher: failed to create encrypted volume: %w", err)
 		}
+		// Before anything else can fail: a volume that was given an empty
+		// filesystem says so in the status, whatever becomes of this load.
+		l.noteVolumeFormatted(req.Name, vi.FormattedAt)
 		if req.Restore != nil {
 			if err := l.restoreVolume(ctx, req, volumeKey, vi.MountPath); err != nil {
 				// The volume was created for this restore and holds nothing
@@ -3274,12 +3280,17 @@ type ContainerStatus struct {
 	// RFC 3339 UTC. ImageDigest is the digest the loaded container runs
 	// ("sha256:<hex>"). The control plane graduates or fails only the load
 	// it sent (loadidentity.go).
-	BootID       string                  `json:"boot_id,omitempty"`
-	LoadID       string                  `json:"load_id,omitempty"`
-	LoadedAt     string                  `json:"loaded_at,omitempty"`
-	FailedAt     string                  `json:"failed_at,omitempty"`
-	ImageDigest  string                  `json:"image_digest,omitempty"`
-	PullProgress *container.PullProgress `json:"pull_progress,omitempty"`
+	BootID      string `json:"boot_id,omitempty"`
+	LoadID      string `json:"load_id,omitempty"`
+	LoadedAt    string `json:"loaded_at,omitempty"`
+	FailedAt    string `json:"failed_at,omitempty"`
+	ImageDigest string `json:"image_digest,omitempty"`
+	// VolumeFormattedAt is when this manager start gave the container's volume
+	// a new, EMPTY filesystem (RFC 3339 UTC). Absent: it did not, the volume
+	// was attached with what it held. Expected on a first deploy and before a
+	// restore; at any other time the app has lost its data.
+	VolumeFormattedAt string                  `json:"volume_formatted_at,omitempty"`
+	PullProgress      *container.PullProgress `json:"pull_progress,omitempty"`
 	// Error carries the load-failure reason when Status is "failed" —
 	// prod enclaves expose no journal, so this is the operator's only
 	// error channel.

@@ -102,6 +102,26 @@ jobs:
           fi
           grep -qE -- "--- PASS: TestReadOnlyBindReachesASlaveReadOnly " "$RUNNER_TEMP/root-tests.log"
 
+      # A disk is only ever formatted when it is new. On real loop devices, as
+      # root: a wiped or unreadable header, a lost filesystem, a create that
+      # stopped at each step, and the two scripts that prepare the host's own
+      # disks. None may skip here.
+      - name: Root-only tests (never format a disk that may hold data)
+        run: |
+          set -o pipefail
+          sudo apt-get install -y -q lvm2 cryptsetup-bin >/dev/null
+          sudo modprobe dm-integrity
+          go test -c -tags integration -o "$RUNNER_TEMP/volume.test" ./internal/volume/
+          sudo "$RUNNER_TEMP/volume.test" -test.v -test.count=1 -test.run 'TestFormatGuard|TestGrowBeforeMountOnRealDevice' 2>&1 | tee "$RUNNER_TEMP/volume-root.log"
+          if grep -E -- "--- (SKIP|FAIL)|no dm-integrity" "$RUNNER_TEMP/volume-root.log"; then
+            echo "::error::a volume test skipped, failed or ran without dm-integrity"
+            exit 1
+          fi
+          for t in TestFormatGuardKeepsData TestFormatGuardReadErrors TestFormatGuardFinishesACreate TestGrowBeforeMountOnRealDevice; do
+            grep -qE -- "--- PASS: $t " "$RUNNER_TEMP/volume-root.log" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          sudo bash build/image/tests/disk-setup.sh
+
       # The insights store's safe opens (symlinks, hard links, foreign owners,
       # special files, a full volume) check root ownership, so they only run
       # as root. PRIVASYS_ROOT_TESTS makes them fail, not skip, if they ever

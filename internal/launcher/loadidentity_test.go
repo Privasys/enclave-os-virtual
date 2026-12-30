@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -89,5 +90,31 @@ func TestMarkLoadFailedWithoutAnID(t *testing.T) {
 	l.MarkLoadFailed(context.Background(), "x", errors.New("boom").Error())
 	if e := entryOf(t, l, "x"); e.Status != "failed" || e.LoadID != "" || e.Error != "boom" {
 		t.Fatalf("%+v", e)
+	}
+}
+
+// A volume that got an empty filesystem says so in every state of its
+// container, a failed load included, and a later load that only attaches the
+// volume does not hide it.
+func TestVolumeFormattedAtInStatus(t *testing.T) {
+	l := &Launcher{}
+	entry := func(name, status string) string {
+		cs := ContainerStatus{Name: name, Status: status}
+		l.failMu.Lock()
+		defer l.failMu.Unlock()
+		l.markEntryLocked(&cs, name)
+		return cs.VolumeFormattedAt
+	}
+	at := time.Date(2026, 12, 30, 20, 0, 0, 0, time.UTC)
+	l.noteVolumeFormatted("app", at)
+	l.noteVolumeFormatted("app", time.Time{})
+	l.noteVolumeFormatted("other", time.Time{})
+	for _, s := range []string{"running", "failed", "pulling"} {
+		if got := entry("app", s); got != "2026-12-30T20:00:00Z" {
+			t.Errorf("%s: %q", s, got)
+		}
+		if got := entry("other", s); got != "" {
+			t.Errorf("an attached volume, %s: %q", s, got)
+		}
 	}
 }

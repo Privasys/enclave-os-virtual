@@ -82,6 +82,21 @@ func (l *Launcher) MarkLoadFailed(ctx context.Context, name, reason string) {
 	l.MarkFailed(name, reason)
 }
 
+// noteVolumeFormatted records that name's volume was given a new filesystem.
+// A zero time records nothing, so a later load that attaches the volume keeps
+// what an earlier one of this manager start reported.
+func (l *Launcher) noteVolumeFormatted(name string, at time.Time) {
+	if at.IsZero() {
+		return
+	}
+	l.failMu.Lock()
+	defer l.failMu.Unlock()
+	if l.volumeFormatted == nil {
+		l.volumeFormatted = make(map[string]time.Time)
+	}
+	l.volumeFormatted[name] = at
+}
+
 func rfc3339(t time.Time) string {
 	if t.IsZero() {
 		return ""
@@ -93,6 +108,7 @@ func rfc3339(t time.Time) string {
 // a failed entry, the load that failed; a pulling or pending one, the load on
 // its way; otherwise the load that loaded it. Caller holds failMu.
 func (l *Launcher) markEntryLocked(cs *ContainerStatus, name string) {
+	cs.VolumeFormattedAt = rfc3339(l.volumeFormatted[name])
 	switch cs.Status {
 	case string(container.StatusFailed):
 		if m, ok := l.failMarks[name]; ok {

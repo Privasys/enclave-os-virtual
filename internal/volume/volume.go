@@ -42,6 +42,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"go.uber.org/zap"
@@ -87,6 +88,10 @@ type VolumeInfo struct {
 
 	// LVName is the LVM logical volume name (e.g. "vol-myapp").
 	LVName string
+
+	// FormattedAt is when this call gave the volume a new, empty filesystem.
+	// Zero: it was attached with what it held.
+	FormattedAt time.Time
 }
 
 // IsVGReady returns true if the "containers" VG exists and is available.
@@ -134,9 +139,8 @@ func (m *Manager) lvremoveAudit(lvPath string) {
 // forever — see Config.BeforeProvision). Idempotent: an existing LV is left
 // exactly as it is.
 //
-// A reserved-but-unformatted LV is safe to leave behind: Create keys its format
-// decision on whether the LV carries a LUKS header, not on whether it exists, so
-// the next attempt formats it in place.
+// A reserved-but-unformatted LV is safe to leave behind: it carries markReserved
+// (formatmark.go), so the next attempt formats it in place.
 func (m *Manager) Reserve(name, size string) error {
 	if err := ValidName(name); err != nil {
 		return err
@@ -149,13 +153,13 @@ func (m *Manager) Reserve(name, size string) error {
 	if _, err := os.Stat(lvPath); err == nil {
 		return nil
 	}
-	if err := run("lvcreate", "-L", size, "-n", lvName, VGName, "-y"); err != nil {
+	if err := run("lvcreate", "-L", size, "-n", lvName, "--addtag", markReserved, VGName, "-y"); err != nil {
 		// Same just-in-time growth retry as Create: the pool may not yet have
 		// grown into a disk the cloud-ops agent already resized.
 		m.log.Warn("reserve: lvcreate failed — rescanning the containers pool for a grown disk and retrying",
 			zap.String("lv", lvName), zap.String("size", size), zap.Error(err))
 		m.growPool()
-		if err := run("lvcreate", "-L", size, "-n", lvName, VGName, "-y"); err != nil {
+		if err := run("lvcreate", "-L", size, "-n", lvName, "--addtag", markReserved, VGName, "-y"); err != nil {
 			return fmt.Errorf("volume: reserve %q: lvcreate failed (pool exhausted? grow the containers disk via cloud-ops, it is picked up automatically): %w", name, err)
 		}
 	}
@@ -173,14 +177,15 @@ func (m *Manager) Exists(name string) bool {
 	return err == nil
 }
 
-// HoldsData reports whether the container's LV carries a LUKS header: it was
-// formatted under some key, so data may be there. A bare reservation does not.
-// An invalid name never holds data (no path is built from it). It fails
-// closed: an existing LV counts as holding data unless cryptsetup definitively
-// answers "not LUKS"; any other failure (I/O error, busy device, missing
-// binary) is returned with true.
+// HoldsData reports whether the container's LV may hold data. Only an LV that
+// does not exist, or one that cryptsetup definitively calls "not LUKS" AND that
+// is marked as never formatted (formatmark.go), holds none. An invalid name
+// never holds data (no path is built from it). It fails closed: any failure of
+// a check (I/O error, busy device, missing binary) is returned with true.
 func (m *Manager) HoldsData(name string) (bool, error) {
-	return holdsData(m.Exists(name), func() error { return luksProbe("/dev/" + VGName + "/vol-" + name) }, name)
+	return holdsData(m.Exists(name),
+		func() (headerState, error) { return probeHeader("/dev/" + VGName + "/vol-" + name) },
+		func() (mark, error) { return readMark("vol-" + name) }, name)
 }
 
 // luksProbe runs `cryptsetup isLuks`; tests replace it.
@@ -189,41 +194,38 @@ var luksProbe = func(lvPath string) error { return run("cryptsetup", "isLuks", l
 // notLuksExit is cryptsetup's exit code for "the device is not LUKS".
 const notLuksExit = 1
 
-func holdsData(exists bool, probe func() error, name string) (bool, error) {
+func holdsData(exists bool, header func() (headerState, error), readMark func() (mark, error), name string) (bool, error) {
 	if !exists {
 		return false, nil
 	}
-	err := probe()
-	if err == nil {
+	h, err := header()
+	if err != nil {
+		return true, fmt.Errorf("volume: %q counts as holding data: %w", name, err)
+	}
+	if h == headerPresent {
 		return true, nil
 	}
-	var ee *exec.ExitError
-	if errors.As(err, &ee) && ee.ExitCode() == notLuksExit {
-		return false, nil
+	mk, err := readMark()
+	if err != nil {
+		return true, fmt.Errorf("volume: %q counts as holding data: %w", name, err)
 	}
-	return true, fmt.Errorf("volume: the LUKS header check on %q failed, so it counts as holding data: %w", name, err)
-}
-
-// isLuks reports whether the LV already carries a LUKS header. It reads the RAW
-// LV, where there is no dm-integrity mapping yet, so unlike a probe of the
-// decrypted mapper it cannot trip an INTEGRITY AEAD ERROR on never-written
-// sectors. This — not the mere existence of the LV — is what says "this volume
-// was formatted", which keeps a bare reservation distinguishable from real data.
-func isLuks(lvPath string) bool {
-	return run("cryptsetup", "isLuks", lvPath) == nil
+	if mk != markIsReserved {
+		return true, fmt.Errorf("volume: %q counts as holding data: it has no readable LUKS header and is not marked as never formatted", name)
+	}
+	return false, nil
 }
 
 // hasExt4 reports whether the opened volume carries an ext4 superblock.
 //
 // The read is O_DIRECT and confined to the first 4KiB: buffered I/O would pull
 // the page through the cache and readahead could touch never-written sectors,
-// which on dm-integrity is a hard EIO. An unreadable or magic-less device means
-// no filesystem was ever committed here — mkfs died, or never ran — which is a
-// different thing from "the data is gone", and the caller may safely format it.
-func hasExt4(mapperPath string) bool {
+// which on dm-integrity is a hard EIO. A failed read is returned as an error:
+// it is what a filesystem that was never written gives, and also what a
+// damaged sector gives, and only the format mark tells them apart (mayMakeFS).
+func hasExt4(mapperPath string) (bool, error) {
 	f, err := os.OpenFile(mapperPath, os.O_RDONLY|syscall.O_DIRECT, 0)
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer f.Close()
 	// O_DIRECT needs a block-aligned buffer; over-allocate and slice to a
@@ -235,9 +237,9 @@ func hasExt4(mapperPath string) bool {
 	}
 	buf := raw[off : off+4096]
 	if _, err := io.ReadFull(f, buf); err != nil {
-		return false
+		return false, err
 	}
-	return hasExt4Magic(buf)
+	return hasExt4Magic(buf), nil
 }
 
 // hasExt4Magic reports whether head (the leading bytes of a volume) carries the
@@ -306,7 +308,7 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 				zap.String("container", name), zap.String("lv", lvName))
 			return nil, fmt.Errorf("volume: %q expects existing data (key reconstructed) but LV %s is absent — refusing to create an empty volume that would mask data loss", name, lvName)
 		}
-		if err := run("lvcreate", "-L", size, "-n", lvName, VGName, "-y"); err != nil {
+		if err := run("lvcreate", "-L", size, "-n", lvName, "--addtag", markReserved, VGName, "-y"); err != nil {
 			// The pool may simply not have grown into a disk the cloud-ops
 			// agent already resized: rescan the PV's device and pvresize,
 			// then retry once. Capacity is bought just-in-time (GCP-side PD
@@ -314,21 +316,30 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 			m.log.Warn("lvcreate failed — rescanning the containers pool for a grown disk and retrying",
 				zap.String("lv", lvName), zap.String("size", size), zap.Error(err))
 			m.growPool()
-			if err := run("lvcreate", "-L", size, "-n", lvName, VGName, "-y"); err != nil {
+			if err := run("lvcreate", "-L", size, "-n", lvName, "--addtag", markReserved, VGName, "-y"); err != nil {
 				return nil, fmt.Errorf("volume: lvcreate failed (pool exhausted? grow the containers disk via cloud-ops, it is picked up automatically): %w", err)
 			}
 		}
 	}
 
-	// 2. LUKS format — on any LV that does not already carry a LUKS header.
-	//
-	// The trigger is the header, NOT lvExisted: a bare LV is left behind both by
-	// Reserve (capacity secured before the DEK was provisioned) and by a create
-	// that died between lvcreate and luksFormat. Keying on lvExisted skipped the
-	// format for those, and the volume then failed to open — or, worse, opened
-	// and failed to mount — for the rest of the app's life. No LUKS header means
-	// nothing was ever encrypted here, so formatting cannot lose data.
-	lvFormatted := lvExisted && isLuks(lvPath)
+	// 2. LUKS format: an LV this call created, or one found with no header AND
+	// marked as never formatted (left by Reserve, or by a create that died
+	// before luksFormat). Anything else without a readable header is refused:
+	// that is also what a damaged or unreadable disk looks like.
+	lvFormatted := false
+	lvMark := markIsReserved
+	if lvExisted {
+		var err error
+		if lvMark, err = readMark(lvName); err != nil {
+			return nil, m.refuse(name, lvName, err)
+		}
+		header, herr := probeHeader(lvPath)
+		format, err := mayFormat(header, herr, lvMark)
+		if err != nil {
+			return nil, m.refuse(name, lvName, err)
+		}
+		lvFormatted = !format
+	}
 	// A key generated just now can never open a header that already exists:
 	// that header holds someone's data (an earlier app of the same name, or
 	// this app's last generation). Refuse before touching it or any mapping
@@ -339,7 +350,7 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 		return nil, fmt.Errorf("volume: %q already has an encrypted volume, and a freshly generated key cannot be its key; the volume is left as it is (delete it via the volumes API to discard it)", name)
 	}
 	if lvExisted && !lvFormatted {
-		m.log.Warn("LV exists but carries no LUKS header (reserved, or a previous create was interrupted before luksFormat) — formatting it now",
+		m.log.Warn("LV exists and is marked as never formatted (reserved, or a previous create was interrupted before luksFormat) — formatting it now",
 			zap.String("container", name), zap.String("lv", lvName))
 	}
 	//
@@ -349,29 +360,25 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 	// gives per-sector authenticated encryption via dm-integrity tags.
 	// (Same fix as the host data partition luks-setup script.)
 	if !lvFormatted {
-		if err := runStdin(key, "cryptsetup", "luksFormat",
-			"--type", "luks2",
-			"--cipher", "aes-xts-plain64",
-			"--key-size", "512",
-			"--hash", "sha256",
-			"--integrity", "hmac-sha256",
-			// 4096-byte sectors: keeps the mapped device 4k-aligned so the
-			// page cache never read-modify-writes a partial tail page. With
-			// 512-byte sectors the integrity tags leave a non-4k-aligned tail,
-			// and the RMW read of never-written sectors fails with INTEGRITY
-			// AEAD ERROR -> EIO at the end of mkfs (large volumes hit it; small
-			// ones dodge it by the luck of their tail alignment). Also 8x fewer
-			// hmac tags.
-			"--sector-size", "4096",
-			"--iter-time", "2000",
-			"--key-file=-",
-			"--batch-mode",
-			lvPath,
-		); err != nil {
-			// Clean up the LV on failure.
-			m.lvremoveAudit(lvPath)
+		if err := runStdin(key, "cryptsetup", append(append([]string{"luksFormat"}, luksFormatArgs...), lvPath)...); err != nil {
+			// Clean up only what this call created. An LV found on disk
+			// stays, still marked, and the next attempt formats it.
+			if !lvExisted {
+				m.lvremoveAudit(lvPath)
+			}
 			return nil, fmt.Errorf("volume: luksFormat failed: %w", err)
 		}
+	}
+
+	// A header is there now. No filesystem is made before the mark says so.
+	if lvMark == markIsReserved {
+		if err := setNoFS(lvName); err != nil {
+			if !lvExisted {
+				m.lvremoveAudit(lvPath)
+			}
+			return nil, fmt.Errorf("volume: record that %q has a header and no filesystem: %w", name, err)
+		}
+		lvMark = markIsNoFS
 	}
 
 	// 3. Open LUKS (skip if mapper already exists from prior open).
@@ -423,22 +430,35 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 		}
 	}
 
-	// 4. Create ext4 filesystem — on freshly formatted volumes.
-	// Format when the volume demonstrably carries no filesystem — not merely when
-	// the LV is new. A create that died between luksFormat and mkfs leaves an LV
-	// that opens perfectly and mounts never; keyed on lvExisted, mkfs was skipped
-	// on every retry and the app stayed undeployable for good, which on an
-	// SSH-less production enclave is unrecoverable. An opened volume with no ext4
-	// superblock has had no filesystem committed to it, so there is no data to
-	// lose. (Silent corruption is not the alternative explanation: dm-integrity
-	// turns tampering into EIO, it does not hand back a plausible zeroed
-	// superblock.)
+	// 4. Create the ext4 filesystem on a volume just formatted, or on one
+	// marked as never having had one (a create that died between luksFormat
+	// and the end of mkfs opens perfectly and mounts never). Without the mark,
+	// a volume whose filesystem is absent or unreadable is refused: one damaged
+	// sector at its start gives the same answer, and mkfs would empty it.
 	needsFS := !lvFormatted
-	if !needsFS && !hasExt4(mapperPath) {
-		m.log.Warn("volume opens but carries no ext4 superblock (a previous create was interrupted before mkfs completed) — creating the filesystem now; no data was ever committed here",
-			zap.String("container", name), zap.String("lv", lvName))
-		needsFS = true
+	if !needsFS {
+		hasFS, ferr := hasExt4(mapperPath)
+		var err error
+		if needsFS, err = mayMakeFS(hasFS, ferr, lvMark); err != nil {
+			if !mapperExisted {
+				_ = run("cryptsetup", "luksClose", mapperName)
+			}
+			return nil, m.refuse(name, lvName, err)
+		}
+		if needsFS {
+			m.log.Warn("volume is marked as never having had a filesystem (a previous create was interrupted) — creating it now",
+				zap.String("container", name), zap.String("lv", lvName))
+		} else if lvMark != markNone {
+			// The filesystem was finished and only the mark was left behind.
+			if err := clearMarks(lvName); err != nil {
+				if !mapperExisted {
+					_ = run("cryptsetup", "luksClose", mapperName)
+				}
+				return nil, fmt.Errorf("volume: remove the format mark of %q: %w", name, err)
+			}
+		}
 	}
+	var formattedAt time.Time
 	if needsFS {
 		// dm-integrity discipline: a READ of any never-written sector is a
 		// hard EIO (INTEGRITY AEAD ERROR), and several things read sectors
@@ -484,10 +504,24 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 				if !mapperExisted {
 					_ = run("cryptsetup", "luksClose", mapperName)
 				}
-				m.lvremoveAudit(lvPath)
+				if !lvExisted {
+					m.lvremoveAudit(lvPath)
+				}
 				return nil, fmt.Errorf("volume: mkfs.ext4 failed: %w", err)
 			}
 		}
+		if err := commitFS(lvName, mapperPath); err != nil {
+			if !mapperExisted {
+				_ = run("cryptsetup", "luksClose", mapperName)
+			}
+			if !lvExisted {
+				m.lvremoveAudit(lvPath)
+			}
+			return nil, fmt.Errorf("volume: %q: %w", name, err)
+		}
+		formattedAt = now().UTC()
+		m.log.Warn("volume given a NEW, EMPTY filesystem",
+			zap.String("container", name), zap.String("lv", lvName))
 	}
 
 	// 4b. Converge a pending grow while the volume is open and NOT mounted: a
@@ -542,6 +576,8 @@ func (m *Manager) Create(name, size, key string, expectExisting bool) (*VolumeIn
 		KeyOrigin: keyOrigin,
 		MountPath: mountPath,
 		LVName:    lvName,
+
+		FormattedAt: formattedAt,
 	}, nil
 }
 
@@ -1215,7 +1251,7 @@ func runCryptsetupTwoKeys(existingKey, newKey string, args ...string) error {
 // not already set. Non-LVM tools get env unchanged.
 func lvmEnv(env []string, name string) []string {
 	switch name {
-	case "lvcreate", "lvremove", "lvextend", "lvs", "vgcreate", "vgs", "pvcreate", "pvs", "pvresize", "vgextend":
+	case "lvcreate", "lvremove", "lvextend", "lvchange", "lvs", "vgcreate", "vgs", "pvcreate", "pvs", "pvresize", "vgextend":
 	default:
 		return env
 	}
@@ -1249,7 +1285,11 @@ func (m *Manager) TestKey(name, key string) error {
 		return err
 	}
 	lvPath := "/dev/" + VGName + "/vol-" + name
-	if !isLuks(lvPath) {
+	h, err := probeHeader(lvPath)
+	if err != nil {
+		return fmt.Errorf("volume: %q: %w", name, err)
+	}
+	if h == headerAbsent {
 		return fmt.Errorf("volume: %q has no LUKS header to test", name)
 	}
 	return testKey(lvPath, key)

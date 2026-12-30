@@ -96,6 +96,34 @@ case "$PART" in
         ;;
 esac
 
+# ── 0b. New disk, or one that holds data? ────────────────────────────────
+#
+# Decided before any key is asked for, so a refusal spends no bootstrap token.
+# Only a disk that reads back blank is ever formatted: not having a readable
+# LUKS header is also what a damaged or briefly unreadable disk looks like,
+# and a passphrase in the metadata must never be enough to format that one.
+
+# shellcheck disable=SC1091
+source /usr/lib/enclave-os/blank-disk.sh
+
+NEW_DISK=""
+if ! cryptsetup isLuks "$PART" 2>/dev/null; then
+    blank=0
+    disk_is_blank "$PART" || blank=$?
+    case "$blank" in
+        0) NEW_DISK=1 ;;
+        1)
+            echo "luks-setup: ERROR — $PART has no readable LUKS header but is NOT blank; refusing to format it" >&2
+            echo "luks-setup: nothing was written. It may be a damaged data disk; a first boot needs a new, empty disk" >&2
+            exit 1
+            ;;
+        *)
+            echo "luks-setup: ERROR — $PART cannot be read; refusing to format it. Nothing was written" >&2
+            exit 1
+            ;;
+    esac
+fi
+
 # ── 1. Resolve the DEK ───────────────────────────────────────────────────
 #
 # luks-data.service is ordered After=network-online.target, but DNS and
@@ -152,7 +180,7 @@ fi
 
 # ── 3. Format or open ────────────────────────────────────────────────────
 
-if cryptsetup isLuks "$PART" 2>/dev/null; then
+if [ -z "$NEW_DISK" ]; then
     echo "luks-setup: opening existing LUKS volume"
     printf '%s' "$PASSPHRASE" | cryptsetup luksOpen "$PART" "$MAPPER" --key-file=-
 else
