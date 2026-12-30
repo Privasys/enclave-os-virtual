@@ -334,3 +334,28 @@ func TestFormatGuardFinishesACreate(t *testing.T) {
 		}
 	})
 }
+
+// The last step of a rotation may be sent twice: the second time says that no
+// slot holds the old key, and the volume still opens with the new one.
+func TestFormatGuardOldKeySlotRemovedTwice(t *testing.T) {
+	e := newGuardEnv(t)
+	e.made("app")
+	const newKey = "the-new-key"
+	if err := e.m.AddKey("app", guardKey, newKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.RemoveKey("app", guardKey); err != nil {
+		t.Fatal(err)
+	}
+	for name, f := range map[string]func(string, string) error{"remove": e.m.RemoveKey, "test": e.m.TestKey} {
+		if err := f("app", guardKey); !errors.Is(err, ErrKeyOpensNothing) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := e.m.TestKey("app", newKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.TestKey("missing", newKey); err == nil || errors.Is(err, ErrKeyOpensNothing) {
+		t.Fatalf("a missing volume says something about the key: %v", err)
+	}
+}

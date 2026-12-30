@@ -1071,6 +1071,7 @@ func (m *Manager) AddKey(name, existingKey, newKey string) error {
 
 // RemoveKey kills the LUKS keyslot that `key` unlocks on the container's
 // volume. Used to retire the old key after AddKey + the pointer advance.
+// ErrKeyOpensNothing: no slot holds it, so nothing was removed.
 func (m *Manager) RemoveKey(name, key string) error {
 	if err := ValidName(name); err != nil {
 		return err
@@ -1080,7 +1081,7 @@ func (m *Manager) RemoveKey(name, key string) error {
 		return fmt.Errorf("volume: RemoveKey: LV %s not present: %w", lvPath, err)
 	}
 	m.log.Info("removing LUKS keyslot (key rotation)", zap.String("container", name))
-	return runStdin(key, "cryptsetup", "luksRemoveKey", lvPath, "--key-file=-", "--batch-mode")
+	return keyAnswer(runStdin(key, "cryptsetup", "luksRemoveKey", lvPath, "--key-file=-", "--batch-mode"))
 }
 
 // Rekey re-wraps the volume's master key from oldKey to newKey in one call
@@ -1274,10 +1275,27 @@ func lvmEnv(env []string, name string) []string {
 	return append(env, "LVM_SYSTEM_DIR=/run/lvm-conf")
 }
 
+// ErrKeyOpensNothing: the header was read and no slot of it holds the key. Any
+// other failure (a busy or unreadable device, no memory) says nothing about
+// the key.
+var ErrKeyOpensNothing = errors.New("volume: no slot of the header holds this key")
+
+// noKeyExit is cryptsetup's exit status for a wrong passphrase.
+const noKeyExit = 2
+
+// keyAnswer names cryptsetup's definite "no slot holds this key".
+func keyAnswer(err error) error {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() == noKeyExit {
+		return fmt.Errorf("%w: %w", ErrKeyOpensNothing, err)
+	}
+	return err
+}
+
 // testKey reports whether key opens lvPath's LUKS header, without opening
 // the volume.
 func testKey(lvPath, key string) error {
-	return runStdin(key, "cryptsetup", "open", "--test-passphrase", "--key-file=-", lvPath)
+	return keyAnswer(runStdin(key, "cryptsetup", "open", "--test-passphrase", "--key-file=-", lvPath))
 }
 
 // IsOpen reports whether a container's volume is open (its mapping exists).

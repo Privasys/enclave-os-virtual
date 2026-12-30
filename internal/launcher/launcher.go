@@ -2976,7 +2976,11 @@ func (l *Launcher) RotateVolumeKey(ctx context.Context, req RotateRequest) error
 			return fmt.Errorf("launcher: rotate retire: the old key stays on the volume: %w", err)
 		}
 		return locked(func() error {
-			if err := l.volMgr.RemoveKey(req.Name, oldDEK); err != nil {
+			// The phase may be sent again: a slot already gone is done.
+			err := l.volMgr.RemoveKey(req.Name, oldDEK)
+			if errors.Is(err, volume.ErrKeyOpensNothing) {
+				l.log.Info("volume key rotation: old slot already gone", zap.String("name", req.Name), zap.String("old_handle", req.OldHandle))
+			} else if err != nil {
 				return fmt.Errorf("launcher: rotate retire: %w", err)
 			}
 			l.retireHolderWrapKey(req.Name)

@@ -207,7 +207,7 @@ func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, new
 		if perr != nil {
 			return "", "", NarrowResult{}, perr
 		}
-		hexKey, origin, _, err = resolveOrProvision(ctx, log, dst, newHandle, grant, imageDigest, appID, plan)
+		hexKey, origin, existed, err = resolveOrProvision(ctx, log, dst, newHandle, grant, imageDigest, appID, plan)
 		if err != nil {
 			return "", "", NarrowResult{}, err
 		}
@@ -216,6 +216,11 @@ func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, new
 		}
 		if err := readBackNew(ctx, log, dst, newHandle, hex.EncodeToString(material), imageDigest, appID); err != nil {
 			return "", "", NarrowResult{}, err
+		}
+		if existed {
+			if err := checkAdopted(ctx, src, dst, oldHandle, newHandle, grant, imageDigest, appID); err != nil {
+				return "", "", NarrowResult{}, err
+			}
 		}
 		return hexKey, origin, NarrowResult{Reason: "the vaults refused the narrowed create"}, nil
 	}
@@ -239,14 +244,17 @@ func Renew(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, new
 	if err := readBackNew(ctx, log, dst, newHandle, hex.EncodeToString(material), imageDigest, appID); err != nil {
 		return "", "", NarrowResult{}, err
 	}
-	// The narrowed policy differs on purpose.
-	if existed && !narrowed {
-		if err := checkSamePolicy(ctx, src, dst, oldHandle, newHandle, imageDigest, appID); err != nil {
+	if existed {
+		narrowGrant := ""
+		if narrowed {
+			narrowGrant = grant
+		}
+		if err := checkAdopted(ctx, src, dst, oldHandle, newHandle, narrowGrant, imageDigest, appID); err != nil {
 			return "", "", NarrowResult{}, err
 		}
-	}
-	if narrowed && existed {
-		return hexKey, origin, NarrowResult{Reason: "the new generation already existed"}, nil
+		if narrowed {
+			return hexKey, origin, NarrowResult{Reason: "the new generation already existed"}, nil
+		}
 	}
 	return hexKey, origin, res, nil
 }
@@ -326,7 +334,8 @@ func planRenewal(ctx context.Context, log *zap.Logger, src, dst Config, oldHandl
 
 // Rotate creates a fresh key at newHandle on dst under the current policy of
 // oldHandle on src, read now and carried (never in place: the value is new).
-// Same returns as ResolveOrProvision.
+// Same returns as ResolveOrProvision. A newHandle an earlier attempt created is
+// used only if it carries that policy.
 func Rotate(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, newHandle, grant string, imageDigest, appID []byte) (string, string, bool, error) {
 	plan, check, err := planCarry(ctx, log, src, dst, oldHandle, imageDigest, appID, false)
 	if err != nil {
@@ -341,6 +350,14 @@ func Rotate(ctx context.Context, log *zap.Logger, src, dst Config, oldHandle, ne
 	}
 	if err := readBackNew(ctx, log, dst, newHandle, hexKey, imageDigest, appID); err != nil {
 		return "", "", false, err
+	}
+	// A /data rotation keeps its handle on another group, so it cannot step
+	// over a mismatch: it stays refused, on the old group, and a renewal, which
+	// takes the next generation, is what can move the key there.
+	if existed {
+		if err := checkAdopted(ctx, src, dst, oldHandle, newHandle, "", imageDigest, appID); err != nil {
+			return "", "", false, err
+		}
 	}
 	return hexKey, origin, existed, nil
 }

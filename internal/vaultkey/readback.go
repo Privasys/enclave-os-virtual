@@ -264,6 +264,9 @@ type ReadBackError struct {
 }
 
 func (e *ReadBackError) Error() string {
+	if len(e.Members) > 0 && e.Members[0].State == StateOtherPolicy {
+		return fmt.Sprintf("vaultkey: %q was created earlier with a policy that is no longer the current one (%s); it is not used", e.Handle, describe(e.Members))
+	}
 	return fmt.Sprintf("vaultkey: the vaults do not return the key %q as it was created (%s); it is not used", e.Handle, describe(e.Members))
 }
 
@@ -356,22 +359,29 @@ func readBackNew(ctx context.Context, log *zap.Logger, dst Config, handle, keyHe
 	return readBack(ctx, log, dst, opts, handle, keyHex, true)
 }
 
-// checkSamePolicy requires newHandle, found already created by an earlier
+// policyDigestOn is the digest of handle's policy, which every vault of c must
+// give, and all the same.
+func policyDigestOn(ctx context.Context, c Config, handle string, imageDigest, appID []byte) (string, error) {
+	opts, err := optsFor(ctx, c, imageDigest, appID)
+	if err != nil {
+		return "", err
+	}
+	_, states, err := readSource(ctx, c, opts, handle, "")
+	if err != nil {
+		return "", err
+	}
+	return states[0].Digest, nil
+}
+
+// checkAdopted requires newHandle, found already created by an earlier
 // attempt, to carry the policy oldHandle has now. A change of policy since then
 // (a retired image, or a new one approved) is not on it, and moving to it would
 // undo that change.
-func checkSamePolicy(ctx context.Context, src, dst Config, oldHandle, newHandle string, imageDigest, appID []byte) error {
-	digest := func(c Config, handle string) (string, error) {
-		opts, err := optsFor(ctx, c, imageDigest, appID)
-		if err != nil {
-			return "", err
-		}
-		_, states, err := readSource(ctx, c, opts, handle, "")
-		if err != nil {
-			return "", err
-		}
-		return states[0].Digest, nil
-	}
+//
+// narrowGrant, for a narrowed renewal, is the grant whose policy newHandle may
+// carry instead: that one differs from the source's on purpose, but it must be
+// the one asked for now.
+func checkAdopted(ctx context.Context, src, dst Config, oldHandle, newHandle, narrowGrant string, imageDigest, appID []byte) error {
 	if len(src.Gone) > 0 {
 		left, _, err := splitGone(src)
 		if err != nil {
@@ -379,11 +389,24 @@ func checkSamePolicy(ctx context.Context, src, dst Config, oldHandle, newHandle 
 		}
 		src = left
 	}
-	was, err := digest(dst, newHandle)
+	was, err := policyDigestOn(ctx, dst, newHandle, imageDigest, appID)
 	if err != nil {
 		return err
 	}
-	now, err := digest(src, oldHandle)
+	if narrowGrant != "" {
+		raw, err := grantPolicyRaw(narrowGrant)
+		if err != nil {
+			return err
+		}
+		asked, err := vault.PolicyDigestJSON(raw)
+		if err != nil {
+			return err
+		}
+		if was == asked {
+			return nil
+		}
+	}
+	now, err := policyDigestOn(ctx, src, oldHandle, imageDigest, appID)
 	if err != nil {
 		return err
 	}

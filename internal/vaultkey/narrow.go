@@ -26,28 +26,37 @@ const oidWorkloadNetworkEgress = "1.3.6.1.4.1.65230.5.3"
 // "policy" claim. The grant's signature is the vaults' to check; this only
 // reads what it asks for, before the runtime lets the vaults narrow to it.
 func grantPolicy(grant string) (vault.KeyPolicy, error) {
+	raw, err := grantPolicyRaw(grant)
+	if err != nil {
+		return vault.KeyPolicy{}, err
+	}
+	var p vault.KeyPolicy
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return vault.KeyPolicy{}, fmt.Errorf("the grant's policy: %w", err)
+	}
+	return p, nil
+}
+
+// grantPolicyRaw is that claim as the grant carries it.
+func grantPolicyRaw(grant string) (json.RawMessage, error) {
 	parts := strings.Split(grant, ".")
 	if len(parts) != 3 {
-		return vault.KeyPolicy{}, errors.New("the grant is not a JWT")
+		return nil, errors.New("the grant is not a JWT")
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return vault.KeyPolicy{}, fmt.Errorf("the grant's payload: %w", err)
+		return nil, fmt.Errorf("the grant's payload: %w", err)
 	}
 	var claims struct {
 		Policy json.RawMessage `json:"policy"`
 	}
 	if err := json.Unmarshal(payload, &claims); err != nil {
-		return vault.KeyPolicy{}, fmt.Errorf("the grant's payload: %w", err)
+		return nil, fmt.Errorf("the grant's payload: %w", err)
 	}
 	if len(claims.Policy) == 0 {
-		return vault.KeyPolicy{}, errors.New("the grant carries no policy")
+		return nil, errors.New("the grant carries no policy")
 	}
-	var p vault.KeyPolicy
-	if err := json.Unmarshal(claims.Policy, &p); err != nil {
-		return vault.KeyPolicy{}, fmt.Errorf("the grant's policy: %w", err)
-	}
-	return p, nil
+	return claims.Policy, nil
 }
 
 // checkNarrowPolicy is what the runtime checks before it lets the vaults give

@@ -405,3 +405,53 @@ func TestARetryNeverAdoptsAnOlderPolicy(t *testing.T) {
 		}
 	}
 }
+
+// The same for a rotation: the new key an earlier attempt created is used only
+// with the policy the old one has now.
+func TestARetriedRotationNeverAdoptsAnOlderPolicy(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		vs := three()
+		fleet(t, vs)
+		seed(t, "k/v2", bytes.Repeat([]byte{4}, dekSize), vs["a:1"], vs["b:1"], vs["c:1"])
+		if changed {
+			for _, v := range vs {
+				v.policies["k/v1"] = []byte(strings.Replace(policy, `"kept":true`, `"kept":false`, 1))
+			}
+		}
+		c := cfgOf("a:1", "b:1", "c:1")
+		key, _, existed, err := Rotate(context.Background(), zap.NewNop(), c, c, "k/v1", "k/v2", "g", nil, nil)
+		if changed && (err == nil || key != "" || !strings.Contains(err.Error(), "no longer the current one")) {
+			t.Fatalf("changed: %q, %v", key, err)
+		}
+		if !changed && (err != nil || !existed) {
+			t.Fatalf("unchanged: %v", err)
+		}
+	}
+}
+
+// A narrowed renewal that finds its generation already created takes it with
+// the policy this grant asks for, or the source's current one, and no other.
+func TestARetriedNarrowingChecksThePolicyItFinds(t *testing.T) {
+	asked := narrowPolicy(true, me, narrowDigest, narrowApp)
+	for name, tc := range map[string]struct {
+		found []byte
+		ok    bool
+	}{
+		"the grant's":    {asked, true},
+		"the source's":   {[]byte(policy), true},
+		"an older grant": {narrowPolicy(true, me, bytes.Repeat([]byte{9}, 32), narrowApp), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			withOwnMeasurement(t, me)
+			vs := narrowFleet(t, canNarrow, canNarrow, canNarrow)
+			seed(t, "k/v2", material, vs["x"], vs["y"], vs["z"])
+			for _, ep := range targets {
+				vs[ep].setPolicy("k/v2", tc.found)
+			}
+			_, _, res, err := Renew(context.Background(), zap.NewNop(), src, dst, "k/v1", "k/v2", grantWith(asked), material, narrowDigest, narrowApp, true)
+			if (err == nil) != tc.ok || res.Narrowed {
+				t.Fatalf("err %v, result %+v", err, res)
+			}
+		})
+	}
+}

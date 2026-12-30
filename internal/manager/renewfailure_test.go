@@ -4,7 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"go.uber.org/zap"
 
 	"github.com/Privasys/enclave-os-virtual/internal/bootstrap"
 )
@@ -27,7 +31,23 @@ func TestRenewFailureOutcome(t *testing.T) {
 		}
 	}
 	code, got := renewFailure("k/v2", fmt.Errorf("renew: %w", bootstrap.ErrDataKeyBusy))
-	if _, has := got["generation_outcome"]; has || code != http.StatusConflict {
+	if _, has := got["generation_outcome"]; has || code != http.StatusConflict || got["code"] != "data_key_busy" {
 		t.Errorf("busy: %d %v", code, got)
+	}
+}
+
+// 409 on the two /data key routes means only that another operation runs: a
+// machine with no data disk answers something else.
+func TestNoDataDiskIsNotBusy(t *testing.T) {
+	prev := dataDeviceCandidates
+	t.Cleanup(func() { dataDeviceCandidates = prev })
+	dataDeviceCandidates = nil
+	s := &Server{log: zap.NewNop()}
+	for name, h := range map[string]http.HandlerFunc{"renew": s.handleRenewDataKey, "rotate": s.handleRotateDataKey} {
+		w := httptest.NewRecorder()
+		h(w, withRole(httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{}")), "manager"))
+		if w.Code != http.StatusInternalServerError {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
 	}
 }

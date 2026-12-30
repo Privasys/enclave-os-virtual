@@ -63,13 +63,13 @@ func (s *Server) handleRotateDataKey(w http.ResponseWriter, r *http.Request) {
 	}
 	device, err := findDataDevice()
 	if err != nil {
-		s.jsonError(w, http.StatusConflict, err.Error())
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	before, _ := bootstrap.DataKeyConstellation(r.Context(), device)
 	if err := bootstrap.RotateDataDEK(r.Context(), s.log, bootstrap.Config{}, device, &bundle); err != nil {
 		if errors.Is(err, bootstrap.ErrDataKeyBusy) {
-			s.jsonError(w, http.StatusConflict, err.Error())
+			s.writeJSON(w, http.StatusConflict, dataKeyBusy(err))
 			return
 		}
 		s.recordStale(err)
@@ -105,13 +105,19 @@ func (s *Server) renewConfig() bootstrap.Config {
 	return c
 }
 
+// dataKeyBusy is the body of the 409 a renewal or a rotation gets while another
+// one runs. The control plane reads only this code as "ask again later".
+func dataKeyBusy(err error) map[string]string {
+	return map[string]string{"error": err.Error(), "code": "data_key_busy"}
+}
+
 // renewFailure is the answer to a renewal that failed. generation_outcome
 // tells the control plane which generation to name next: "given_up", a later
 // one; "retry", the same one again. A call refused because another one is
 // running says nothing about a generation, so it carries no outcome.
 func renewFailure(handle string, err error) (int, map[string]string) {
 	if errors.Is(err, bootstrap.ErrDataKeyBusy) {
-		return http.StatusConflict, map[string]string{"error": err.Error()}
+		return http.StatusConflict, dataKeyBusy(err)
 	}
 	outcome := "retry"
 	var gone *bootstrap.GivenUpError
@@ -139,7 +145,7 @@ func (s *Server) handleRenewDataKey(w http.ResponseWriter, r *http.Request) {
 	}
 	device, err := findDataDevice()
 	if err != nil {
-		s.jsonError(w, http.StatusConflict, err.Error())
+		s.jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	from, to, err := bootstrap.RenewDataDEK(r.Context(), s.log, s.renewConfig(), device, &bundle)
