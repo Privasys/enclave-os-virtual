@@ -298,7 +298,10 @@ func (r *Runner) Backup(ctx context.Context, app, password string, t Target, kee
 	if _, err := s.run(ctx, policy...); err != nil {
 		return nil, err
 	}
-	args := []string{"snapshot", "create", source, "--json", "--no-progress"}
+	// --fail-fast: a run that cannot read everything stops there and is marked
+	// incomplete, so the retention counts complete snapshots only and the next
+	// complete one removes it.
+	args := []string{"snapshot", "create", source, "--json", "--no-progress", "--fail-fast"}
 	if description != "" {
 		args = append(args, "--description="+description)
 	}
