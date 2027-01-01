@@ -65,9 +65,8 @@ func (l *Launcher) restoreVolume(ctx context.Context, req LoadRequest, volumeKey
 	if err != nil {
 		return fmt.Errorf("launcher: restore: %w", err)
 	}
-	// Not serialised with backups (backupRun): Load holds the launcher lock,
-	// so waiting here for another app's long backup would stall every load on
-	// the host. A restore and a backup never touch the same volume (a restore
+	// Not serialised with backups (backupRun): this load would wait for
+	// another app's long backup. A restore and a backup never touch the same volume (a restore
 	// needs it absent, a backup needs the app loaded).
 	snap, err := l.backupRunner.Restore(ctx, req.Name, password, rs.Target, rs.SnapshotID, mountPath)
 	if err != nil {

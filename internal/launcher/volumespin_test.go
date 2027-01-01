@@ -50,7 +50,7 @@ func TestRuntimeAddsOnlyData(t *testing.T) {
 			return true
 		})
 	}
-	want := `append(spec.Volumes, vi.MountPath+":/data")`
+	want := `append(spec.Volumes, vol.info.MountPath+":/data")`
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("writes to a container's Volumes changed: review the new bind, then update this test\n%q", got)
 	}

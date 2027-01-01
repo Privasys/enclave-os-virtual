@@ -113,6 +113,7 @@ func (l *Launcher) resolveVolumeKey(ctx context.Context, req LoadRequest, digest
 			// may leave is harmless, since Create keys its format decision on
 			// the LUKS header, not on existence.
 			BeforeProvision: func() error {
+				defer l.lockVolume(req.Name)()
 				if err := refuseKeyOverData(l.volMgr.HoldsData, req.Name, req.KeyHandle); err != nil {
 					return err
 				}

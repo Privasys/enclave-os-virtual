@@ -1,21 +1,26 @@
 package launcher
 
 import (
+	"context"
 	"fmt"
 	"time"
 )
 
 // vaultCallTimeout bounds each vault round-trip a load makes (the private
 // registry credential, the volume key). A vault that never answers must fail
-// the load, not hold it, and with it l.mu, for good.
+// the load, not hold it for good.
 const vaultCallTimeout = 5 * time.Minute
 
-// loadReservation is what a load holds while its image downloads without l.mu:
+// loadReservation is what a load holds while it runs without l.mu (its
+// download, its key, its volume):
 // the name, hostname and port it will take, and the image the prune must keep.
 type loadReservation struct {
 	image    string
 	hostname string
 	port     int
+	// ctx ends when the load is cancelled (CancelLoads); a deletion of the
+	// app's volume waits only for such a load (loadvolume.go).
+	ctx context.Context
 }
 
 // reserveLoadLocked checks a load against the containers loaded and the loads

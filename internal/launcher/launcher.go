@@ -841,6 +841,11 @@ type Launcher struct {
 	// fetched, so l.mu is not held across the download. Guarded by l.mu.
 	reserved map[string]loadReservation
 
+	// One lock per volume name, and one open at a time (loadvolume.go).
+	volumeLocksMu sync.Mutex
+	volumeLocks   map[string]*sync.Mutex
+	volumeOpenMu  sync.Mutex
+
 	// billingFrozen tracks the host-driven billing freeze per container
 	// (name → reason, e.g. "credits_exhausted"). A present entry means the
 	// container's task is paused (cgroup freezer) and the manager returns 503
@@ -1912,7 +1917,7 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 	// app call that reads launcher state waits on it: a stalled pull under it
 	// would stop every app on the host answering.
 	l.mu.Lock()
-	if err := l.reserveLoadLocked(req.Name, loadReservation{image: req.Image, hostname: spec.Hostname, port: req.Port}); err != nil {
+	if err := l.reserveLoadLocked(req.Name, loadReservation{image: req.Image, hostname: spec.Hostname, port: req.Port, ctx: ctx}); err != nil {
 		l.mu.Unlock()
 		return nil, err
 	}
@@ -2141,93 +2146,54 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 		}
 	}()
 
+	// Provision per-container encrypted volume if requested. With a
+	// KeyHandle the DEK comes from (or, on first boot, is filled into)
+	// the vault constellation, so the volume survives host reboots and
+	// enclave upgrades without the platform ever seeing the key. Without
+	// one, a throwaway in-enclave DEK is generated (volume dies with the
+	// VM). Opened before l.mu (loadvolume.go says why); a load that ends
+	// without success closes it again before its name is free.
+	var volEncryption string
+	// keyExportableCfg is set when the volume key came from the vaults: OID
+	// 6.2 is then read for it once the load is recorded, off the lock.
+	keyExportableCfg := vk.exportableCfg
+	sovereignBranch, holderBranch, directBranch, keyCheck := vk.sovereign, vk.holder, vk.direct, vk.check
+	var holderWrap []byte
+	refused := false // over its confinement, after the key was released
+	if req.Storage != "" {
+		// A load without a volume manager was refused by resolveVolumeKey.
+		vol, err := l.openLoadVolume(ctx, req, vk, appIns)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			switch {
+			case loaded:
+			case refused:
+				defer l.lockVolume(req.Name)()
+				l.closeRefusedVolume(req.Name, appIns, sovereignBranch, holderBranch, directBranch, keyCheck)
+			default:
+				l.closeLoadVolume(req, vol.info, appIns)
+			}
+		}()
+		holderWrap = vol.holderWrap
+		volEncryption = vol.info.KeyOrigin
+		if vk.origin != "" {
+			// Attested key origin (OID 3.4): vault-backed, named handle.
+			volEncryption = vk.origin
+		}
+		// Auto-inject the volume mount: /run/containers/<name>:/data
+		spec.Volumes = append(spec.Volumes, vol.info.MountPath+":/data")
+	}
+
 	// The rest changes launcher state, so it runs under l.mu again. A stop
-	// that came while the image was downloading ends the load here (the
+	// that came since l.mu was given back ends the load here (the
 	// unload handler cancels ctx before it takes l.mu, so it cannot slip in
 	// between this check and the state recorded below).
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("launcher: %s: %w", req.Name, context.Cause(ctx))
-	}
-
-	// Provision per-container encrypted volume if requested. With a
-	// KeyHandle the DEK comes from (or, on first boot, is filled into)
-	// the vault constellation, so the volume survives host reboots and
-	// enclave upgrades without the platform ever seeing the key. Without
-	// one, a throwaway in-enclave DEK is generated (volume dies with the
-	// VM).
-	var volEncryption string
-	// keyExportableCfg is set when the volume key came from the vaults: OID
-	// 6.2 is then read for it once the load is recorded, off the lock.
-	var keyExportableCfg *vaultkey.Config
-	var sovereignBranch []byte
-	var holderBranch, holderWrap []byte
-	var directBranch []byte
-	var keyCheck []byte
-	if req.Storage != "" {
-		if l.volMgr == nil {
-			return nil, fmt.Errorf("launcher: encrypted storage requested but no 'containers' VG available")
-		}
-		// The key was resolved before l.mu was taken (resolveVolumeKey).
-		volumeKey, volOrigin, volReconstructed := vk.key, vk.origin, vk.reconstructed
-		keyExportableCfg = vk.exportableCfg
-		sovereignBranch, holderBranch, directBranch, keyCheck = vk.sovereign, vk.holder, vk.direct, vk.check
-		// A restore creates the volume afresh with the app's existing key: the
-		// data the key implies is about to come from the backup, not the disk.
-		// So does a first deploy on an owner-created key (NewVolume).
-		vi, err := l.volMgr.Create(req.Name, req.Storage, volumeKey, volReconstructed && req.Restore == nil && !req.NewVolume, volumeKey == "" || vk.proven)
-		if err != nil {
-			return nil, fmt.Errorf("launcher: failed to create encrypted volume: %w", err)
-		}
-		// Before anything else can fail: a volume that was given an empty
-		// filesystem says so in the status, whatever becomes of this load.
-		l.noteVolumeFormatted(req.Name, vi.FormattedAt)
-		if req.Restore != nil {
-			if err := l.restoreVolume(ctx, req, volumeKey, vi.MountPath); err != nil {
-				// The volume was created for this restore and holds nothing
-				// else: remove it, so a retry starts from an absent volume.
-				if rerr := l.volMgr.Remove(req.Name); rerr != nil {
-					l.log.Error("restore failed and its fresh volume could not be removed",
-						zap.String("container", req.Name), zap.Error(rerr))
-				}
-				return nil, err
-			}
-		}
-		// The runtime's directory on the volume, for every app with one: the
-		// container masks it (container.MaskedDataStore), and the mask covers
-		// only a directory that exists, so it is made (or set right) first.
-		var moved []string
-		if err := volumeRootMutable(vi.MountPath, func() error {
-			var perr error
-			moved, perr = insightsPrepareDir(vi.MountPath)
-			return perr
-		}); err != nil {
-			return nil, fmt.Errorf("launcher: %s: the runtime directory on the volume: %w", req.Name, err)
-		} else {
-			for _, m := range moved {
-				l.log.Warn("runtime directory on the volume moved aside", zap.String("container", req.Name), zap.String("why", m))
-			}
-		}
-		// The insights store, on the volume just opened, for lists the
-		// manifest names; lists from the configuration wait for it (§3).
-		if appIns != nil && appIns.vocab != nil {
-			if err := l.openInsightsStore(req.Name, vi.MountPath, appIns); err != nil {
-				return nil, err
-			}
-		}
-		volEncryption = vi.KeyOrigin
-		if volOrigin != "" {
-			// Attested key origin (OID 3.4): vault-backed, named handle.
-			volEncryption = volOrigin
-		}
-		// Auto-inject the volume mount: /run/containers/<name>:/data
-		spec.Volumes = append(spec.Volumes, vi.MountPath+":/data")
-		// Holder folders (holderfolders.go): the layout an app_storage
-		// declaration needs, or a failed load.
-		if holderWrap, err = l.enableHolderFolders(req.Name, req.ResourceDecls, holderBranch, hex.EncodeToString(oids.IDBytes(req.AppId))); err != nil {
-			return nil, err
-		}
 	}
 
 	// Start container. Inject runtime env vars (vault token, manager
@@ -2245,10 +2211,6 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 	// (NOT in the attested spec).
 	containerToken, err := mintContainerToken()
 	if err != nil {
-		// Never remove a vault-keyed (persistent) volume on cleanup — see below.
-		if req.Storage != "" && l.volMgr != nil && req.KeyHandle == "" {
-			_ = l.volMgr.Remove(req.Name)
-		}
 		return nil, fmt.Errorf("launcher: mint container token: %w", err)
 	}
 	if runtimeEnv == nil {
@@ -2330,19 +2292,11 @@ func (l *Launcher) Load(ctx context.Context, req LoadRequest) ([]byte, error) {
 	if err != nil {
 		// Refused over its confinement: the volume key was released for rules
 		// that are not in place, so nothing of it stays in reach: the volume
-		// is closed and the branches derived from the key are zeroed.
-		if l.refusedOverConfinement(req, err) {
-			l.closeRefusedVolume(req.Name, appIns, sovereignBranch, holderBranch, directBranch, keyCheck)
-			appIns = nil
-		}
-		// Clean up the volume if container creation fails — but NEVER for a
-		// vault-keyed volume. It holds customer data, is encrypted at rest,
-		// and reattaches on the next load; lvremove'ing it here on a
-		// transient failure (e.g. a stale containerd container) would destroy
-		// that data. Ephemeral (no-handle) volumes are safe to remove.
-		if req.Storage != "" && l.volMgr != nil && req.KeyHandle == "" {
-			_ = l.volMgr.Remove(req.Name)
-		}
+		// is closed and the branches derived from the key are zeroed. After
+		// any other failure the volume is closed too, and NEVER removed when
+		// it is vault-keyed: it holds customer data, and reattaches on the
+		// next load. Both happen above, once l.mu is given back.
+		refused = l.refusedOverConfinement(req, err)
 		return nil, err
 	}
 	mc.ImageDigest = digest
@@ -3214,7 +3168,9 @@ func (l *Launcher) VolumeResize(name, size string) error {
 	if l.volMgr == nil {
 		return fmt.Errorf("launcher: volumes are not available on this host")
 	}
-	return l.volMgr.Resize(name, size)
+	// Not while a load opens the same volume (loadvolume.go).
+	defer l.lockVolume(name)()
+	return resizeVolume(l, name, size)
 }
 
 // VolumeDelete removes a container volume's LV — the owner's explicit
@@ -3225,18 +3181,29 @@ func (l *Launcher) VolumeDelete(name string) error {
 	if l.volMgr == nil {
 		return fmt.Errorf("launcher: volumes are not available on this host")
 	}
+	// A stop ends a load on its way, which then closes what it opened.
+	if err := l.waitForCancelledLoad(name); err != nil {
+		return err
+	}
+	// From here a new load of the app waits before it opens the volume, and
+	// then finds it gone.
+	defer l.lockVolume(name)()
 	l.mu.RLock()
 	_, loaded := l.specs[name]
+	_, loading := l.reserved[name]
 	l.mu.RUnlock()
 	if loaded {
 		return fmt.Errorf("launcher: container %q is loaded — unload it before deleting its volume", name)
+	}
+	if loading {
+		return fmt.Errorf("launcher: container %q: %w; stop it, or retry once the load has ended", name, ErrVolumeBusy)
 	}
 	if l.backupRunning(name) {
 		return fmt.Errorf("launcher: a backup of %q is running — retry once it finishes", name)
 	}
 	l.log.Warn("deleting container volume on owner request (encrypted data is destroyed)",
 		zap.String("container", name))
-	return l.volMgr.Remove(name)
+	return removeVolume(l, name)
 }
 
 // StatusReport returns a summary of all containers and their health.

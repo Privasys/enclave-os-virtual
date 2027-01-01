@@ -1706,7 +1706,7 @@ func (s *Server) handleDeleteVolume(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.launcher.VolumeDelete(name); err != nil {
 		code := http.StatusInternalServerError
-		if strings.Contains(err.Error(), "is loaded") {
+		if strings.Contains(err.Error(), "is loaded") || errors.Is(err, launcher.ErrVolumeBusy) {
 			code = http.StatusConflict
 		}
 		if strings.Contains(err.Error(), "has no LV") {

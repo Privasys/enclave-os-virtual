@@ -10,8 +10,10 @@ import (
 // The vault round-trips of a load run before Load takes l.mu for the rest of
 // it: every app's call to the manager reads launcher state under l.mu, and a
 // replay that held it across them stalled every app on the host (2026-12-16).
-// This pins the order in Load's body, and that Load makes no vault call of its
-// own beside them.
+// The volume opens there too, and the defer that closes it after a failure is
+// set there, so it runs once l.mu is given back (loadvolume.go). This pins the
+// order in Load's body, and that Load makes no vault call of its own beside
+// them.
 func TestLoadCallsTheVaultsBeforeTakingTheLock(t *testing.T) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "launcher.go", nil, 0)
@@ -27,7 +29,7 @@ func TestLoadCallsTheVaultsBeforeTakingTheLock(t *testing.T) {
 	if load == nil {
 		t.Fatal("no Launcher.Load")
 	}
-	var lastLock, volumeKey, relayKey token.Pos
+	var lastLock, volumeKey, relayKey, open, undo token.Pos
 	vaultCalls := 0
 	ast.Inspect(load.Body, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
@@ -49,6 +51,10 @@ func TestLoadCallsTheVaultsBeforeTakingTheLock(t *testing.T) {
 			volumeKey = call.Pos()
 		case "resolveSessionRelayKey":
 			relayKey = call.Pos()
+		case "openLoadVolume":
+			open = call.Pos()
+		case "closeLoadVolume":
+			undo = call.Pos()
 		case "ResolveOrProvision":
 			vaultCalls++
 		}
@@ -60,6 +66,10 @@ func TestLoadCallsTheVaultsBeforeTakingTheLock(t *testing.T) {
 	if volumeKey > lastLock || relayKey > lastLock {
 		t.Fatalf("a vault call runs under l.mu: volume key at %s, relay key at %s, last l.mu.Lock at %s",
 			fset.Position(volumeKey), fset.Position(relayKey), fset.Position(lastLock))
+	}
+	if open == token.NoPos || undo == token.NoPos || open < volumeKey || undo < open || undo > lastLock {
+		t.Fatalf("the volume opens at %s and its undo is set at %s; want both between the volume key and the last l.mu.Lock at %s",
+			fset.Position(open), fset.Position(undo), fset.Position(lastLock))
 	}
 	if vaultCalls != 0 {
 		t.Fatalf("Load calls the vaults directly %d times: do it in a helper called before l.mu", vaultCalls)

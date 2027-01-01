@@ -93,6 +93,10 @@ type VolumeInfo struct {
 	// FormattedAt is when this call gave the volume a new, empty filesystem.
 	// Zero: it was attached with what it held.
 	FormattedAt time.Time
+
+	// WasOpen and WasMounted say the volume was already open, or mounted,
+	// before this call: a caller that gives up leaves it so.
+	WasOpen, WasMounted bool
 }
 
 // IsVGReady returns true if the "containers" VG exists and is available.
@@ -555,7 +559,8 @@ func (m *Manager) Create(name, size, key string, expectExisting, keyProven bool)
 		}
 		return nil, fmt.Errorf("volume: failed to create mount point: %w", err)
 	}
-	if !isMountpoint(mountPath) {
+	wasMounted := isMountpoint(mountPath)
+	if !wasMounted {
 		if err := run("mount", mapperPath, mountPath); err != nil {
 			if !mapperExisted {
 				_ = run("cryptsetup", "luksClose", mapperName)
@@ -590,6 +595,8 @@ func (m *Manager) Create(name, size, key string, expectExisting, keyProven bool)
 		LVName:    lvName,
 
 		FormattedAt: formattedAt,
+		WasOpen:     mapperExisted,
+		WasMounted:  wasMounted,
 	}, nil
 }
 
